@@ -47,7 +47,7 @@ working_cleanup() {
   local status=$? transcript
   set +e
   trap - ERR
-  agy_capture cleanup
+  agy_capture cleanup || true
   # Release only this run's foreground fixture before taking down its private tmux server.
   touch "$CC_WORKDIR/prince-arrived"
   if [ -n "${E2E_PANE:-}" ]; then
@@ -112,7 +112,7 @@ case "$E2E_BACKEND" in
   codex) start_codex "working-codex-$E2E_RUN_ID" false ;;
   pi) start_pi "working-pi-$E2E_RUN_ID" false ;;
 esac
-export AGY_PANE="$E2E_PANE"
+export AGY_PANE="${E2E_PANE%@*}"
 wait_for_idle "$TIMEOUT" "$E2E_PANE"
 agy_capture native-ready
 
@@ -158,8 +158,8 @@ agy_wait 25 "Working re-float" agy_working_replaced "$AGENT_NAME" "$(jq -r '.res
 agy_working_message "$AGENT_NAME" > "$AGY_EVIDENCE/working-refloated.json"
 callback_begin="$(wc -l < "$AGY_EVIDENCE/telegram.jsonl")"
 agy_click "$old_working" Interrupt
-agy_wait 10 "expired Working feedback" agy_callback_responded "$callback_begin"
-[ "$(agy_callback_feedback "$callback_begin")" = 'This Working message has expired.' ] ||
+agy_wait 10 "expired Working feedback" agy_callback_responded "$callback_begin" "$AGY_CALLBACK_ID"
+[ "$(agy_callback_feedback "$callback_begin" "$AGY_CALLBACK_ID")" = 'This Working message has expired.' ] ||
   fail "Replaced Working button was not rejected as expired"
 working_is_busy && working_fixture_running || fail "Stale Working button interrupted the foreground run"
 agy_capture stale-working-did-not-interrupt
@@ -183,8 +183,8 @@ pass "$E2E_BACKEND: timer edit retains button, click interrupts the same native 
 # A consumed button is immediately stale too; an idle click must not send another raw Escape.
 callback_begin="$(wc -l < "$AGY_EVIDENCE/telegram.jsonl")"
 agy_click "$(cat "$AGY_EVIDENCE/working-interrupted.json")" Interrupt
-agy_wait 10 "consumed Working feedback" agy_callback_responded "$callback_begin"
-[ "$(agy_callback_feedback "$callback_begin")" = 'This Working message has expired.' ] ||
+agy_wait 10 "consumed Working feedback" agy_callback_responded "$callback_begin" "$AGY_CALLBACK_ID"
+[ "$(agy_callback_feedback "$callback_begin" "$AGY_CALLBACK_ID")" = 'This Working message has expired.' ] ||
   fail "Consumed Working button was not rejected as expired"
 working_is_idle || fail "Consumed Working button changed idle state"
 agy_capture duplicate-working-rejected

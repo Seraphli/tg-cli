@@ -109,7 +109,7 @@ agy_wait() {
   deadline=$((SECONDS + seconds))
   while ! "$@"; do
     if (( SECONDS >= deadline )); then
-      agy_capture "timeout-$name"
+      agy_capture "timeout-$name" || true
       echo "Timed out: $name" >&2
       return 1
     fi
@@ -119,11 +119,11 @@ agy_wait() {
 
 agy_capture() {
   local label="$1" target="${2:-${AGY_PANE:-}}" file
-  file="$(mktemp "$AGY_EVIDENCE/panes/${label//[^[:alnum:]_-]/_}.XXXXXXXX")"
+  file="$(mktemp "$AGY_EVIDENCE/panes/${label//[^[:alnum:]_-]/_}.XXXXXXXX")" || return 1
   if [ -n "$target" ]; then
-    $TMUX_TEST capture-pane -p -t "$target" > "$file" 2>&1 || true
+    $TMUX_TEST capture-pane -p -t "$target" > "$file" 2>&1
   else
-    $TMUX_TEST list-panes -a -F '#{session_name} #{pane_id} #{pane_current_command}' > "$file" 2>&1 || true
+    $TMUX_TEST list-panes -a -F '#{session_name} #{pane_id} #{pane_current_command}' > "$file" 2>&1
   fi
 }
 
@@ -138,12 +138,12 @@ agy_post() {
 agy_update() {
   local text="$1" extra="${2:-}" payload
   [ -n "$extra" ] || extra='{}'
-  agy_capture before-update
+  agy_capture before-update || return 1
   payload="$(jq -n --arg text "$text" --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
     --argjson sender "$DEFAULT_CHAT_ID" --argjson msg "$AGY_ANCHOR" --argjson extra "$extra" \
     '{chat_id:$chat,chat_type:"supergroup",topic_id:$topic,topic_message:true,
       sender_id:$sender,msg_id:$msg,text:$text}+$extra')"
-  agy_post test/update "$payload" >/dev/null
+  agy_post test/update "$payload" >/dev/null || return 1
   agy_capture after-update
 }
 
@@ -162,23 +162,44 @@ agy_tg_seen() { [ -n "$(agy_tg "$1")" ]; }
 agy_expect_tg() { agy_wait "${2:-35}" "Telegram $1" agy_tg_seen "$1"; }
 
 agy_click() {
-  local row="$1" label="$2" data unique messageID text markup payload
-  markup="$(jq -c '.result.reply_markup // .request.reply_markup' <<< "$row")"
-  data="$(jq -er --arg text "$label" '[.inline_keyboard[][] | select(.text | contains($text))][0].callback_data' <<< "$markup")"
+  local row="$1" label="$2" data unique messageID text markup payload log_begin
+  AGY_CALLBACK_ID=""
+  markup="$(jq -c '.result.reply_markup // .request.reply_markup' <<< "$row")" || return 1
+  data="$(jq -er --arg text "$label" '[.inline_keyboard[][] | select(.text | contains($text))][0].callback_data' <<< "$markup")" || return 1
   data="${data#$'\f'}"
   unique="${data%%|*}"
   data="${data#*|}"
   [ "$data" != "$unique" ] || data=""
-  messageID="$(jq -er '.result.message_id // .request.message_id' <<< "$row")"
-  text="$(jq -r '.result.text // .request.text // ""' <<< "$row")"
+  messageID="$(jq -er '.result.message_id // .request.message_id' <<< "$row")" || return 1
+  text="$(jq -r '.result.text // .request.text // ""' <<< "$row")" || return 1
   payload="$(jq -n --arg unique "$unique" --arg data "$data" --arg text "$text" \
     --argjson markup "$markup" --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
     --argjson sender "$DEFAULT_CHAT_ID" --argjson msg "$messageID" \
     '{unique:$unique,data:$data,chat_id:$chat,chat_type:"supergroup",topic_id:$topic,
-      sender_id:$sender,msg_id:$msg,text:$text,reply_markup:$markup}')"
-  agy_capture before-button
-  agy_post test/raw-callback "$payload" >/dev/null
-  agy_capture after-button
+      sender_id:$sender,msg_id:$msg,text:$text,reply_markup:$markup}')" || return 1
+  agy_capture before-button || return 1
+  log_begin="$(wc -l < "$LOG_FILE")" || return 1
+  agy_post test/raw-callback "$payload" >/dev/null || return 1
+  agy_capture after-button || return 1
+  # The endpoint writes this ID before returning; correlate its real dispatch instead of guessing
+  # the next synthetic ID or accepting an unrelated callback's delayed feedback.
+  AGY_CALLBACK_ID="$(tail -n "+$((log_begin + 1))" "$LOG_FILE" | awk -v unique="$unique" -v message="$messageID" '
+    index($0, "Test raw-callback:") {
+      id=""; button=""; msg=""
+      for (i=1; i<=NF; i++) {
+        if ($i ~ /^synth_id=/) id=substr($i, 10)
+        if ($i ~ /^unique=/) button=substr($i, 8)
+        if ($i ~ /^msg_id=/) msg=substr($i, 8)
+      }
+      if (button == unique && msg == message) { count++; found=id }
+    }
+    END {
+      if (count != 1 || found !~ /^[0-9]+$/) {
+        print "Missing or ambiguous callback dispatch ID" > "/dev/stderr"
+        exit 1
+      }
+      print found
+    }')" || return 1
 }
 
 # Return the last successful send/edit for this route's Working message that has not been deleted.
@@ -239,11 +260,13 @@ agy_working_deleted() {
 # runs. Inspect its outgoing feedback to distinguish a busy action lock from an accepted interrupt;
 # native CLI state and successful send/edit/delete receipts remain the end-to-end success assertions.
 agy_callback_feedback() {
-  tail -n "+$(($1 + 1))" "$AGY_EVIDENCE/telegram.jsonl" | jq -scr '
-    [.[] | select(.method == "answerCallbackQuery") | .request.text] | last // empty'
+  [ -n "$2" ] || return 1
+  tail -n "+$(($1 + 1))" "$AGY_EVIDENCE/telegram.jsonl" | jq -scr --arg id "$2" '
+    [.[] | select(.method == "answerCallbackQuery" and (.request.callback_query_id | tostring) == $id)
+      | .request.text] | last // empty'
 }
 
-agy_callback_responded() { [ -n "$(agy_callback_feedback "$1")" ]; }
+agy_callback_responded() { [ -n "$(agy_callback_feedback "$1" "$2")" ]; }
 
 agy_interrupt_working() {
   local label="$1" message begin feedback attempt
@@ -251,9 +274,9 @@ agy_interrupt_working() {
     agy_wait 10 "Working button for $label" agy_working_has_button "$label" || return 1
     message="$(agy_working_message "$label")"
     begin="$(wc -l < "$AGY_EVIDENCE/telegram.jsonl")"
-    agy_click "$message" Interrupt
-    agy_wait 10 "interrupt callback feedback" agy_callback_responded "$begin" || return 1
-    feedback="$(agy_callback_feedback "$begin")"
+    agy_click "$message" Interrupt || return 1
+    agy_wait 10 "interrupt callback feedback" agy_callback_responded "$begin" "$AGY_CALLBACK_ID" || return 1
+    feedback="$(agy_callback_feedback "$begin" "$AGY_CALLBACK_ID")" || return 1
     case "$feedback" in
       '⏹ Escape sent') printf '%s\n' "$message"; return 0 ;;
       'Status is updating. Try again.'|'This Working message has expired.') sleep 0.3 ;;
@@ -334,8 +357,8 @@ agy_reply_target() {
 }
 
 agy_close() {
-  agy_capture before-close
-  agy_post tmux/kill "$(jq -n --arg target "$AGY_PANE" '{target:$target}')" >/dev/null
-  agy_capture after-close
+  agy_capture before-close || return 1
+  agy_post tmux/kill "$(jq -n --arg target "$AGY_PANE" '{target:$target}')" >/dev/null || return 1
+  agy_capture after-close || true
   AGY_PANE=""
 }

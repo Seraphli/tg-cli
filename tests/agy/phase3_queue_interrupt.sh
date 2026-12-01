@@ -35,8 +35,8 @@ stops="$(agy_hook_count "$id" Stop)"
 agy_wait 15 "Working re-float retains button" agy_working_replaced queue "$(jq -r '.result.message_id' <<< "$old_working")"
 callback_begin="$(wc -l < "$AGY_EVIDENCE/telegram.jsonl")"
 agy_click "$old_working" Interrupt
-agy_wait 10 "expired Working feedback" agy_callback_responded "$callback_begin"
-[ "$(agy_callback_feedback "$callback_begin")" = 'This Working message has expired.' ] ||
+agy_wait 10 "expired Working feedback" agy_callback_responded "$callback_begin" "$AGY_CALLBACK_ID"
+[ "$(agy_callback_feedback "$callback_begin" "$AGY_CALLBACK_ID")" = 'This Working message has expired.' ] ||
   fail "TC5: replaced Working message did not expire"
 [ "$(check_session_idle "$AGY_PANE")" = busy ] &&
   agy_view_has '^[[:space:]]*esc to cancel([[:space:]]|$)' ||
