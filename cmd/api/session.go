@@ -37,32 +37,35 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			if targetFilter != "" && info.TmuxTarget != targetFilter {
 				continue
 			}
-			running := helpers.IsSessionRunning(bs.HookRunning, info.TmuxTarget)
-			if running {
+			var idle bool
+			if info.Backend == "agy" {
+				idle = helpers.AGYInputReady(info.TmuxTarget)
+			} else {
+				idle = !helpers.IsSessionRunning(bs.HookRunning, info.TmuxTarget)
+			}
+			if !idle {
 				allIdle = false
 			}
-			result[sid] = sessionIdleEntry{Target: info.TmuxTarget, Idle: !running}
+			result[sid] = sessionIdleEntry{Target: info.TmuxTarget, Idle: idle}
 		}
 
 		// If a target was specified but no registered session matched, check the
-		// tmux target directly (works before the session is registered, e.g. during
-		// codex startup). This is the one place outside the 1s busy loop that still
-		// classifies a pane: no stored state can exist for an unregistered pane.
-		// "idle" here means a known CLI (cc/codex) is up and not
-		// busy — NOT merely "nothing busy". LiveBusyState returns idle both when
-		// a CLI is idle AND when no CLI is running yet (empty title / unknown
-		// backend), so gate on a detected backend + non-empty title; otherwise a
-		// not-yet-started pane would be falsely reported idle and callers polling for
-		// readiness (start_codex) would proceed too early.
+		// tmux target directly so callers can poll for readiness during startup.
+		// Antigravity needs an empty input box. The other backends need a pane
+		// title before applying their busy checks.
 		if targetFilter != "" && len(result) == 0 {
-			title := helpers.GetPaneTitle(targetFilter)
 			backend := helpers.DetectBackend(targetFilter)
 			var idle bool
-			if title != "" && backend != "" {
-				state, _ := helpers.LiveBusyState(bs.HookRunning, targetFilter)
-				idle = state == stores.BusyIdle
-			} else if title != "" {
-				idle = !helpers.TitleIsBusy("codex", title)
+			if backend == "agy" {
+				idle = helpers.AGYInputReady(targetFilter)
+			} else {
+				title := helpers.GetPaneTitle(targetFilter)
+				if title != "" && backend != "" {
+					state, _ := helpers.LiveBusyState(bs.HookRunning, targetFilter)
+					idle = state == stores.BusyIdle
+				} else if title != "" {
+					idle = !helpers.TitleIsBusy("codex", title)
+				}
 			}
 			allIdle = idle
 			result[targetFilter] = sessionIdleEntry{Target: targetFilter, Idle: idle}

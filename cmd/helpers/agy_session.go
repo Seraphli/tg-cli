@@ -129,7 +129,7 @@ func RestartAGY(sessions *stores.SessionStateStore, target injector.TmuxTarget, 
 			return err
 		}
 		if _, ready := pollViewport(target, time.Second, func(content string) bool {
-			view := ParseAGYView(content, GetPaneTitle(tmux))
+			view := ParseAGYView(content)
 			return view.State == AGYDraft && view.Draft == "/exit"
 		}); !ready {
 			return fmt.Errorf("Antigravity did not show /exit in its input box")

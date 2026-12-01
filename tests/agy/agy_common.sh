@@ -148,9 +148,10 @@ agy_update() {
 }
 
 agy_mark() { AGY_BEGIN="$(wc -l < "$AGY_EVIDENCE/telegram.jsonl")"; }
+agy_tg_window() { tail -n "+$((${AGY_BEGIN:-0} + 1))" "$AGY_EVIDENCE/telegram.jsonl"; }
 
 agy_tg() {
-  tail -n "+$((${AGY_BEGIN:-0} + 1))" "$AGY_EVIDENCE/telegram.jsonl" |
+  agy_tg_window |
     jq -sc --arg pattern "$1" --argjson topic "$AGY_TOPIC" \
       'map(select(.ok and (.result|type)=="object")
         | select(((.result.message_thread_id // .request.message_thread_id // -1)|tonumber)==$topic)
@@ -183,9 +184,8 @@ agy_click() {
 agy_session_pane() { $TMUX_TEST list-panes -s -t "=$1" -F '#{pane_id}' 2>/dev/null | tail -1; }
 agy_title() { $TMUX_TEST display-message -pt "$AGY_PANE" '#{pane_title}'; }
 agy_ready() {
-  local title
-  title="$(agy_title)" || return 1
-  [[ "$title" == *"[tg-cli-agy:idle:"* ]] && [ "$(check_session_idle "$AGY_PANE")" = idle ]
+  [ "$($TMUX_TEST display-message -pt "$AGY_PANE" '#{pane_current_command}')" = agy ] &&
+    [ "$(check_session_idle "$AGY_PANE")" = idle ]
 }
 agy_conversation() { agy_title | sed -n 's/.*\[tg-cli-agy:[^:]*:\([a-f0-9-]*\)\]$/\1/p'; }
 agy_transcript() {

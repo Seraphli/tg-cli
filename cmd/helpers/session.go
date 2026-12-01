@@ -131,21 +131,23 @@ func IsSessionRunning(hookRunning *stores.HookRunningStateStore, tmuxTarget stri
 	return state != stores.BusyIdle
 }
 
-// LiveBusyState classifies the session's pane now (title, backend, and the viewport of a cc, a pi or a busy
-// codex pane) and stores nothing. Only the 1 s busy loop (which stores the result) and the unregistered-target
-// branch of /session/idle (no stored entry can exist yet) call it. A closed pane (empty title) is idle before
-// DetectBackend, so it costs no further tmux call.
+// LiveBusyState classifies the current pane without writing to the busy store.
+// AGY uses the viewport directly. Other backends require a pane title before classification.
 func LiveBusyState(hookRunning *stores.HookRunningStateStore, tmuxTarget string) (stores.BusyState, string) {
+	backend := DetectBackend(tmuxTarget)
+	if backend == "agy" {
+		return busyStateFor(context.Background(), hookRunning, backend, tmuxTarget, "")
+	}
 	title := GetPaneTitle(tmuxTarget)
 	if title == "" {
 		return stores.BusyIdle, ""
 	}
-	return busyStateFor(context.Background(), hookRunning, DetectBackend(tmuxTarget), tmuxTarget, title)
+	return busyStateFor(context.Background(), hookRunning, backend, tmuxTarget, title)
 }
 
-// busyStateFor is the per-backend classification, unit-testable without a live pane: cc by the pane rules
-// (ccBusyFromContent), pi by the hook store, codex by the pane title; a compaction is read from the pane for codex
-// (only while its title spinner shows, so an idle pane costs no capture) and pi (every tick), and wins.
+// busyStateFor classifies cc by the pane rules, pi by the hook store, codex by the pane title,
+// and agy by the spinner above the current input box. Compaction takes precedence for codex
+// (checked while the title spinner shows) and pi (checked every tick).
 func busyStateFor(ctx context.Context, hookRunning *stores.HookRunningStateStore, backend, tmuxTarget, title string) (stores.BusyState, string) {
 	switch backend {
 	case "cc":
@@ -162,10 +164,10 @@ func busyStateFor(ctx context.Context, hookRunning *stores.HookRunningStateStore
 		}
 	case "agy":
 		viewport, _ := capturePane(ctx, tmuxTarget)
-		if ParseAGYView(viewport, title).State == AGYEmpty {
-			return stores.BusyIdle, ""
+		if ParseAGYView(viewport).State == AGYWorking {
+			return stores.BusyWorking, ""
 		}
-		return stores.BusyWorking, ""
+		return stores.BusyIdle, ""
 	}
 	if storeOrTitleBusy(hookRunning, backend, tmuxTarget, title) {
 		return stores.BusyWorking, ""
@@ -177,13 +179,8 @@ func busyStateFor(ctx context.Context, hookRunning *stores.HookRunningStateStore
 // passed in, never a package var. For a pi target it consults the run-state store
 // first (return running when known); every other backend uses the title path.
 //
-// NORMATIVE (do not reorder): the pi branch is gated on THIS-TICK backend detection — the LIVE
-// DetectBackend(target) == "pi" (the LiveBusyState path), NOT any stored/remembered backend — and the
-// classifier sits AFTER the title == "" guard in LiveBusyState. When the pi process dies,
-// pane_current_command is no longer "pi" -> detection returns "" -> the store is bypassed -> the pane
-// reads idle (the dead-pi self-heal). A remembered backend would keep it busy forever. The title == ""
-// guard first means a closed/dead pane returns idle regardless of the store. No timeout/reaper. No package var, no nil fallback — a required param fails loud if misused rather
-// than silently degrading pi to the title path.
+// LiveBusyState consults the pi store only when live detection reports pi and the pane has a title.
+// If the process exits or the pane closes, these checks let it read idle even with a stored running state.
 func storeOrTitleBusy(hookRunning *stores.HookRunningStateStore, backend, target, title string) bool {
 	if backend == "pi" {
 		if running, known := hookRunning.IsRunning(target); known {

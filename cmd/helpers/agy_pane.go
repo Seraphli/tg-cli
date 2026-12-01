@@ -39,6 +39,7 @@ type AGYView struct {
 var agyID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 var agyTitle = regexp.MustCompile(`\[tg-cli-agy:([a-z_]+):([0-9a-fA-F-]*)\]$`)
 var agyRule = regexp.MustCompile(`^─{12,}$`)
+var agySpinner = regexp.MustCompile(`^[\x{2801}-\x{28ff}][ \x{00a0}]+\S.*(?:\.\.\.|…)$`)
 
 func ValidAGYID(id string) bool { return agyID.MatchString(id) }
 
@@ -126,11 +127,20 @@ func ReadAGYView(target injector.TmuxTarget) (AGYView, error) {
 	if err != nil {
 		return AGYView{}, err
 	}
-	title, _ := injector.GetPaneTitle(target)
-	return ParseAGYView(content, title), nil
+	return ParseAGYView(content), nil
 }
 
-func ParseAGYView(content, title string) AGYView {
+// AGYInputReady reports whether the Antigravity input box is empty and ready for input.
+func AGYInputReady(tmuxTarget string) bool {
+	target, err := injector.ParseTarget(tmuxTarget)
+	if err != nil {
+		return false
+	}
+	view, err := ReadAGYView(target)
+	return err == nil && view.State == AGYEmpty
+}
+
+func ParseAGYView(content string) AGYView {
 	lines := strings.Split(strings.TrimRight(content, " \r\n\t"), "\n")
 	for i := range lines {
 		lines[i] = strings.TrimRight(lines[i], " \r\t")
@@ -169,10 +179,6 @@ func ParseAGYView(content, title string) AGYView {
 			return AGYView{State: AGYPermission, ToolAction: action, Selection: agySelected(lines[i+1:])}
 		}
 	}
-	agentState, _ := AGYTitleState(title)
-	if agentState == "working" || agentState == "tool_use" {
-		return AGYView{State: AGYWorking}
-	}
 	end := -1
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
@@ -194,6 +200,10 @@ func ParseAGYView(content, title string) AGYView {
 			if end+3 < len(lines) && !(strings.HasPrefix(draft, "/") && strings.Contains(footer, "tab Complete")) {
 				break
 			}
+			if i > 0 && agySpinner.MatchString(strings.TrimSpace(lines[i-1])) &&
+				strings.HasPrefix(strings.TrimSpace(footer), "esc to cancel") {
+				return AGYView{State: AGYWorking}
+			}
 			switch {
 			case strings.Contains(footer, "accept-edits ·"):
 				mode = "acceptEdits"
@@ -208,6 +218,10 @@ func ParseAGYView(content, title string) AGYView {
 			}
 			if end > i+2 {
 				draft = strings.TrimSpace(draft + "\n" + strings.Join(lines[i+2:end], "\n"))
+			}
+			if mode == "default" && strings.Contains(footer, "? for shortcuts") &&
+				draft == "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)" {
+				draft = ""
 			}
 			media := i > 0 && strings.Contains(lines[i-1], "media attached (")
 			if draft != "" || media {
@@ -257,9 +271,12 @@ func waitAGYReady(target injector.TmuxTarget, dir, id string, allowTrust bool) e
 		case AGYLogin:
 			return ErrAGYLogin
 		case AGYEmpty:
+			if id == "" {
+				return nil
+			}
 			title, _ := injector.GetPaneTitle(target)
 			_, sid := AGYTitleState(title)
-			if id == "" || id == sid {
+			if id == sid {
 				return nil
 			}
 		case AGYTrust:
@@ -315,7 +332,7 @@ func SwitchAGYMode(target injector.TmuxTarget, desired string) (string, error) {
 				return err
 			}
 			if _, changed := pollViewport(target, time.Second, func(pane string) bool {
-				next := ParseAGYView(pane, GetPaneTitle(injector.FormatTarget(target)))
+				next := ParseAGYView(pane)
 				return next.State == AGYEmpty && next.Mode != mode
 			}); !changed {
 				return fmt.Errorf("Antigravity did not change from mode %s", mode)

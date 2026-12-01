@@ -101,7 +101,7 @@ func (agyRewind) act(t injector.TmuxTarget, want RewindEntry, action string) (bo
 		return false, err
 	}
 	if _, ok := pollViewport(t, 4*time.Second, func(pane string) bool {
-		return ParseAGYView(pane, GetPaneTitle(injector.FormatTarget(t))).State == AGYDraft
+		return ParseAGYView(pane).State == AGYDraft
 	}); !ok {
 		return false, ErrRewindNotConfirmed
 	}
@@ -117,7 +117,7 @@ func (agyRewind) close(t injector.TmuxTarget) error {
 	}
 	if _, ok := pollViewport(t, time.Second, func(pane string) bool {
 		_, ok := agyRewindMenu(pane)
-		return !ok && ParseAGYView(pane, GetPaneTitle(injector.FormatTarget(t))).State == AGYEmpty
+		return !ok && ParseAGYView(pane).State == AGYEmpty
 	}); !ok {
 		return ErrRewindNoMenu
 	}

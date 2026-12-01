@@ -339,6 +339,9 @@ func flushInjectQueue(bs *BotState, tmuxTarget string, toolUseID string) {
 		logger.Info(fmt.Sprintf("flushInjectQueue: PermissionRequest pending, keeping queue for target=%s", tmuxTarget))
 		return
 	}
+	if info := bs.SessionState.FindInfoByTarget(tmuxTarget); info != nil && info.Backend == "agy" && !helpers.AGYInputReady(tmuxTarget) {
+		return
+	}
 	// R4 exactly-once claim: guard the idle-ticker path with the SAME claim so it never double-injects
 	// against an in-flight MD-final/PreToolUse/Stop routing window.
 	if _, _, won := bs.InjectRoute.ArmRoute(tmuxTarget, injectRouteWindow); !won {
