@@ -92,6 +92,15 @@ func TestSplitBodyNoSplitInsideTag(t *testing.T) {
 
 // --- TC4: SplitBody rich + block-count tests ---
 
+func TestSplitRichBodyAtLineBreak(t *testing.T) {
+	body := "<p>中文 alpha<br>beta two<br>gamma three</p>"
+	want := []string{"<p>中文 alpha</p>", "<p>beta two</p>", "<p>gamma three</p>"}
+	chunks := SplitRichBody(body, 25)
+	if !slices.Equal(chunks, want) {
+		t.Fatalf("SplitRichBody returned %q, want %q", chunks, want)
+	}
+}
+
 // TestSplitBodyRichUnderThreshold verifies that a rich body just under 32768 runes returns 1 chunk.
 func TestSplitBodyRichUnderThreshold(t *testing.T) {
 	// 32760 runes of plain text — well under the 32768 threshold

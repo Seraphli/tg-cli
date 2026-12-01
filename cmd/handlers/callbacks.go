@@ -154,7 +154,7 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 			return c.Respond()
 		}
 		entry, ok := bs.Pages.Get(c.Message().ID)
-		if !ok {
+		if !ok || (entry.Event == agyHistoryEvent && entry.ChatID != c.Chat().ID) {
 			return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
 		}
 		if pageNum < 1 || pageNum > len(entry.Chunks) {

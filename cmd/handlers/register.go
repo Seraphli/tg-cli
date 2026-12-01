@@ -551,6 +551,7 @@ func Register(bs *types.BotState) {
 	})
 
 	bot.Handle("/rewind", func(c tele.Context) error { return handleRewindCommand(bs, c) })
+	bot.Handle("/bot_history", func(c tele.Context) error { return handleAGYHistoryCommand(bs, c) })
 
 	bot.Handle("/start", func(c tele.Context) error {
 		kb := &tele.ReplyMarkup{}

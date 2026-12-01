@@ -1039,15 +1039,6 @@ func showSettingsRoutes(bot *tele.Bot, bs *types.BotState, msg *tele.Message) {
 		rows = append(rows, menu.Row(menu.Data(fmt.Sprintf("🗑 Unbind: %s", name), "unbind_select", fmt.Sprintf("%d", idx))))
 		idx++
 	}
-	for id, info := range bs.SessionState.All() {
-		if agyHistoryRoute(info, id, routes, msg.Chat.ID, msg.ThreadID) {
-			label := info.Name
-			if label == "" {
-				label = info.TmuxTarget
-			}
-			rows = append(rows, menu.Row(menu.Data("History · "+label, "agy_history", id)))
-		}
-	}
 	if msg.Chat.Type == tele.ChatGroup || msg.Chat.Type == tele.ChatSuperGroup {
 		sessions := bs.SessionState.All()
 		if len(sessions) > 0 {

@@ -243,6 +243,7 @@ func runBot(cmd *cobra.Command, args []string) {
 		{Text: "bot_pair", Description: "Pair this chat with the bot"},
 		{Text: "bot_settings", Description: "Bot settings and management"},
 		{Text: "bot_capture", Description: "Capture tmux pane content"},
+		{Text: "bot_history", Description: "Show Antigravity session history"},
 		{Text: "p", Description: "Capture tmux pane content"},
 		{Text: "bot_escape", Description: "Send a raw Escape to the pane (any state)"},
 		{Text: "stop", Description: "Interrupt the agent (Escape only while busy)"},

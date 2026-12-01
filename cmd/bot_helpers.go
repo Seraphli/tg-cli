@@ -128,7 +128,12 @@ func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, eve
 			richMax = cfg.RichMaxRunes
 		}
 		maxRichBody := richMax - headerLen - 100
-		chunks := helpers.SplitBody(richBody, maxRichBody)
+		var chunks []string
+		if event == "ToolUse" {
+			chunks = helpers.SplitBody(richBody, maxRichBody)
+		} else {
+			chunks = helpers.SplitRichBody(richBody, maxRichBody)
+		}
 		legacyChunks := helpers.SplitBody(legacyBody, maxRichBody)
 		if len(chunks) <= 1 {
 			nd.Body = richBody

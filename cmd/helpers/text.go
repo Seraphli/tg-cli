@@ -13,7 +13,7 @@ import (
 // Includes both legacy tags and rich dialect block/inline tags.
 var htmlTags = []string{
 	"b", "i", "code", "pre", "s", "a", "blockquote",
-	"h1", "h2", "h3", "h4", "h5", "h6",
+	"p", "h1", "h2", "h3", "h4", "h5", "h6",
 	"table", "tr", "td", "th",
 	"details", "summary",
 	"ul", "ol", "li",
@@ -137,6 +137,15 @@ func chunkFits(s string, maxRuneLen int) bool {
 // Checks for unclosed HTML tags after each split and appends/prepends closing/opening tags.
 // The threshold sourced from cfg.RichMaxRunes should be passed as maxRuneLen by callers.
 func SplitBody(body string, maxRuneLen int) []string {
+	return splitBody(body, maxRuneLen, false)
+}
+
+// SplitRichBody splits rendered Markdown HTML, treating <br> as a line boundary.
+func SplitRichBody(body string, maxRuneLen int) []string {
+	return splitBody(body, maxRuneLen, true)
+}
+
+func splitBody(body string, maxRuneLen int, preferHTMLLineBreak bool) []string {
 	runes := []rune(body)
 	if chunkFits(body, maxRuneLen) {
 		return []string{body}
@@ -165,6 +174,15 @@ func SplitBody(body string, maxRuneLen int) []string {
 		} else {
 			end = window
 			skip = 0
+		}
+		if preferHTMLLineBreak {
+			if idx := strings.LastIndex(chunk, "<br>"); idx > 0 {
+				lineEnd := utf8.RuneCountInString(chunk[:idx])
+				if lineEnd >= end || (end == window && skip == 0) {
+					end = lineEnd
+					skip = len("<br>")
+				}
+			}
 		}
 		// Never split inside an HTML tag: if the split point falls between a '<'
 		// and its closing '>', back up to before the '<' so a tag is never cut

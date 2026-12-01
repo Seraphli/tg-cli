@@ -19,31 +19,158 @@ agy_update 'Return Markdown only: begin with AGY_FORMAT_HEAD and 中文. Include
 agy_expect_tg 'Task Completed.*AGY_FORMAT_HEAD'
 agy_idle
 formatted="$(agy_tg 'Task Completed.*AGY_FORMAT_HEAD')"
-jq -e '(.request|tostring|contains("中文")) and (.request|tostring|test("<table|AGY_CODE"))' <<< "$formatted" >/dev/null ||
-  fail "TC3: expected Chinese and formatted table/code in the Telegram output"
-jq -e '[.result.reply_markup.inline_keyboard[][]? | select(.text=="▶️")]|length==1' <<< "$formatted" >/dev/null ||
+format_pages="$AGY_EVIDENCE/format-pages.jsonl"
+printf '%s\n' "$formatted" > "$format_pages"
+format_id="$(jq -er '.result.message_id' <<< "$formatted")"
+total_pages="$(jq -er '[.result.reply_markup.inline_keyboard[][]?.text | select(test("^1/[0-9]+$"))]
+  | .[0] | split("/")[1] | tonumber | select(. > 1)' <<< "$formatted")" ||
   fail "TC3: the long formatted reply did not paginate"
-while jq -e '[.result.reply_markup.inline_keyboard[][]? | select(.text=="▶️")]|length==1' <<< "$formatted" >/dev/null; do
+for ((page = 2; page <= total_pages; page++)); do
   agy_mark
   agy_click "$formatted" '▶️'
   agy_expect_tg 'editMessage.*Task Completed'
   formatted="$(agy_tg 'editMessage.*Task Completed')"
+  printf '%s\n' "$formatted" >> "$format_pages"
+  jq -e --argjson id "$format_id" --arg label "$page/$total_pages" \
+    '.result.message_id == $id and any(.result.reply_markup.inline_keyboard[][]?; .text == $label)' \
+    <<< "$formatted" >/dev/null || fail "TC3: expected page $page/$total_pages on message $format_id"
 done
 jq -e 'tostring|contains("AGY_FORMAT_TAIL")' <<< "$formatted" >/dev/null ||
   fail "TC3: Telegram pagination lost the end of the response"
 
+python3 - "$format_pages" "$(agy_transcript)" <<'PY' || fail "TC3: Telegram rich pages did not preserve the formatted reply"
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as pages:
+    blocks = [
+        block
+        for row in map(json.loads, pages)
+        for block in row["result"]["rich_message"]["blocks"][1:]
+    ]
+with open(sys.argv[2], encoding="utf-8") as transcript:
+    replies = [
+        row["content"]
+        for row in map(json.loads, transcript)
+        if row.get("type") == "PLANNER_RESPONSE" and "AGY_FORMAT_HEAD" in (row.get("content") or "")
+    ]
+
+prefix = "Antigravity Telegram format testing line "
+expected = [f"{prefix}{number}" for number in range(1, 91)]
+assert replies, "Missing native formatted reply"
+native_lines = [line for line in replies[-1].splitlines() if line.startswith(prefix)]
+paragraphs = [block["text"] for block in blocks if block["type"] == "paragraph"]
+telegram_lines = [
+    line
+    for paragraph in paragraphs
+    if "AGY_FORMAT_HEAD" not in paragraph and "AGY_FORMAT_TAIL" not in paragraph
+    for line in paragraph.splitlines()
+]
+assert native_lines == expected, "The native reply must contain numbered lines 1 through 90"
+assert telegram_lines == native_lines, "The Telegram pages must contain the same complete lines in order"
+assert any("中文" in paragraph for paragraph in paragraphs), "Missing Chinese paragraph text"
+assert any(block["type"] == "table" for block in blocks), "Missing rich table"
+assert any(block["type"] == "pre" and "AGY_CODE" in block["text"] for block in blocks), "Missing rich code block"
+PY
+
 printf '%s\n' 'AGY_HISTORY_FILE_8DC9' > "$work/history.txt"
-agy_turn "Use read_file on $work/history.txt and reply with its exact text." AGY_HISTORY_FILE_8DC9
+read_prompt="Use read_file on $work/history.txt and reply with its exact text."
+agy_turn "$read_prompt" AGY_HISTORY_FILE_8DC9
+read_notification="$(agy_tg 'Task Completed.*AGY_HISTORY_FILE_8DC9')"
+read_reply_target="$(jq -ce '
+  .result
+  | (.text // ([.rich_message.blocks[]? | select(.type=="details") | .blocks[]?.text
+    | select(type=="string")] | join("\n"))) as $text
+  | ($text | split("\n") | map(select(startswith("📟 "))) | .[0]) as $pane
+  | select($pane != null)
+  | {reply_to_msg_id:.message_id, reply_to_text:$pane}
+' <<< "$read_notification")" || fail "TC3: the Read turn notification did not include its reply target"
+
 agy_mark
 agy_update "/bot_settings"
 agy_expect_tg 'Routes.*callback_data|callback_data.*Routes'
-agy_click "$(agy_tg 'Routes.*callback_data|callback_data.*Routes')" Routes
-agy_expect_tg 'History · messages'
-agy_click "$(agy_tg 'History · messages')" 'History · messages'
-agy_expect_tg 'Antigravity history · messages'
-history="$(agy_tg 'Antigravity history · messages')"
+settings="$(agy_tg 'Routes.*callback_data|callback_data.*Routes')"
+agy_mark
+agy_click "$settings" Routes
+agy_expect_tg 'editMessageText.*🗺 Routes'
+routes="$(agy_tg 'editMessageText.*🗺 Routes')"
+jq -e --argjson id "$(jq -er '.result.message_id' <<< "$settings")" '
+  .result.message_id == $id and
+  ([.result.reply_markup.inline_keyboard[][]] |
+    length > 0 and all(.[]; (.callback_data // "" | contains("agy_history") | not)))
+' <<< "$routes" >/dev/null || fail "TC3: Routes did not open without a history control"
+printf '%s\n' "$routes" > "$AGY_EVIDENCE/history-routes.jsonl"
+
+agy_mark
+agy_update "/bot_history"
+agy_expect_tg 'sendMessage.*Antigravity history · messages'
+direct_history="$(agy_tg 'sendMessage.*Antigravity history · messages')"
+jq -e 'any(.result.reply_markup.inline_keyboard[][]; .text=="Show tools")' <<< "$direct_history" >/dev/null ||
+  fail "TC3: the history command did not start with tools hidden"
+
+agy_mark
+agy_update "/bot_history" "$read_reply_target"
+agy_expect_tg 'sendMessage.*Antigravity history · messages'
+history="$(agy_tg 'sendMessage.*Antigravity history · messages')"
+jq -e --argjson direct "$direct_history" '
+  .result.message_id != $direct.result.message_id and .result.text == $direct.result.text and
+  .result.reply_markup == $direct.result.reply_markup
+' <<< "$history" >/dev/null || fail "TC3: replying to the Read notification did not open the same Antigravity history"
+printf '%s\n' "$direct_history" "$history" > "$AGY_EVIDENCE/history-command.jsonl"
+
+agy_collect_history_pages() {
+  local current="$1" id="$2" toggle="$3" evidence="$4" total page
+  total="$(jq -er '[.result.reply_markup.inline_keyboard[][]?.text | select(test("^1/[0-9]+$"))]
+    | .[0] | split("/")[1] | tonumber | select(. > 1)' <<< "$current")" ||
+    fail "TC3: the Antigravity history did not span multiple pages"
+  : > "$evidence"
+  for ((page = 1; page <= total; page++)); do
+    printf '%s\n' "$current" >> "$evidence"
+    jq -e --argjson id "$id" --arg label "$page/$total" --arg toggle "$toggle" '
+      .result.message_id == $id and
+      any(.result.reply_markup.inline_keyboard[][]; .text == $label) and
+      any(.result.reply_markup.inline_keyboard[][]; .text == $toggle)
+    ' <<< "$current" >/dev/null || fail "TC3: unexpected history page or toggle for message $id"
+    if ((page < total)); then
+      agy_mark
+      agy_click "$current" '▶️'
+      agy_expect_tg 'editMessageText.*Antigravity history · messages'
+      current="$(agy_tg 'editMessageText.*Antigravity history · messages')"
+    fi
+  done
+}
+
+history_id="$(jq -er '.result.message_id' <<< "$history")"
+history_with_tools="$AGY_EVIDENCE/history-with-tools.jsonl"
+history_without_tools="$AGY_EVIDENCE/history-without-tools.jsonl"
+agy_mark
 agy_click "$history" 'Show tools'
-agy_expect_tg 'Hide tools'
+agy_expect_tg 'editMessageText.*Antigravity history · messages.*Hide tools'
+agy_collect_history_pages "$(agy_tg 'editMessageText.*Antigravity history · messages.*Hide tools')" \
+  "$history_id" 'Hide tools' "$history_with_tools"
+
+agy_mark
+agy_click "$(tail -1 "$history_with_tools")" 'Hide tools'
+agy_expect_tg 'editMessageText.*Antigravity history · messages.*Show tools'
+agy_collect_history_pages "$(agy_tg 'editMessageText.*Antigravity history · messages.*Show tools')" \
+  "$history_id" 'Show tools' "$history_without_tools"
+
+for tool_count in 1 0; do
+  history_pages="$history_with_tools"
+  if [ "$tool_count" = 0 ]; then
+    history_pages="$history_without_tools"
+  fi
+  jq -es --arg prompt "$read_prompt" --arg reply 'AGY_HISTORY_FILE_8DC9' \
+    --arg tool "Read $work/history.txt" --argjson count "$tool_count" '
+      def occurrences($line): map(select(. == $line)) | length;
+      [.[].result.text | split("\n")[]] as $lines
+      | ($lines | occurrences($tool)) == $count
+        and ($lines | occurrences($prompt)) == 1
+        and ($lines | occurrences($reply)) == 1
+        and (last.result.text | split("\n") | index($reply)) != null
+    ' "$history_pages" >/dev/null || fail "TC3: unexpected Read entries or reply in the Telegram history"
+done
+
 ./tg-cli --config-dir "$TEST_CONFIG_DIR" session log --port "$TEST_PORT" --name messages --lines 20 > "$AGY_EVIDENCE/messages-cli.txt"
 rg -q AGY_HISTORY_FILE_8DC9 "$AGY_EVIDENCE/messages-cli.txt" ||
   fail "TC3: the tool turn is missing from CLI history"
