@@ -482,7 +482,14 @@ func Register(bs *types.BotState) {
 			return c.Reply(msg)
 		}
 		// With payload: inject /resume <payload> directly
+		agy := helpers.DetectBackend(tmuxStr) == "agy"
 		if payload != "" {
+			if agy {
+				if err := helpers.RestartAGY(bs.SessionState, target, payload); err != nil {
+					return c.Reply("❌ " + err.Error())
+				}
+				return c.Reply("✅ Antigravity conversation resumed.")
+			}
 			if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, "/resume "+payload); err != nil {
 				return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
 			}
@@ -511,7 +518,9 @@ func Register(bs *types.BotState) {
 		currentSID, _ := bs.SessionState.FindByTarget(tmuxStr)
 		var sessions []helpers.SessionListEntry
 		var err error
-		if info != nil && info.ProjectDir != "" {
+		if agy {
+			sessions, err = helpers.ListAGYConversations(8, currentSID)
+		} else if info != nil && info.ProjectDir != "" {
 			sessions, err = helpers.ListProjectSessionsByDir(info.ProjectDir, 8, currentSID)
 		} else {
 			sessions, err = helpers.ListProjectSessions(cwd, 8, currentSID)
@@ -567,6 +576,7 @@ func Register(bs *types.BotState) {
 		}
 		chatID := c.Chat().ID
 		topicID := c.Message().ThreadID
+		helpers.DiscoverAGYSessions(bs.SessionState)
 
 		// Mode 1: /bot_bind <name> — bind by name
 		name := strings.TrimSpace(c.Message().Payload)
@@ -767,6 +777,7 @@ func Register(bs *types.BotState) {
 		if name == "" {
 			return c.Reply("❌ Usage: /bot_name <name>")
 		}
+		helpers.DiscoverAGYSessions(bs.SessionState)
 		// Resolve session: from replied message or single active session
 		var sessionID string
 		if c.Message().ReplyTo != nil && !isTopicRootReply(c.Message()) {

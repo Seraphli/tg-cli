@@ -611,7 +611,7 @@ setup_hooks() {
 EOF
   # Install hooks to user-level settings (CLAUDE_CONFIG_DIR/settings.json)
   TEST_SETTINGS="$TEST_CLAUDE_CONFIG_DIR/settings.json"
-  echo "" | ./tg-cli --config-dir "$TEST_CONFIG_DIR" install --port "$TEST_PORT" --settings "$TEST_SETTINGS" --skip-tmux
+  echo "" | ./tg-cli --config-dir "$TEST_CONFIG_DIR" install --port "$TEST_PORT" --settings "$TEST_SETTINGS" --skip-tmux --skip-agy
   # Add skipDangerousModePermissionPrompt to settings
   python3 -c "import json;f='$TEST_SETTINGS';d=json.load(open(f));d['skipDangerousModePermissionPrompt']=True;p=d.setdefault('permissions',{});a=p.setdefault('allow',[]);r='Read(//tmp/**)';a.append(r) if r not in a else None;json.dump(d,open(f,'w'),indent=2)"
   # Write test app config

@@ -18,11 +18,11 @@ EXT="$FDIR/extensions/tg-cli.ts"
 
 pi_install() {
   PI_CODING_AGENT_DIR="$FDIR" ./tg-cli --config-dir "$TEST_CONFIG_DIR" install --port "$TEST_PORT" \
-    --settings "$TEST_SETTINGS" --skip-tmux > /dev/null 2>&1
+    --settings "$TEST_SETTINGS" --skip-tmux --skip-agy > /dev/null 2>&1
 }
 pi_uninstall() {
   PI_CODING_AGENT_DIR="$FDIR" ./tg-cli --config-dir "$TEST_CONFIG_DIR" install --uninstall \
-    --settings "$TEST_SETTINGS" --skip-tmux > /dev/null 2>&1
+    --settings "$TEST_SETTINGS" --skip-tmux --skip-agy > /dev/null 2>&1
 }
 
 # (f.1) fresh install into a dir with no extensions/ subdir creates the dir + writes tg-cli.ts.

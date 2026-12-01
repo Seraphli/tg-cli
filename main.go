@@ -24,6 +24,7 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&configDir, "config-dir", "", "Configuration directory (default ~/.tg-cli/)")
 	rootCmd.AddCommand(cmd.BotCmd)
 	rootCmd.AddCommand(cmd.HookCmd)
+	rootCmd.AddCommand(cmd.AGYTitleCmd)
 	rootCmd.AddCommand(cmd.SetupCmd)
 	rootCmd.AddCommand(cmd.ServiceCmd)
 	rootCmd.AddCommand(cmd.VoiceCmd)

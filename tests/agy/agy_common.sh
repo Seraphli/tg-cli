@@ -1,0 +1,252 @@
+#!/bin/bash
+
+AGY_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+agy_sandbox() {
+  : "${E2E_AGY_GEMINI_BASE_URL:?Set the isolated Gemini relay URL for Antigravity E2E}"
+  : "${E2E_AGY_GEMINI_API_KEY:?Set the Gemini relay test key for Antigravity E2E}"
+  : "${E2E_FORUM_CHAT_ID:?Set the Telegram test forum ID}"
+  case "$E2E_AGY_GEMINI_BASE_URL" in
+    http://127.0.0.1:*) ;;
+    *) echo "Antigravity E2E requires a loopback Gemini relay." >&2; exit 1 ;;
+  esac
+  [ "$(agy --version)" = "1.5.20" ] || { echo "Antigravity E2E requires agy 1.5.20." >&2; exit 1; }
+  export AGY_EVIDENCE
+  AGY_EVIDENCE="$(mktemp -d /tmp/tg-cli-agy-e2e.XXXXXXXX)"
+  mkdir -p "$AGY_EVIDENCE"/{config,claude,gemini,xdg,panes}
+  export TEST_CONFIG_DIR="$AGY_EVIDENCE/config"
+  export E2E_AGY_ISOLATED=1
+  unset TMUX TMUX_PANE XDG_RUNTIME_DIR GOOGLE_APPLICATION_CREDENTIALS INVOCATION_ID
+  echo "Antigravity evidence: $AGY_EVIDENCE"
+  exec bwrap --bind / / --proc /proc --dev /dev \
+    --bind "$AGY_EVIDENCE/gemini" "$HOME/.gemini" \
+    --bind "$AGY_EVIDENCE/claude" "$HOME/.claude" \
+    --bind "$AGY_EVIDENCE/xdg" "$HOME/.config" \
+    --tmpfs "/run/user/$(id -u)" \
+    --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$AGY_EVIDENCE/no-dbus" \
+    --setenv XDG_CONFIG_HOME "$HOME/.config" \
+    bash "$AGY_SCRIPT_DIR/../e2e.sh" "$@"
+}
+
+agy_install() {
+  ./tg-cli --config-dir "$TEST_CONFIG_DIR" install --port "$TEST_PORT" \
+    --settings "$TEST_CLAUDE_CONFIG_DIR/settings.json" --skip-tmux </dev/null
+}
+
+agy_setup() {
+  export CODEX_HOME="$TEST_CONFIG_DIR/codex-home"
+  export AGY_CONFIG="$HOME/.gemini/antigravity-cli"
+  mkdir -p "$AGY_CONFIG" "$AGY_CONFIG/cache" "$CODEX_HOME" "$TEST_CLAUDE_CONFIG_DIR"
+  cat > "$AGY_CONFIG/settings.json" <<'JSON'
+{"modelProvider":"gemini","toolPermission":"always-proceed","customModelsConfig":{"customModels":{"deepseek-flash":{"modelName":"gemini-api://deepseek-flash","label":"DeepSeek Flash"}}}}
+JSON
+  agy_install
+  agy_install
+  local model
+  model="$HOME/.local/share/whisper.cpp/models/ggml-large-v3-turbo.bin"
+  jq -n --arg model "$model" --arg whisper "$(command -v whisper-cli || true)" \
+    --argjson tools "$(tool_notify_list_json)" \
+    '{voiceEngine:"whisper",whisperPath:$whisper,modelPath:$model,language:"en",
+      toolNotifyEnabled:true,toolNotifyList:$tools,paginationMaxRunes:1000,richMaxRunes:1400,
+      messageArchiveEnabled:false}' > "$TEST_CONFIG_DIR/config.json"
+  python3 "$AGY_SCRIPT_DIR/observe_http.py" > "$AGY_EVIDENCE/relay.out" 2>&1 &
+  AGY_RELAY_PID=$!
+  agy_wait 5 "test Bot API relay" test -s "$AGY_EVIDENCE/relay.out"
+  export TG_CLI_TELEGRAM_URL GOOGLE_GEMINI_BASE_URL GEMINI_API_KEY
+  read -r TG_CLI_TELEGRAM_URL < "$AGY_EVIDENCE/relay.out"
+  [[ "$TG_CLI_TELEGRAM_URL" == http://127.0.0.1:* ]] || fail "Test Bot API relay failed to start"
+  GOOGLE_GEMINI_BASE_URL="$TG_CLI_TELEGRAM_URL"
+  GEMINI_API_KEY="$E2E_AGY_GEMINI_API_KEY"
+  start_bot
+  export AGY_CHAT="$E2E_FORUM_CHAT_ID"
+  export AGY_TOPIC
+  AGY_TOPIC="$(agy_telegram createForumTopic "$(jq -n --argjson chat "$AGY_CHAT" --arg name "Antigravity E2E $E2E_RUN_ID" '{chat_id:$chat,name:$name}')" | jq -er '.result.message_thread_id')"
+  export AGY_ANCHOR
+  AGY_ANCHOR="$(agy_telegram sendMessage "$(jq -n --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
+    '{chat_id:$chat,message_thread_id:$topic,text:"Antigravity E2E input anchor"}')" | jq -er '.result.message_id')"
+}
+
+agy_telegram() {
+  local method="$1" data="$2" token
+  token="$(jq -er '.botToken' "$CREDENTIALS")"
+  printf 'url = "%s/bot%s/%s"\n' "$TG_CLI_TELEGRAM_URL" "$token" "$method" |
+    curl -fsS --max-time 20 --config - -H 'Content-Type: application/json' -d "$data"
+}
+
+agy_upload() {
+  local file="$1" method="$2" field="$3" token
+  token="$(jq -er '.botToken' "$CREDENTIALS")"
+  printf 'url = "%s/bot%s/%s"\n' "$TG_CLI_TELEGRAM_URL" "$token" "$method" |
+    curl -fsS --max-time 30 --config - -F "chat_id=$AGY_CHAT" -F "message_thread_id=$AGY_TOPIC" -F "$field=@$file"
+}
+
+agy_cleanup() {
+  local status=$?
+  if [ -n "${AGY_TOPIC:-}" ]; then
+    agy_telegram closeForumTopic "$(jq -n --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
+      '{chat_id:$chat,message_thread_id:$topic}')" >/dev/null || true
+  fi
+  $TMUX_TEST kill-server 2>/dev/null || true
+  if [ -n "${AGY_RELAY_PID:-}" ]; then
+    kill "$AGY_RELAY_PID" 2>/dev/null || true
+    wait "$AGY_RELAY_PID" 2>/dev/null || true
+  fi
+  # The evidence directory is private; the copied Bot credentials are unnecessary afterward.
+  rm -f "$CREDENTIALS" "$CREDENTIALS.pre-routes"
+  echo "Antigravity evidence: $AGY_EVIDENCE"
+  return "$status"
+}
+
+agy_wait() {
+  local seconds="$1" name="$2" deadline
+  shift 2
+  deadline=$((SECONDS + seconds))
+  while ! "$@"; do
+    if (( SECONDS >= deadline )); then
+      agy_capture "timeout-$name"
+      echo "Timed out: $name" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
+agy_capture() {
+  local label="$1" target="${2:-${AGY_PANE:-}}" file
+  file="$(mktemp "$AGY_EVIDENCE/panes/${label//[^[:alnum:]_-]/_}.XXXXXXXX")"
+  if [ -n "$target" ]; then
+    $TMUX_TEST capture-pane -p -t "$target" > "$file" 2>&1 || true
+  else
+    $TMUX_TEST list-panes -a -F '#{session_name} #{pane_id} #{pane_current_command}' > "$file" 2>&1 || true
+  fi
+}
+
+agy_api() {
+  curl -fsS --max-time 15 "http://127.0.0.1:$TEST_PORT/$@"
+}
+
+agy_post() {
+  curl -fsS --max-time 15 -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:$TEST_PORT/$1"
+}
+
+agy_update() {
+  local text="$1" extra="${2:-}" payload
+  [ -n "$extra" ] || extra='{}'
+  agy_capture before-update
+  payload="$(jq -n --arg text "$text" --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
+    --argjson sender "$DEFAULT_CHAT_ID" --argjson msg "$AGY_ANCHOR" --argjson extra "$extra" \
+    '{chat_id:$chat,chat_type:"supergroup",topic_id:$topic,topic_message:true,
+      sender_id:$sender,msg_id:$msg,text:$text}+$extra')"
+  agy_post test/update "$payload" >/dev/null
+  agy_capture after-update
+}
+
+agy_mark() { AGY_BEGIN="$(wc -l < "$AGY_EVIDENCE/telegram.jsonl")"; }
+
+agy_tg() {
+  tail -n "+$((${AGY_BEGIN:-0} + 1))" "$AGY_EVIDENCE/telegram.jsonl" |
+    jq -sc --arg pattern "$1" --argjson topic "$AGY_TOPIC" \
+      'map(select(.ok and (.result|type)=="object")
+        | select(((.result.message_thread_id // .request.message_thread_id // -1)|tonumber)==$topic)
+        | select(tostring|test($pattern))) | last // empty'
+}
+
+agy_tg_seen() { [ -n "$(agy_tg "$1")" ]; }
+agy_expect_tg() { agy_wait "${2:-35}" "Telegram $1" agy_tg_seen "$1"; }
+
+agy_click() {
+  local row="$1" label="$2" data unique messageID text markup payload
+  markup="$(jq -c '.result.reply_markup // .request.reply_markup' <<< "$row")"
+  data="$(jq -er --arg text "$label" '[.inline_keyboard[][] | select(.text | contains($text))][0].callback_data' <<< "$markup")"
+  data="${data#$'\f'}"
+  unique="${data%%|*}"
+  data="${data#*|}"
+  [ "$data" != "$unique" ] || data=""
+  messageID="$(jq -er '.result.message_id // .request.message_id' <<< "$row")"
+  text="$(jq -r '.result.text // .request.text // ""' <<< "$row")"
+  payload="$(jq -n --arg unique "$unique" --arg data "$data" --arg text "$text" \
+    --argjson markup "$markup" --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
+    --argjson sender "$DEFAULT_CHAT_ID" --argjson msg "$messageID" \
+    '{unique:$unique,data:$data,chat_id:$chat,chat_type:"supergroup",topic_id:$topic,
+      sender_id:$sender,msg_id:$msg,text:$text,reply_markup:$markup}')"
+  agy_capture before-button
+  agy_post test/raw-callback "$payload" >/dev/null
+  agy_capture after-button
+}
+
+agy_session_pane() { $TMUX_TEST list-panes -s -t "=$1" -F '#{pane_id}' 2>/dev/null | tail -1; }
+agy_title() { $TMUX_TEST display-message -pt "$AGY_PANE" '#{pane_title}'; }
+agy_ready() {
+  local title
+  title="$(agy_title)" || return 1
+  [[ "$title" == *"[tg-cli-agy:idle:"* ]] && [ "$(check_session_idle "$AGY_PANE")" = idle ]
+}
+agy_conversation() { agy_title | sed -n 's/.*\[tg-cli-agy:[^:]*:\([a-f0-9-]*\)\]$/\1/p'; }
+agy_transcript() {
+  local id="${1:-$(agy_conversation)}"
+  printf '%s/brain/%s/.system_generated/logs/transcript_full.jsonl\n' "$AGY_CONFIG" "$id"
+}
+agy_pid() {
+  local tty
+  tty="$($TMUX_TEST display-message -pt "$AGY_PANE" '#{pane_tty}')"
+  ps -t "${tty#/dev/}" -o pid=,comm=,stat= | awk '$2=="agy" && $3 ~ /\+/ {print $1; exit}'
+}
+agy_view_has() { $TMUX_TEST capture-pane -pt "$AGY_PANE" | rg -- "$1" >/dev/null; }
+agy_idle() { agy_wait 25 "Antigravity idle" agy_ready; agy_capture ready; }
+
+agy_launch() {
+  local name="$1" dir="$2" command="${3:-agy --model deepseek-flash}"
+  mkdir -p "$dir"
+  agy_mark
+  agy_update "/bot_new @$name #$dir $command"
+  agy_wait 15 "pane $name" agy_session_pane "$name" >/dev/null
+  AGY_PANE="$(agy_session_pane "$name")"
+  agy_idle
+  agy_expect_tg 'Antigravity is ready'
+  local message
+  message="$(agy_tg 'Antigravity is ready')"
+  agy_name_and_bind "$name" "$message"
+}
+
+agy_name_and_bind() {
+  local name="$1" message="$2"
+  agy_mark
+  agy_update "/bot_name $name" "$(jq -c '{reply_to_msg_id:.result.message_id,reply_to_text:(.result.text // .request.text)}' <<< "$message")"
+  agy_expect_tg "Session named.*$name"
+  agy_mark
+  agy_update "/bot_bind $name"
+  agy_expect_tg "Bound to this chat"
+}
+
+agy_turn() {
+  local prompt="$1" reply="$2"
+  agy_idle
+  agy_mark
+  agy_update "$prompt"
+  agy_expect_tg "Task Completed.*$reply"
+  agy_idle
+}
+
+agy_hook_count() {
+  local id="$1" event="$2"
+  awk -v id="$id" -v event="Raw hook payload [$event]" 'index($0, event) && index($0, id){n++} END{print n+0}' "$LOG_FILE"
+}
+
+agy_text_count() {
+  local role="$1" tag="$2" file="${3:-$(agy_transcript)}"
+  jq -sr --arg role "$role" --arg tag "$tag" \
+    'map(select(.type==$role and ((.content // "")|contains($tag)))) | length' "$file"
+}
+
+agy_first_button() { jq -r '.result.reply_markup.inline_keyboard[0][0].text // empty' <<< "$1"; }
+
+agy_reply_target() {
+  jq -c '{reply_to_msg_id:.result.message_id,reply_to_text:(.result.text // .request.text // ("📟 "+$pane))}' --arg pane "$AGY_PANE" <<< "$1"
+}
+
+agy_close() {
+  agy_capture before-close
+  agy_post tmux/kill "$(jq -n --arg target "$AGY_PANE" '{target:$target}')" >/dev/null
+  agy_capture after-close
+  AGY_PANE=""
+}

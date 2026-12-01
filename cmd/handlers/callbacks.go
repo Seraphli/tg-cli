@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
@@ -17,6 +18,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
+	"github.com/Seraphli/tg-cli/internal/pairing"
 	tele "gopkg.in/telebot.v3"
 )
 
@@ -145,6 +147,7 @@ func audioExt(fileName, mime string) string {
 // RegisterCallbackHandlers registers all Telegram inline button callback handlers.
 func RegisterCallbackHandlers(bs *types.BotState) {
 	bot := bs.Bot
+	registerAGYHistory(bs)
 	bot.Handle(&tele.InlineButton{Unique: "p"}, func(c tele.Context) error {
 		pageNum, err := strconv.Atoi(c.Data())
 		if err != nil {
@@ -461,6 +464,13 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		if !checkSessionAlive(bs, injector.FormatTarget(*targetPtr)) {
 			return c.Respond(&tele.CallbackResponse{Text: "⚠️ Session disconnected"})
 		}
+		if helpers.DetectBackend(injector.FormatTarget(*targetPtr)) == "agy" {
+			c.Respond()
+			if err := helpers.RestartAGY(bs.SessionState, *targetPtr, sessionID); err != nil {
+				return c.Reply("❌ " + err.Error())
+			}
+			return c.Reply("✅ Antigravity conversation resumed.")
+		}
 		if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, *targetPtr, "/resume "+sessionID); err != nil {
 			logger.Error(fmt.Sprintf("resume inject failed: target=%s session=%s err=%v", injector.FormatTarget(*targetPtr), sessionID, err))
 			return c.Respond(&tele.CallbackResponse{Text: "❌ Injection failed"})
@@ -491,6 +501,22 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		}
 		recordPending(bs, injector.FormatTarget(*targetPtr), c.Message().Chat.ID, c.Message().ID)
 		return c.Respond(&tele.CallbackResponse{Text: "✅ Resuming"})
+	})
+	bot.Handle(&tele.InlineButton{Unique: "agy_perm"}, func(c tele.Context) error {
+		id, decision, _ := strings.Cut(c.Data(), "|")
+		msg := c.Message()
+		if msg == nil || c.Sender() == nil ||
+			(!pairing.IsAllowed(strconv.FormatInt(c.Sender().ID, 10)) && !pairing.IsAllowed(strconv.FormatInt(c.Chat().ID, 10))) {
+			return c.Respond(&tele.CallbackResponse{Text: "Not paired"})
+		}
+		snap, ok := bs.PendingWait.GetSnapshot(id)
+		if !ok || snap.Resolved || snap.ChatID != msg.Chat.ID || snap.MsgID != msg.ID || snap.TopicID != msg.ThreadID {
+			return c.Respond(&tele.CallbackResponse{Text: "Antigravity approval has expired"})
+		}
+		if err := hooks.DecideAGYPermission(bs, snap, decision); err != nil {
+			return c.Respond(&tele.CallbackResponse{Text: err.Error()})
+		}
+		return c.Respond()
 	})
 
 	bot.Handle(&tele.InlineButton{Unique: "bind_select"}, func(c tele.Context) error {
@@ -813,6 +839,17 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to load config"})
 		}
 		switch {
+		case data == "session_agy":
+			if state.Step == "session" && state.Command == "" {
+				state.Command = "agy"
+				if err := writeLaunchState(state); err != nil {
+					return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save session choice"})
+				}
+				text, menu := launchNameView(state, cfg.DefaultSessionName)
+				c.Respond()
+				_, err := helpers.RetryEdit(bot, c.Message(), text, menu, tele.ModeHTML)
+				return err
+			}
 		case data == "session_default":
 			state.SessionName = cfg.DefaultSessionName
 			c.Bot().Edit(c.Message(), fmt.Sprintf("📦 Session name\n✅ %s", state.SessionName))
@@ -1154,7 +1191,7 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		if err != nil {
 			return c.Respond(&tele.CallbackResponse{Text: fmt.Sprintf("❌ %v", err)})
 		}
-		menu := buildPermSubMenu(finalMode)
+		menu := buildPermSubMenu(finalMode, helpers.DetectBackend(tmuxStr) == "agy")
 		bs.SettingsMenuMsgs.Store(c.Message().ID, tmuxStr)
 		appendBackButton(menu)
 		helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("🔒 <b>Permission Mode</b>\n📟 %s\nCurrent: %s", notify.FormatPaneID(tmuxStr), finalMode), menu, tele.ModeHTML)

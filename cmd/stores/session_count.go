@@ -8,6 +8,28 @@ type SessionCountStore struct {
 	mu      sync.Mutex
 	Offsets map[string]int64
 	Locks   map[string]*sync.Mutex
+	agy     sync.Map
+}
+
+type AGYToolResult struct {
+	ID, Tool, Error string
+	Step            int
+}
+
+type AGYTurnProgress struct {
+	Turn     string
+	LastText int
+	Stopped  bool
+	Tools    []AGYToolResult
+}
+
+// AGYProgress is accessed on the session's Hook FIFO.
+func (s *SessionCountStore) AGYProgress(id string) *AGYTurnProgress {
+	if v, ok := s.agy.Load(id); ok {
+		return v.(*AGYTurnProgress)
+	}
+	v, _ := s.agy.LoadOrStore(id, &AGYTurnProgress{})
+	return v.(*AGYTurnProgress)
 }
 
 // NewSessionCountStore creates an empty SessionCountStore.
@@ -34,4 +56,5 @@ func (s *SessionCountStore) Cleanup(sessionID string) {
 	defer s.mu.Unlock()
 	delete(s.Offsets, sessionID)
 	delete(s.Locks, sessionID)
+	s.agy.Delete(sessionID)
 }

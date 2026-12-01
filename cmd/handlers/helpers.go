@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
@@ -248,7 +249,13 @@ func handleEscapeCommand(c tele.Context, target injector.TmuxTarget) error {
 
 // handleInterruptCommand handles /t and /stop: Escape only while the agent is busy or a dialog is pending.
 func handleInterruptCommand(bs *types.BotState, c tele.Context, target injector.TmuxTarget) error {
-	sent, err := helpers.InterruptIfBusy(bs.Bot, bs.PendingWait, bs.PendingMsgStore, bs.HookRunning, extractTarget, target)
+	var sent bool
+	var err error
+	if helpers.IsAGYTarget(bs.SessionState, injector.FormatTarget(target)) {
+		sent, err = hooks.InterruptAGY(bs, target)
+	} else {
+		sent, err = helpers.InterruptIfBusy(bs.Bot, bs.PendingWait, bs.PendingMsgStore, bs.HookRunning, extractTarget, target)
+	}
 	if err != nil {
 		return c.Reply(fmt.Sprintf("❌ Escape failed: %v", err))
 	}
@@ -388,6 +395,8 @@ func backendDisplayName(backend string) string {
 		return "pi"
 	case "codex":
 		return "Codex"
+	case "agy":
+		return "Antigravity"
 	case "cc":
 		return "Claude Code"
 	default:
@@ -479,16 +488,24 @@ func handleRestartCommand(bs *types.BotState, c tele.Context, target injector.Tm
 	if helpers.IsSessionRunning(bs.HookRunning, tmuxTarget) {
 		return c.Reply("⚠️ Session is busy. Wait for idle before restarting.")
 	}
-	name := backendDisplayName(helpers.DetectBackend(tmuxTarget))
+	backend := helpers.DetectBackend(tmuxTarget)
+	name := backendDisplayName(backend)
 	paneLabel := notify.FormatPaneID(tmuxTarget)
 	msg, err := helpers.RetrySend(bs.Bot, c.Chat(), fmt.Sprintf("🔄 Restarting %s session...\n📟 %s", name, paneLabel), inTopic(topicOf(c.Message()), tele.ModeHTML)...)
 	if err != nil {
 		return err
 	}
 	go func() {
-		if err := doUpgradeSession(bs, tmuxTarget); err != nil {
+		var err error
+		if backend == "agy" {
+			id, _ := bs.SessionState.FindByTarget(tmuxTarget)
+			err = helpers.RestartAGY(bs.SessionState, target, id)
+		} else {
+			err = doUpgradeSession(bs, tmuxTarget)
+		}
+		if err != nil {
 			logger.Error(fmt.Sprintf("handleRestartCommand: doUpgradeSession failed: %v", err))
-			helpers.RetryEdit(bs.Bot, msg, fmt.Sprintf("❌ Restart failed: %s\n📟 %s", err.Error(), paneLabel), tele.ModeHTML)
+			helpers.RetryEdit(bs.Bot, msg, fmt.Sprintf("❌ Restart failed: %s\n📟 %s", markdown.EscapeHTML(err.Error()), paneLabel), tele.ModeHTML)
 			return
 		}
 		helpers.RetryEdit(bs.Bot, msg, fmt.Sprintf("✅ %s session restarted\n📟 %s", name, paneLabel), tele.ModeHTML)
@@ -767,7 +784,7 @@ func RenderSettingsSubmenu(bs *types.BotState, msg *tele.Message, data string) b
 	return true
 }
 
-func buildPermSubMenu(currentMode string) *tele.ReplyMarkup {
+func buildPermSubMenu(currentMode string, isAGY ...bool) *tele.ReplyMarkup {
 	menu := &tele.ReplyMarkup{}
 	modes := []struct{ label, data string }{
 		{"Default", "default"},
@@ -775,6 +792,9 @@ func buildPermSubMenu(currentMode string) *tele.ReplyMarkup {
 		{"Accept edits", "acceptEdits"},
 		{"Auto", "auto"},
 		{"Bypass", "bypass"},
+	}
+	if len(isAGY) > 0 && isAGY[0] {
+		modes = []struct{ label, data string }{{"Default", "default"}, {"Accept edits", "acceptEdits"}, {"Plan", "plan"}}
 	}
 	var row1, row2 []tele.Btn
 	for i, m := range modes {
@@ -789,10 +809,11 @@ func buildPermSubMenu(currentMode string) *tele.ReplyMarkup {
 			row2 = append(row2, btn)
 		}
 	}
-	menu.Inline(
-		menu.Row(row1...),
-		menu.Row(row2...),
-	)
+	rows := []tele.Row{menu.Row(row1...)}
+	if len(row2) > 0 {
+		rows = append(rows, menu.Row(row2...))
+	}
+	menu.Inline(rows...)
 	return menu
 }
 
@@ -961,7 +982,7 @@ func showSettingsPerm(bot *tele.Bot, bs *types.BotState, msg *tele.Message) {
 		helpers.RetryEdit(bot, msg, fmt.Sprintf("🔒 <b>Permission Mode</b>\n\n❌ Detect mode failed: %v", err), menu, tele.ModeHTML)
 		return
 	}
-	menu := buildPermSubMenu(mode)
+	menu := buildPermSubMenu(mode, helpers.DetectBackend(tmuxStr) == "agy")
 	bs.SettingsMenuMsgs.Store(msg.ID, tmuxStr)
 	appendBackButton(menu)
 	helpers.RetryEdit(bot, msg, fmt.Sprintf("🔒 <b>Permission Mode</b>\n📟 %s\nCurrent: %s", notify.FormatPaneID(tmuxStr), mode), menu, tele.ModeHTML)
@@ -1017,6 +1038,15 @@ func showSettingsRoutes(bot *tele.Bot, bs *types.BotState, msg *tele.Message) {
 		keys = append(keys, name)
 		rows = append(rows, menu.Row(menu.Data(fmt.Sprintf("🗑 Unbind: %s", name), "unbind_select", fmt.Sprintf("%d", idx))))
 		idx++
+	}
+	for id, info := range bs.SessionState.All() {
+		if agyHistoryRoute(info, id, routes, msg.Chat.ID, msg.ThreadID) {
+			label := info.Name
+			if label == "" {
+				label = info.TmuxTarget
+			}
+			rows = append(rows, menu.Row(menu.Data("History · "+label, "agy_history", id)))
+		}
 	}
 	if msg.Chat.Type == tele.ChatGroup || msg.Chat.Type == tele.ChatSuperGroup {
 		sessions := bs.SessionState.All()

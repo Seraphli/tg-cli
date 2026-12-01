@@ -160,6 +160,12 @@ func busyStateFor(ctx context.Context, hookRunning *stores.HookRunningStateStore
 		if viewport, _ := capturePane(ctx, tmuxTarget); piCompacting(viewport) {
 			return stores.BusyCompacting, ""
 		}
+	case "agy":
+		viewport, _ := capturePane(ctx, tmuxTarget)
+		if ParseAGYView(viewport, title).State == AGYEmpty {
+			return stores.BusyIdle, ""
+		}
+		return stores.BusyWorking, ""
 	}
 	if storeOrTitleBusy(hookRunning, backend, tmuxTarget, title) {
 		return stores.BusyWorking, ""

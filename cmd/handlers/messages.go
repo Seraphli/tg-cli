@@ -653,6 +653,10 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 	}
 	// Use FindByMsgIDSnapshot — safe because replyTo.ID is a real TG message ID
 	if snap, ok := bs.PendingWait.FindByMsgIDSnapshot(replyTo.ID); ok {
+		if helpers.IsAGYTarget(bs.SessionState, snap.TmuxTarget) {
+			sendFeedback(snap.TmuxTarget)
+			return InjectMessage(bs, snap.TmuxTarget, injectionText, imagePath)
+		}
 		switch snap.ToolName {
 		default:
 			// Cancel perm via DoCancelPerm (msgID-based — safe for TG message paths, any non-AskQ tool is a PermReq)
@@ -867,6 +871,9 @@ func RegisterMessageHandlers(bs *types.BotState) {
 		chatID := strconv.FormatInt(c.Chat().ID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
 			return c.Reply("Not paired. Use /bot_pair first.")
+		}
+		if handled, err := handleAGYDraftReply(bs, c); handled {
+			return err
 		}
 		if c.Message().ReplyTo == nil || isTopicRootReply(c.Message()) {
 			if c.Chat().Type == "group" || c.Chat().Type == "supergroup" {

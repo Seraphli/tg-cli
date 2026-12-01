@@ -5,10 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/handlers"
@@ -137,6 +134,7 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		w.WriteHeader(200)
 	})
 	mux.HandleFunc("/session/list", func(w http.ResponseWriter, r *http.Request) {
+		helpers.DiscoverAGYSessions(bs.SessionState)
 		sessions := bs.SessionState.All()
 		type sessionListItem struct {
 			ID             string `json:"id"`
@@ -177,13 +175,6 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		}
 		noTools := r.URL.Query().Get("no_tools") == "true" || r.URL.Query().Get("no_tools") == "1"
 
-		// Tools that are filtered out when no_tools=true (AskUserQuestion is NOT in this list)
-		filteredTools := map[string]bool{
-			"Bash": true, "Read": true, "Write": true, "Edit": true,
-			"Glob": true, "Grep": true, "Agent": true, "WebFetch": true,
-			"WebSearch": true, "NotebookEdit": true,
-		}
-
 		// Find session by name and get session ID for context lookup
 		var info *stores.SessionInfo
 		var sessionID string
@@ -199,124 +190,10 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
-
-		// Use stored transcript path directly (works for both CC and Codex)
-		jsonlPath := info.TranscriptPath
-		if jsonlPath == "" {
-			home, _ := os.UserHomeDir()
-			jsonlPath = filepath.Join(home, ".claude", "projects", helpers.ProjectSlug(info.CWD), sessionID+".jsonl")
-		}
-		if _, err := os.Stat(jsonlPath); err != nil {
+		result, err := helpers.ReadSessionLog(info, sessionID, maxLines, noTools)
+		if err != nil {
 			http.Error(w, "transcript not found", http.StatusNotFound)
 			return
-		}
-		type fileEntry struct {
-			path    string
-			modTime time.Time
-		}
-		jsonlFiles := []fileEntry{{path: jsonlPath, modTime: time.Now()}}
-
-		// formatToolDetail formats human-readable tool details based on tool name and input
-		formatToolDetail := func(toolName string, input map[string]interface{}) string {
-			truncate := func(s string, n int) string {
-				if len(s) > n {
-					return s[:n] + "..."
-				}
-				return s
-			}
-			switch toolName {
-			case "AskUserQuestion":
-				// AskUserQuestion input has a "questions" array
-				if questions, ok := input["questions"].([]interface{}); ok && len(questions) > 0 {
-					var parts []string
-					for qi, q := range questions {
-						qMap, _ := q.(map[string]interface{})
-						if qMap == nil {
-							continue
-						}
-						header, _ := qMap["header"].(string)
-						question, _ := qMap["question"].(string)
-						line := fmt.Sprintf("Q%d %q: %s", qi+1, header, question)
-						if opts, ok := qMap["options"].([]interface{}); ok {
-							for i, o := range opts {
-								oMap, _ := o.(map[string]interface{})
-								if oMap != nil {
-									label, _ := oMap["label"].(string)
-									line += fmt.Sprintf("\n  %d. %s", i+1, label)
-								} else {
-									line += fmt.Sprintf("\n  %d. %v", i+1, o)
-								}
-							}
-						}
-						parts = append(parts, line)
-					}
-					return strings.Join(parts, "\n")
-				}
-				return "AskUserQuestion"
-			case "Bash":
-				cmd, _ := input["command"].(string)
-				desc, _ := input["description"].(string)
-				if desc != "" {
-					return truncate(cmd, 200) + "\nℹ️ " + desc
-				}
-				return truncate(cmd, 200)
-			case "Edit":
-				fp, _ := input["file_path"].(string)
-				oldStr, _ := input["old_string"].(string)
-				newStr, _ := input["new_string"].(string)
-				detail := fp
-				if oldStr != "" {
-					detail += "\nOld: " + truncate(oldStr, 80)
-				}
-				if newStr != "" {
-					detail += "\nNew: " + truncate(newStr, 80)
-				}
-				return detail
-			case "Write", "Read":
-				fp, _ := input["file_path"].(string)
-				if fp == "" {
-					fp, _ = input["path"].(string) // pi's field is `path`
-				}
-				return fp
-			case "ls": // pi (lowercase, no CC analogue): the listed directory path
-				p, _ := input["path"].(string)
-				return p
-			case "Glob", "Grep":
-				pat, _ := input["pattern"].(string)
-				return pat
-			case "Agent":
-				desc, _ := input["description"].(string)
-				return truncate(desc, 200)
-			default:
-				return toolName
-			}
-		}
-
-		var result []helpers.TranscriptLogEntry
-
-		for _, jf := range jsonlFiles {
-			if len(result) >= maxLines {
-				break
-			}
-			f, err := os.Open(jf.path)
-			if err != nil {
-				continue
-			}
-			var fileEntries []helpers.TranscriptLogEntry
-			if info.Backend == "codex" {
-				fileEntries = helpers.ParseCodexTranscript(f, noTools, filteredTools, formatToolDetail)
-			} else if info.Backend == "pi" {
-				fileEntries = helpers.ParsePiTranscript(f, noTools, filteredTools, formatToolDetail)
-			} else {
-				fileEntries = helpers.ParseCCTranscript(f, noTools, filteredTools, formatToolDetail)
-			}
-			f.Close()
-			result = append(result, fileEntries...)
-		}
-
-		// Trim to maxLines (keep the most recent entries)
-		if len(result) > maxLines {
-			result = result[len(result)-maxLines:]
 		}
 
 		// Build context usage strings

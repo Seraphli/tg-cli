@@ -221,6 +221,10 @@ func runBusyTick(bs *BotState) {
 		if prev != stores.BusyIdle && state == stores.BusyIdle && info.Backend == "codex" {
 			notifyCodexTurnError(bs, sid, info)
 		}
+		if prev != stores.BusyIdle && state == stores.BusyIdle && info.Backend == "agy" &&
+			helpers.DetectBackend(target) == "agy" && bs.InjectQueue.HasItems(target) {
+			go flushInjectQueue(bs, target, "")
+		}
 
 		chat, _, topic := helpers.ResolveChat(bs.SessionState, target)
 		// The private chat (the paired user's own chat) gets no busy status message: a stored one is deleted at the

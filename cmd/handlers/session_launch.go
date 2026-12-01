@@ -126,11 +126,8 @@ func AskSessionName(bs *types.BotState, bot *tele.Bot, chatID int64, state *Laun
 		logger.Error(fmt.Sprintf("askSessionName: failed to load config: %v", err))
 		return
 	}
-	sel := &tele.ReplyMarkup{}
-	btnDefault := sel.Data(fmt.Sprintf("Use default: %s", cfg.DefaultSessionName), "bot_new", "session_default")
-	btnCancel := sel.Data("❌ Cancel", "bot_new", "cancel")
-	sel.Inline(sel.Row(btnDefault, btnCancel))
-	sent, err := helpers.RetrySend(bot, &tele.Chat{ID: chatID}, fmt.Sprintf("📦 Session name\nDefault: %s\n\n💡 Click the button to use default, or reply to this message with a custom name.", markdown.EscapeHTML(cfg.DefaultSessionName)), launchSendOpts(state, sel)...)
+	text, menu := launchNameView(state, cfg.DefaultSessionName)
+	sent, err := helpers.RetrySend(bot, &tele.Chat{ID: chatID}, text, launchSendOpts(state, menu)...)
 	if err != nil {
 		logger.Error(fmt.Sprintf("askSessionName: failed to send: %v", err))
 		return
@@ -143,6 +140,20 @@ func AskSessionName(bs *types.BotState, bot *tele.Bot, chatID int64, state *Laun
 	}
 	bs.LaunchPending.Store(sent.ID, state)
 	logger.Info(fmt.Sprintf("askSessionName: sent msg_id=%d uuid=%s buttons=1", sent.ID, state.UUID))
+}
+
+func launchNameView(state *LaunchState, defaultName string) (string, *tele.ReplyMarkup) {
+	menu := &tele.ReplyMarkup{}
+	rows := []tele.Row{menu.Row(menu.Data("Use default: "+defaultName, "bot_new", "session_default"), menu.Data("❌ Cancel", "bot_new", "cancel"))}
+	title := "📦 Session name"
+	if state.Command == "" {
+		rows = append(rows, menu.Row(menu.Data("Antigravity", "bot_new", "session_agy")))
+	} else if state.Command == "agy" {
+		title += " · Antigravity"
+	}
+	menu.Inline(rows...)
+	text := title + "\nDefault: " + markdown.EscapeHTML(defaultName) + "\n\n💡 Use the default or reply with a custom name."
+	return text, menu
 }
 
 // AskWorkDir sends a TG directory browser message for the user to pick a working directory.
@@ -198,6 +209,21 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 			state.WorkDir = home + state.WorkDir[1:]
 		}
 	}
+	cmd := state.Command
+	if cmd == "" {
+		cmd = cfg.ClaudeCommand
+	}
+	words := strings.Fields(cmd)
+	launchAGY := len(words) > 0 && filepath.Base(strings.Trim(words[0], "'\"")) == "agy"
+	if launchAGY {
+		dir, err := helpers.CanonicalAGYWorkDir(state.WorkDir)
+		if err != nil {
+			helpers.RetrySend(bot, &tele.Chat{ID: chatID}, "❌ "+markdown.EscapeHTML(err.Error()), launchSendOpts(state)...)
+			DeleteLaunchState(state.UUID)
+			return
+		}
+		state.WorkDir = dir
+	}
 	state.Step = "launching"
 	if err := writeLaunchState(state); err != nil {
 		logger.Error(fmt.Sprintf("executeLaunch: failed to write launch state: %v", err))
@@ -232,14 +258,29 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 		logger.Info(fmt.Sprintf("executeLaunch: created session=%s pane=%s", state.SessionName, paneID))
 	}
 	target := injector.TmuxTarget{PaneID: paneID}
-	cmd := state.Command
-	if cmd == "" {
-		cmd = cfg.ClaudeCommand
-	}
 	if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, cmd); err != nil {
 		logger.Error(fmt.Sprintf("executeLaunch: InjectText failed: pane=%s cmd=%s err=%v", paneID, cmd, err))
 		helpers.RetrySend(bot, &tele.Chat{ID: chatID}, fmt.Sprintf("❌ Failed to inject command to pane %s: %s", markdown.EscapeHTML(paneID), markdown.EscapeHTML(err.Error())), launchSendOpts(state)...)
 		DeleteLaunchState(state.UUID)
+		return
+	}
+	if launchAGY {
+		defer DeleteLaunchState(state.UUID)
+		bs.LaunchPending.Delete(state.MsgID)
+		err := helpers.WaitAGYReady(target, state.WorkDir, "", true)
+		if err == nil {
+			var id string
+			id, err = helpers.RegisterAGYPane(bs.SessionState, target)
+			if err == nil && state.AgentName != "" {
+				bs.SessionState.SetName(id, state.AgentName)
+			}
+		}
+		msg := "Antigravity is ready."
+		if err != nil {
+			msg = "❌ " + markdown.EscapeHTML(err.Error())
+		}
+		msg += "\n📟 " + paneID
+		helpers.RetrySend(bot, &tele.Chat{ID: chatID}, msg, launchSendOpts(state)...)
 		return
 	}
 	go func() {

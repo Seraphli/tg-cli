@@ -354,6 +354,7 @@ func init() {
 	SetupCmd.Flags().BoolVar(&setupUninstallFlag, "uninstall", false, "Remove hooks for this instance")
 	SetupCmd.Flags().StringVar(&setupSettingsFlag, "settings", "", "Target settings file path (default: ~/.claude/settings.json)")
 	SetupCmd.Flags().Bool("skip-tmux", false, "Skip tmux hook registration")
+	SetupCmd.Flags().Bool("skip-agy", false, "Skip Antigravity hook registration")
 	SetupCmd.Flags().String("tmux-server", "", "Tmux server socket name (for -L flag)")
 	SetupCmd.Flags().String("tmux-conf", "", "Custom tmux.conf path (default: ~/.tmux.conf)")
 }
@@ -584,6 +585,12 @@ func runSetup(cmd *cobra.Command, args []string) {
 		fmt.Fprintf(os.Stderr, "Warning: failed to install agent skill doc: %v\n", err)
 	} else {
 		fmt.Printf("Skill doc installed: %s\n", agentDocPath)
+	}
+	skipAGY, _ := cmd.Flags().GetBool("skip-agy")
+	if !skipAGY {
+		if err := configureAGY(home, hookBin, port, setupUninstallFlag); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Antigravity setup failed: %v\n", err)
+		}
 	}
 	// Register Codex hooks (write to ~/.codex/hooks.json)
 	if !setupUninstallFlag {

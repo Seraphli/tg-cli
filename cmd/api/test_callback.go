@@ -336,9 +336,15 @@ func RegisterTestEndpoints(mux *http.ServeMux, bs *types.BotState) {
 			SenderID     int64  `json:"sender_id"`
 			Text         string `json:"text"`
 			ReplyToMsgID int    `json:"reply_to_msg_id"`
+			ReplyToText  string `json:"reply_to_text"`
 			TopicMessage bool   `json:"topic_message"`
 			MsgID        int    `json:"msg_id"`
-			Document     *struct {
+			Caption      string `json:"caption"`
+			AlbumID      string `json:"media_group_id"`
+			Photo        *struct {
+				FileID string `json:"file_id"`
+			} `json:"photo"`
+			Document *struct {
 				FileID   string `json:"file_id"`
 				FileName string `json:"file_name"`
 			} `json:"document"`
@@ -369,10 +375,15 @@ func RegisterTestEndpoints(mux *http.ServeMux, bs *types.BotState) {
 			Sender:       &tele.User{ID: req.SenderID},
 			ThreadID:     req.TopicID,
 			Text:         req.Text,
+			Caption:      req.Caption,
+			AlbumID:      req.AlbumID,
 			TopicMessage: req.TopicMessage,
 		}
 		if req.ReplyToMsgID != 0 {
-			msg.ReplyTo = &tele.Message{ID: req.ReplyToMsgID, Chat: msg.Chat}
+			msg.ReplyTo = &tele.Message{ID: req.ReplyToMsgID, Chat: msg.Chat, Text: req.ReplyToText}
+		}
+		if req.Photo != nil {
+			msg.Photo = &tele.Photo{File: tele.File{FileID: req.Photo.FileID}}
 		}
 		if req.Document != nil {
 			msg.Document = &tele.Document{File: tele.File{FileID: req.Document.FileID}, FileName: req.Document.FileName}
@@ -403,11 +414,15 @@ func RegisterTestEndpoints(mux *http.ServeMux, bs *types.BotState) {
 			return
 		}
 		var req struct {
-			Unique   string `json:"unique"`
-			Data     string `json:"data"`
-			ChatID   int64  `json:"chat_id"`
-			SenderID int64  `json:"sender_id"`
-			MsgID    int    `json:"msg_id"`
+			Unique   string            `json:"unique"`
+			Data     string            `json:"data"`
+			ChatID   int64             `json:"chat_id"`
+			ChatType string            `json:"chat_type"`
+			SenderID int64             `json:"sender_id"`
+			MsgID    int               `json:"msg_id"`
+			TopicID  int               `json:"topic_id"`
+			Text     string            `json:"text"`
+			Markup   *tele.ReplyMarkup `json:"reply_markup"`
 			ReplyTo  *struct {
 				ID    int `json:"id"`
 				Voice *struct {
@@ -428,7 +443,7 @@ func RegisterTestEndpoints(mux *http.ServeMux, bs *types.BotState) {
 			return
 		}
 		synthID := int(atomic.AddInt64(&testUpdateSeq, 1))
-		chat := &tele.Chat{ID: req.ChatID}
+		chat := &tele.Chat{ID: req.ChatID, Type: tele.ChatType(req.ChatType)}
 		// V is the ORIGINAL media message a real Telegram callback carries as Message.ReplyTo — a SINGLE
 		// level only (Telegram strips any further nesting), matching what handlers like "vretry" expect.
 		var replyTo *tele.Message
@@ -448,13 +463,18 @@ func RegisterTestEndpoints(mux *http.ServeMux, bs *types.BotState) {
 		// "\f" + unique + "|" + payload. This endpoint always PREPENDS that framing itself — callers
 		// supply only the unframed unique + payload, so ProcessUpdate's cbackRx match routes to the REAL
 		// registered handler for `unique` (e.g. "vretry"), not the /test/callback synthetic echo.
+		callbackData := "\f" + req.Unique
+		if req.Data != "" {
+			callbackData += "|" + req.Data
+		}
 		u := tele.Update{
 			ID: synthID,
 			Callback: &tele.Callback{
-				ID:      strconv.Itoa(synthID),
-				Sender:  &tele.User{ID: req.SenderID},
-				Message: &tele.Message{ID: req.MsgID, Chat: chat, ReplyTo: replyTo},
-				Data:    "\f" + req.Unique + "|" + req.Data,
+				ID:     strconv.Itoa(synthID),
+				Sender: &tele.User{ID: req.SenderID},
+				Message: &tele.Message{ID: req.MsgID, Chat: chat, ReplyTo: replyTo, Text: req.Text,
+					ThreadID: req.TopicID, TopicMessage: req.TopicID > 0, ReplyMarkup: req.Markup},
+				Data: callbackData,
 			},
 		}
 		logger.Info(fmt.Sprintf("Test raw-callback: synth_id=%d unique=%s data=%s chat=%d msg_id=%d sender=%d has_reply_to=%t",

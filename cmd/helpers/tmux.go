@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -78,6 +79,16 @@ func GetPaneLabel(tmuxTarget string, formatPaneID func(string) string) string {
 // DetectPermMode captures pane content and detects the current CC permission mode.
 // Returns (mode, rawContent, error). Mode is one of: "default", "plan", "auto", "acceptEdits", "bypass", "question".
 func DetectPermMode(t injector.TmuxTarget) (string, string, error) {
+	if GetPaneCommand(injector.FormatTarget(t)) == "agy" {
+		view, err := ReadAGYView(t)
+		if err != nil {
+			return "", "", err
+		}
+		if view.Mode == "" {
+			return "", "", fmt.Errorf("Antigravity mode is unavailable while its input box is closed")
+		}
+		return view.Mode, "", nil
+	}
 	content, err := injector.CapturePane(t)
 	if err != nil {
 		return "", "", err
@@ -109,6 +120,9 @@ func DetectPermMode(t injector.TmuxTarget) (string, string, error) {
 // SwitchPermMode cycles BTab until the target mode is reached.
 // Returns the final mode name or error if target mode is not available.
 func SwitchPermMode(t injector.TmuxTarget, targetMode string) (string, error) {
+	if GetPaneCommand(injector.FormatTarget(t)) == "agy" {
+		return SwitchAGYMode(t, targetMode)
+	}
 	startMode, _, err := DetectPermMode(t)
 	if err != nil {
 		return "", err
@@ -219,6 +233,8 @@ func detectBackend(command string, cliCommand func() string) string {
 		return "codex"
 	case "pi":
 		return "pi"
+	case "agy":
+		return "agy"
 	case "node":
 		for _, token := range strings.Fields(cliCommand()) {
 			base := filepath.Base(token)
