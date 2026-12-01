@@ -7,8 +7,50 @@ work="$AGY_EVIDENCE/approval"
 if [ "${E2E_AGY_CASE:-}" != TC7 ]; then
 agy_launch approval "$work"
 printf '%s\n' 'AGY_TOOL_SUCCESS_881B' > "$work/success.txt"
+bot_log_start="$(wc -l < "$LOG_FILE")"
+touch "$AGY_EVIDENCE/flood-tool-once"
 agy_turn "Use read_file on $work/success.txt exactly once. After reading it, reply with its exact content." AGY_TOOL_SUCCESS_881B
 agy_expect_tg 'editMessage.*(Result|Done)'
+tool_evidence="$AGY_EVIDENCE/tc6-telegram.jsonl"
+tail -n "+$((AGY_BEGIN + 1))" "$AGY_EVIDENCE/telegram.jsonl" > "$tool_evidence"
+python3 - "$tool_evidence" "$AGY_TOPIC" <<'PY' || fail "TC6: Telegram tool retry did not preserve one ordered notification"
+import json
+import sys
+
+topic = int(sys.argv[2])
+floods, sends, edits, replies = [], [], [], []
+with open(sys.argv[1], encoding="utf-8") as evidence:
+    for index, line in enumerate(evidence, 1):
+        row = json.loads(line)
+        request = row["request"] or {}
+        result = row.get("result")
+        if not isinstance(result, dict):
+            result = {}
+        if (result.get("message_thread_id") or request.get("message_thread_id")) != topic:
+            continue
+        method = row["method"]
+        html = request.get("rich_message", {}).get("html", "")
+        read = "🔧 [approval] Read" in html and "/approval/success.txt" in html
+        if method == "sendRichMessage" and read:
+            if row.get("injected_429") and row["http"] == 429:
+                floods.append(index)
+            if row["ok"]:
+                sends.append((index, result["message_id"]))
+        elif method == "editMessageText" and read and "Result" in html and row["ok"]:
+            edits.append((index, result["message_id"]))
+        elif method == "sendRichMessage" and row["ok"] and "Task Completed" in html and "AGY_TOOL_SUCCESS_881B" in html:
+            replies.append(index)
+
+assert len(floods) == len(sends) == len(edits) == len(replies) == 1, (
+    f"Expected one injected 429, Read send, result edit and final reply. "
+    f"Observed {len(floods)}, {len(sends)}, {len(edits)}, {len(replies)}"
+)
+(sent_at, sent_id), (edited_at, edited_id) = sends[0], edits[0]
+assert sent_id == edited_id, "The result edit targeted a different message"
+assert floods[0] < sent_at < edited_at < replies[0], "The acknowledgement order did not match the tool flow"
+PY
+tail -n "+$((bot_log_start + 1))" "$LOG_FILE" | grep -F 'FloodError on sendRichMessage' >/dev/null ||
+  fail "TC6: the bot did not observe the injected Telegram flood response"
 id="$(agy_conversation)"
 [ "$(agy_hook_count "$id" PreToolUse)" = 1 ] && [ "$(agy_hook_count "$id" PostToolUse)" = 1 ] ||
   fail "TC6: expected one native PreToolUse and PostToolUse"

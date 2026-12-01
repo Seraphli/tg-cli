@@ -10,7 +10,7 @@ agy_sandbox() {
     http://127.0.0.1:*) ;;
     *) echo "Antigravity E2E requires a loopback Gemini relay." >&2; exit 1 ;;
   esac
-  [ "$(agy --version)" = "1.5.20" ] || { echo "Antigravity E2E requires agy 1.5.20." >&2; exit 1; }
+  [ "$(agy --version)" = "1.5.21" ] || { echo "Antigravity E2E requires agy 1.5.21." >&2; exit 1; }
   export AGY_EVIDENCE
   AGY_EVIDENCE="$(mktemp -d /tmp/tg-cli-agy-e2e.XXXXXXXX)"
   mkdir -p "$AGY_EVIDENCE"/{config,claude,gemini,xdg,panes}
@@ -70,14 +70,15 @@ agy_telegram() {
   local method="$1" data="$2" token
   token="$(jq -er '.botToken' "$CREDENTIALS")"
   printf 'url = "%s/bot%s/%s"\n' "$TG_CLI_TELEGRAM_URL" "$token" "$method" |
-    curl -fsS --max-time 20 --config - -H 'Content-Type: application/json' -d "$data"
+    curl -fsS --max-time 20 --config - -H 'X-AGY-E2E-Harness: 1' -H 'Content-Type: application/json' -d "$data"
 }
 
 agy_upload() {
   local file="$1" method="$2" field="$3" token
   token="$(jq -er '.botToken' "$CREDENTIALS")"
   printf 'url = "%s/bot%s/%s"\n' "$TG_CLI_TELEGRAM_URL" "$token" "$method" |
-    curl -fsS --max-time 30 --config - -F "chat_id=$AGY_CHAT" -F "message_thread_id=$AGY_TOPIC" -F "$field=@$file"
+    curl -fsS --max-time 30 --config - -H 'X-AGY-E2E-Harness: 1' \
+      -F "chat_id=$AGY_CHAT" -F "message_thread_id=$AGY_TOPIC" -F "$field=@$file"
 }
 
 agy_cleanup() {
@@ -95,6 +96,11 @@ agy_cleanup() {
   rm -f "$CREDENTIALS" "$CREDENTIALS.pre-routes"
   echo "Antigravity evidence: $AGY_EVIDENCE"
   return "$status"
+}
+
+agy_cooldown() {
+  printf 'Waiting 55s for the test Telegram chat before %s\n' "$1"
+  sleep 55
 }
 
 agy_wait() {

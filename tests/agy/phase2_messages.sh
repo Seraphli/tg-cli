@@ -180,6 +180,7 @@ agy_api 'session/log?name=messages&lines=20' | jq -e '.messages|any(.tool=="Read
   fail "TC3: Read was absent from unfiltered CLI history"
 pass "TC3: real topic replies, long Markdown pagination and shared history query"
 
+agy_cooldown 'TC4 voice and media'
 agy_mark
 espeak -s 135 -w "$work/speech.wav" 'Good morning from the telegram test. Reply with the word pineapple.'
 ffmpeg -loglevel error -i "$work/speech.wav" -c:a libopus "$work/speech.ogg"
@@ -187,6 +188,16 @@ voice="$(agy_upload "$work/speech.ogg" sendVoice voice | jq -er '.result.voice.f
 agy_update "" "$(jq -nc --arg id "$voice" '{voice:{file_id:$id}}')"
 agy_expect_tg 'Task Completed.*[Pp]ineapple'
 agy_idle
+agy_expect_tg 'editMessageText.*🗣️.*[Pp]ineapple'
+jq -se '[.[] | select(.type=="USER_INPUT" and ((.content // "") | test("reply with the word pineapple"; "i")))] | length == 1' \
+  "$(agy_transcript)" >/dev/null || fail "TC4: voice text was not submitted exactly once"
+tail -n "+$((AGY_BEGIN + 1))" "$AGY_EVIDENCE/telegram.jsonl" |
+  jq -se --argjson topic "$AGY_TOPIC" '
+    [.[] | select(.ok and .method=="sendRichMessage" and (.result | type)=="object")
+      | select(((.result.message_thread_id // .request.message_thread_id // -1) | tonumber)==$topic)
+      | .result.rich_message | tostring
+      | select(contains("Task Completed") and test("pineapple"; "i"))] | length == 1
+  ' >/dev/null || fail "TC4: Telegram did not acknowledge exactly one rich voice reply"
 
 python3 - "$work/color.png" <<'PY'
 import struct

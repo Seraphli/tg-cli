@@ -107,7 +107,7 @@ run_phase() {
   rm -f "$TEST_CONFIG_DIR/.phase-validated" 2>/dev/null || true
   bash "$script" || rc=$?
   if [ "$BACKEND" = agy ]; then
-    rm -f "$AGY_EVIDENCE/hold-model" "$AGY_EVIDENCE/fail-model"
+    rm -f "$AGY_EVIDENCE/hold-model" "$AGY_EVIDENCE/fail-model" "$AGY_EVIDENCE/flood-tool-once"
   fi
   if [ $rc -ne 0 ]; then
     if [ "$BACKEND" = agy ]; then
@@ -228,6 +228,9 @@ if [ "$BACKEND" = agy ]; then
       num="${num#phase}"
       [ -z "$PHASE_START" ] || [ "$num" -ge "$PHASE_START" ] || continue
       [ -z "$PHASE_END" ] || [ "$num" -le "$PHASE_END" ] || continue
+      if [ "$num" = 4 ] || [ "$num" = 5 ]; then
+        agy_cooldown "phase $num"
+      fi
       run_phase "$phase"
     done
   fi

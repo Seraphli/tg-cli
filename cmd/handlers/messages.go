@@ -256,10 +256,8 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 	if existing != nil {
 		verb = "Retrying"
 	}
-	// displayEngine is set once and never reassigned: the ticker goroutine reads it concurrently with the
-	// handler goroutine until close(done)/wg.Wait() below, so it must stay immutable ([P.Step 2] round-1
-	// D1 fix). The engine actually returned by the transcription call goes into its own variable
-	// (resultEngine, below) instead of being written back here.
+	// The status goroutine uses this label throughout transcription. Keep it separate from the
+	// engine returned by the transcriber.
 	displayEngine := forcedEngine
 	if displayEngine == "" {
 		displayEngine = cfg.VoiceEngine
@@ -282,18 +280,21 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 		logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=%s", status.msgID(), audioStatusStateTag(initialText, verb)))
 	}
 
-	done := make(chan struct{})
+	statusResult := make(chan string, 1)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		tick, stop := statusTickerFn()
-		defer stop()
 		for {
 			select {
 			case <-tick:
 				updateAudioStatus(status, ticket, verb, displayEngine)
-			case <-done:
+			case transcript, ok := <-statusResult:
+				stop()
+				if ok && status.update(transcript, &tele.ReplyMarkup{}) {
+					logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=done", status.msgID()))
+				}
 				return
 			}
 		}
@@ -301,7 +302,7 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 
 	path, err := downloadAudio(bot, fileID, ext)
 	if err != nil {
-		close(done)
+		close(statusResult)
 		wg.Wait()
 		audioQueueLeave(ticket)
 		failAudioStatus(status, c, cfg, err)
@@ -322,8 +323,10 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 	duration := statusNowFn().Sub(start)
 	audioQueueLeave(ticket)
 
-	close(done)
-	wg.Wait()
+	if err != nil || text == "" {
+		close(statusResult)
+		wg.Wait()
+	}
 
 	if err != nil {
 		logger.Error(fmt.Sprintf("Audio transcription failed: %v", err))
@@ -336,10 +339,10 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 		return nil
 	}
 	logger.Info(fmt.Sprintf("Voice transcribed: engine=%s duration=%s text=%s", resultEngine, duration.Round(time.Millisecond), text))
-	if status.update(voicePrefix+" "+text, &tele.ReplyMarkup{}) {
-		logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=done", status.msgID()))
-	}
-	return processUserInputFn(bs, c, bot, text, true, voicePrefix)
+	statusResult <- voicePrefix + " " + text
+	routeErr := processUserInputFn(bs, c, bot, text, true, voicePrefix)
+	wg.Wait()
+	return routeErr
 }
 
 // isAudioDocument reports whether doc is an audio file, by MIME prefix or filename extension. Used to
