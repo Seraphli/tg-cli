@@ -110,6 +110,7 @@ func routeKey(chatID int64, topicID int) string {
 // route, and the state, stall countdown and display name of the last one seen (the only one when sessions == 1).
 type routeSnapshot struct {
 	sessions  int
+	sessionID string
 	state     stores.BusyState
 	countdown string
 	name      string
@@ -239,6 +240,7 @@ func runBusyTick(bs *BotState) {
 			snapshot[key] = rs
 		}
 		rs.sessions++
+		rs.sessionID = sid
 		rs.state, rs.countdown, rs.name = state, countdown, busyDisplayName(info.Name, target)
 	}
 	// Drop the stored state of targets no longer in SessionState (dead sessions).
@@ -318,6 +320,11 @@ func runBusyTick(bs *BotState) {
 			}
 
 			action := decideBusyAction(ep, shown, lastMark, inBackoff, now)
+			// Never transfer an existing message's button to a different session. Empty owners include
+			// legacy entries and consumed buttons; delete first and let the next tick create a new message.
+			if running && ep != nil && ep.MsgID != 0 && ep.SessionID != rs.sessionID {
+				action = busyDelete
+			}
 
 			switch action {
 			case busyCreate:
@@ -328,7 +335,7 @@ func runBusyTick(bs *BotState) {
 				}
 				sent, sendErr := helpers.RetrySendNoFloat(bs.Bot, &tele.Chat{ID: chatID},
 					statusText(label, 0, shown, countdown),
-					&tele.SendOptions{DisableNotification: true, ThreadID: topicID})
+					&tele.SendOptions{DisableNotification: true, ThreadID: topicID, ReplyMarkup: helpers.BusyInterruptKeyboard()})
 				if sendErr != nil || sent == nil {
 					// Non-retryable or nil: remove the placeholder so the next tick can retry.
 					bs.BusyStatus.Delete(chatID, topicID)
@@ -346,6 +353,7 @@ func runBusyTick(bs *BotState) {
 					ChatID:      chatID,
 					TopicID:     topicID,
 					MsgID:       sent.ID,
+					SessionID:   rs.sessionID,
 					StartedAt:   now,
 					SentAt:      sentNow,
 					LastEditAt:  sentNow,
@@ -367,7 +375,7 @@ func runBusyTick(bs *BotState) {
 				elapsed := now.Sub(ep.StartedAt)
 				sent, sendErr := helpers.RetrySendNoFloat(bs.Bot, &tele.Chat{ID: chatID},
 					statusText(label, elapsed, shown, countdown),
-					&tele.SendOptions{DisableNotification: true, ThreadID: topicID})
+					&tele.SendOptions{DisableNotification: true, ThreadID: topicID, ReplyMarkup: helpers.BusyInterruptKeyboard()})
 				if sendErr != nil || sent == nil {
 					// Resend failed: remove the entry so next tick starts fresh.
 					bs.BusyStatus.Delete(chatID, topicID)
@@ -381,6 +389,7 @@ func runBusyTick(bs *BotState) {
 				// one tick (~2s) later. StartedAt is untouched so the elapsed display stays anchored.
 				sentNow := time.Now()
 				ep.MsgID = sent.ID
+				ep.SessionID = rs.sessionID
 				ep.SentAt = sentNow
 				ep.LastFloatAt = sentNow
 				ep.LastEditAt = sentNow
@@ -391,7 +400,7 @@ func runBusyTick(bs *BotState) {
 			case busyEdit:
 				elapsed := now.Sub(ep.StartedAt)
 				busyMsg := makeBusyMsg(chatID, topicID, ep.MsgID)
-				_, editErr := helpers.RetryEdit(bs.Bot, busyMsg, statusText(label, elapsed, shown, countdown))
+				_, editErr := helpers.RetryEdit(bs.Bot, busyMsg, statusText(label, elapsed, shown, countdown), helpers.BusyInterruptKeyboard())
 				if editErr != nil {
 					if isErrNotFoundToEdit(editErr) {
 						// Message was externally deleted; recreate next tick.
@@ -412,7 +421,7 @@ func runBusyTick(bs *BotState) {
 				delErr := bs.Bot.Delete(busyMsg)
 				if delErr == nil || isErrNotFoundToDelete(delErr) {
 					bs.BusyStatus.Delete(chatID, topicID)
-					logger.Info(fmt.Sprintf("busy status deleted chat=%d topic=%d msg_id=%d (session idle)", chatID, topicID, ep.MsgID))
+					logger.Info(fmt.Sprintf("busy status deleted chat=%d topic=%d msg_id=%d (idle or expired owner)", chatID, topicID, ep.MsgID))
 				} else {
 					// Retain entry; the 1s loop retries because the key remains in the persisted set.
 					logger.Warn(fmt.Sprintf("busy status delete failed (retained, retry next tick) chat=%d topic=%d msg_id=%d err=%v", chatID, topicID, ep.MsgID, delErr))

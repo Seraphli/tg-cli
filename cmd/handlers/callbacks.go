@@ -1324,4 +1324,5 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 	})
 	registerRewindCallbacks(bs)
 	registerMediaCallbacks(bs)
+	registerBusyInterruptCallback(bs)
 }

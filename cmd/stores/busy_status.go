@@ -16,6 +16,7 @@ type BusyStatusEntry struct {
 	ChatID      int64     `json:"chat_id"`
 	TopicID     int       `json:"topic_id"`
 	MsgID       int       `json:"msg_id"`
+	SessionID   string    `json:"session_id,omitempty"` // empty after the button is consumed or for legacy entries
 	StartedAt   time.Time `json:"started_at"`
 	SentAt      time.Time `json:"sent_at"`
 	LastEditAt  time.Time `json:"last_edit_at"`

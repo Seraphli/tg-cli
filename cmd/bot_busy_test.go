@@ -1,16 +1,164 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
+	tele "gopkg.in/telebot.v3"
 )
+
+// newBusyButtonRig isolates the route and state reader; Telegram requests are recorded by tgfake.
+func newBusyButtonRig(t *testing.T) (*BotState, *tgfake.Server, *stores.BusyState) {
+	t.Helper()
+	t.Cleanup(setTestConfigDir(t, t.TempDir()))
+	if err := config.SaveAppConfig(config.AppConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{"owner": {ChatID: -1002, TopicID: 7}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveCredentials(config.Credentials{PairingAllow: config.PairingAllow{DefaultChatID: "5001"}}); err != nil {
+		t.Fatal(err)
+	}
+	state := stores.BusyWorking
+	origLive, origFloat, origFlood := liveBusyState, helpers.FloatMarker, helpers.FloodBackoff
+	liveBusyState = func(*stores.HookRunningStateStore, string) (stores.BusyState, string) { return state, "20s" }
+	helpers.FloatMarker, helpers.FloodBackoff = helpers.NewFloatMarkerStore(), nil
+	t.Cleanup(func() { liveBusyState, helpers.FloatMarker, helpers.FloodBackoff = origLive, origFloat, origFlood })
+	s := tgfake.New(t)
+	var ids atomic.Int64
+	ids.Store(9000)
+	s.On("sendMessage", func(map[string]interface{}) tgfake.Reply {
+		return tgfake.Reply{Result: map[string]interface{}{"message_id": ids.Add(1), "chat": map[string]interface{}{"id": -1002}}}
+	})
+	bs := &BotState{Bot: s.Bot(t), SessionState: stores.NewSessionStateStore(t.TempDir()),
+		HookRunning: stores.NewHookRunningStateStore(), BusyStatus: stores.NewBusyStatusStore(t.TempDir())}
+	bs.SessionState.Add("owner-session", "%1@/tmp/tg-cli-test-none", "/work", "")
+	bs.SessionState.SetName("owner-session", "owner")
+	return bs, s, &state
+}
+
+func waitBusyButtonAction(t *testing.T, bs *BotState, ready func() bool) {
+	t.Helper()
+	waitUntil(t, 2*time.Second, func() bool {
+		if !ready() || !bs.BusyStatus.TryBeginAction("-1002:7") {
+			return false
+		}
+		bs.BusyStatus.EndAction("-1002:7")
+		return true
+	})
+}
+
+func assertBusyButtonRequests(t *testing.T, s *tgfake.Server) {
+	t.Helper()
+	for _, call := range s.Calls() {
+		if call.Method != "sendMessage" && call.Method != "editMessageText" {
+			continue
+		}
+		raw, _ := call.Params["reply_markup"].(string)
+		var kb tele.ReplyMarkup
+		if err := json.Unmarshal([]byte(raw), &kb); err != nil {
+			t.Fatalf("%s reply_markup %q: %v", call.Method, raw, err)
+		}
+		if len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 1 {
+			t.Fatalf("%s keyboard = %+v, want one interrupt button", call.Method, kb)
+		}
+		button := kb.InlineKeyboard[0][0]
+		if button.Text != "⏹ Interrupt" || button.Data != "\fbusy_interrupt" {
+			t.Errorf("%s button = %+v", call.Method, button)
+		}
+		if fmt.Sprint(call.Params["chat_id"]) != "-1002" {
+			t.Errorf("%s chat = %v, want -1002", call.Method, call.Params["chat_id"])
+		}
+		if call.Method == "sendMessage" && fmt.Sprint(call.Params["message_thread_id"]) != "7" {
+			t.Errorf("send topic = %v, want 7", call.Params["message_thread_id"])
+		}
+	}
+}
+
+func TestBusyTick_InterruptButtonLifecycle(t *testing.T) {
+	bs, s, state := newBusyButtonRig(t)
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, func() bool { e, _ := bs.BusyStatus.Get(-1002, 7); return e.MsgID == 9001 })
+	entry, _ := bs.BusyStatus.Get(-1002, 7)
+	if entry.SessionID != "owner-session" {
+		t.Fatalf("created owner = %q", entry.SessionID)
+	}
+	for i, next := range []stores.BusyState{stores.BusyWaiting, stores.BusyCompacting} {
+		*state = next
+		runBusyTick(bs)
+		waitBusyButtonAction(t, bs, func() bool { return s.Count("editMessageText") == i+1 })
+	}
+	entry, _ = bs.BusyStatus.Get(-1002, 7)
+	entry.LastEditAt = time.Now().Add(-16 * time.Second)
+	bs.BusyStatus.Update(entry)
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, func() bool { return s.Count("editMessageText") == 3 })
+	entry, _ = bs.BusyStatus.Get(-1002, 7)
+	started := entry.StartedAt
+	entry.LastFloatAt = time.Now().Add(-3 * time.Second)
+	bs.BusyStatus.Update(entry)
+	helpers.FloatMarker.Mark(-1002, 7, time.Now())
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, func() bool { e, _ := bs.BusyStatus.Get(-1002, 7); return e.MsgID == 9002 })
+	entry, _ = bs.BusyStatus.Get(-1002, 7)
+	if entry.SessionID != "owner-session" || !entry.StartedAt.Equal(started) {
+		t.Errorf("refloat changed ownership or elapsed anchor: %+v", entry)
+	}
+	assertBusyButtonRequests(t, s)
+	*state = stores.BusyIdle
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, func() bool { _, ok := bs.BusyStatus.Get(-1002, 7); return !ok })
+	if s.Count("sendMessage") != 2 || s.Count("deleteMessage") != 2 {
+		t.Errorf("lifecycle methods = %v, want two sends and deletes", s.Methods())
+	}
+}
+
+func TestBusyTick_InterruptOwnerDeletedBeforeReplacement(t *testing.T) {
+	for _, owner := range []string{"previous-session", ""} {
+		t.Run("owner="+owner, func(t *testing.T) {
+			bs, s, _ := newBusyButtonRig(t)
+			now := time.Now()
+			entry := newEntry(-1002, 7, 42, now, now, now, now)
+			entry.SessionID = owner
+			bs.BusyStatus.Update(*entry)
+			var deletes atomic.Int32
+			s.On("deleteMessage", func(map[string]interface{}) tgfake.Reply {
+				if deletes.Add(1) == 1 {
+					return tgfake.Reply{Err: "delete failed"}
+				}
+				return tgfake.Reply{Result: true}
+			})
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, func() bool { return s.Count("deleteMessage") == 1 })
+			retained, ok := bs.BusyStatus.Get(-1002, 7)
+			if !ok || retained.MsgID != 42 || retained.SessionID != owner || s.Count("sendMessage") != 0 {
+				t.Fatalf("failed deletion must retain old message for retry, got %+v present=%v", retained, ok)
+			}
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, func() bool { _, ok := bs.BusyStatus.Get(-1002, 7); return !ok })
+			if s.Count("sendMessage") != 0 {
+				t.Fatal("replacement was sent in the deletion tick")
+			}
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, func() bool { e, _ := bs.BusyStatus.Get(-1002, 7); return e.MsgID == 9001 })
+			replacement, _ := bs.BusyStatus.Get(-1002, 7)
+			if replacement.SessionID != "owner-session" {
+				t.Fatalf("replacement owner = %q", replacement.SessionID)
+			}
+			assertBusyButtonRequests(t, s)
+		})
+	}
+}
 
 // newEntry is a test helper that builds a BusyStatusEntry with a live MsgID.
 func newEntry(chatID int64, topicID, msgID int, startedAt, sentAt, lastEditAt, lastFloatAt time.Time) *stores.BusyStatusEntry {

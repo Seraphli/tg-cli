@@ -181,6 +181,89 @@ agy_click() {
   agy_capture after-button
 }
 
+# Return the last successful send/edit for this route's Working message that has not been deleted.
+# Button tests use the actual Telegram message and keyboard, including after a re-float or timer edit.
+agy_working_message() {
+  agy_tg_window | jq -sc --arg chat "$AGY_CHAT" --arg topic "$AGY_TOPIC" --arg label "$1" '
+    map(select(.ok == true
+      and (((.result | objects | .chat.id) // .request.chat_id) | tostring) == $chat
+      and (((.result | objects | .message_thread_id) // .request.message_thread_id // $topic) | tostring) == $topic)) as $receipts
+    | [$receipts[]
+        | select((.method == "sendMessage" or .method == "editMessageText")
+            and ((.result.text // .request.text // "") | contains("[" + $label + "] Working")))
+        | . as $message
+        | select(all($receipts[]; .method != "deleteMessage"
+            or (.request.message_id | tostring) != ($message.result.message_id | tostring)))]
+    | last // empty'
+}
+
+agy_working_has_button() {
+  local message
+  message="$(agy_working_message "$1")"
+  [ -n "$message" ] && jq -e '
+    [.result.reply_markup.inline_keyboard[][]
+      | select(.text == "⏹ Interrupt" and .callback_data == "\fbusy_interrupt")] | length == 1' \
+    <<< "$message" >/dev/null
+}
+
+agy_working_replaced() {
+  local message
+  message="$(agy_working_message "$1")"
+  [ -n "$message" ] && [ "$(jq -r '.result.message_id' <<< "$message")" != "$2" ] &&
+    agy_working_has_button "$1"
+}
+
+agy_working_edited() {
+  local message
+  message="$(agy_working_message "$1")"
+  [ -n "$message" ] && [ "$(jq -r '.method' <<< "$message")" = editMessageText ] &&
+    agy_working_has_button "$1"
+}
+
+agy_working_deleted() {
+  agy_tg_window | jq -es --arg chat "$AGY_CHAT" --arg topic "$AGY_TOPIC" --arg label "$1" '
+    map(select(.ok == true)) as $receipts
+    | [$receipts[]
+      | select(.method == "sendMessage"
+          and ((.result.chat.id // .request.chat_id) | tostring) == $chat
+          and ((.result.message_thread_id // .request.message_thread_id) | tostring) == $topic
+          and ((.result.text // .request.text // "") | contains("[" + $label + "] Working")))
+      | .result.message_id] as $working
+    | ($working | length) > 0 and all($working[]; . as $id
+        | $id != null and any($receipts[]; .method == "deleteMessage" and .result == true
+            and (.request.chat_id | tostring) == $chat
+            and (.request.message_id | tostring) == ($id | tostring)))' >/dev/null
+}
+
+# /test/raw-callback uses synthetic query IDs: Telegram rejects their ACK, even after the real handler
+# runs. Inspect its outgoing feedback to distinguish a busy action lock from an accepted interrupt;
+# native CLI state and successful send/edit/delete receipts remain the end-to-end success assertions.
+agy_callback_feedback() {
+  tail -n "+$(($1 + 1))" "$AGY_EVIDENCE/telegram.jsonl" | jq -scr '
+    [.[] | select(.method == "answerCallbackQuery") | .request.text] | last // empty'
+}
+
+agy_callback_responded() { [ -n "$(agy_callback_feedback "$1")" ]; }
+
+agy_interrupt_working() {
+  local label="$1" message begin feedback attempt
+  for attempt in {1..8}; do
+    agy_wait 10 "Working button for $label" agy_working_has_button "$label" || return 1
+    message="$(agy_working_message "$label")"
+    begin="$(wc -l < "$AGY_EVIDENCE/telegram.jsonl")"
+    agy_click "$message" Interrupt
+    agy_wait 10 "interrupt callback feedback" agy_callback_responded "$begin" || return 1
+    feedback="$(agy_callback_feedback "$begin")"
+    case "$feedback" in
+      '⏹ Escape sent') printf '%s\n' "$message"; return 0 ;;
+      'Status is updating. Try again.'|'This Working message has expired.') sleep 0.3 ;;
+      *) echo "Unexpected interrupt feedback: $feedback" >&2; return 1 ;;
+    esac
+  done
+  echo "Working message kept changing during eight interrupt attempts" >&2
+  return 1
+}
+
 agy_session_pane() { $TMUX_TEST list-panes -s -t "=$1" -F '#{pane_id}' 2>/dev/null | tail -1; }
 agy_title() { $TMUX_TEST display-message -pt "$AGY_PANE" '#{pane_title}'; }
 agy_ready() {
