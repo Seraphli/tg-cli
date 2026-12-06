@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	tele "gopkg.in/telebot.v3"
 )
@@ -45,15 +46,18 @@ func FormatAnswers(answers map[string]string) string {
 // op onto the Message FIFO that performs the actual freeze edit I/O (INV2) — for BOTH the immediate
 // (coords already known) AND the deferred (SetAndDrain) paths. The freeze SEMANTICS are unchanged: still
 // exactly-once (ResolveIfUnresolved CAS) and still both PendingMsgStore paths.
-func FreezeWaitEntryOnDesktop(bot *tele.Bot, messageQueue *stores.SessionEventStore, pendingWait *stores.PendingWaitStore, pendingMsgStore *stores.PendingMsgStore, snap stores.EntrySnapshot, label string) {
-	// Pre-build frozen markup BEFORE CAS (data race B3 prevention) — STATE on the Hook FIFO.
-	var frozenMarkup *tele.ReplyMarkup
-	if snap.ToolName == "AskUserQuestion" {
-		frozenMarkup = BuildFrozenMarkup(snap.Questions, label)
-	} else {
-		sugLabel, _ := ParseSuggestionLabel(snap.PermSuggestions)
-		frozenMarkup = BuildFrozenPermMarkup(label, sugLabel)
+func FreezeWaitEntryOnDesktop(bs *types.BotState, snap stores.EntrySnapshot, label string) {
+	bot, messageQueue, pendingWait, pendingMsgStore := bs.Bot, bs.MessageQueue, bs.PendingWait, bs.PendingMsgStore
+	if snap.ToolName != "AskUserQuestion" {
+		if snap.Backend == "agy" {
+			return
+		}
+		if won, _, _ := pendingWait.ResolveIfUnresolved(snap.UUID, stores.WaitEvent{Type: "cancel"}); won {
+			FreezePermissionEdit(bs, snap, label, true)
+		}
+		return
 	}
+	frozenMarkup := BuildFrozenMarkup(snap.Questions, label)
 	if frozenMarkup == nil {
 		return
 	}
@@ -79,5 +83,57 @@ func FreezeWaitEntryOnDesktop(bot *tele.Bot, messageQueue *stores.SessionEventSt
 			}
 			return nil
 		})
+	})
+}
+
+// FreezePermissionEdit publishes the result of a successful permission CAS.
+// Approval pages use the Message FIFO. Desktop and AGY callers also queue single-page edits.
+// An edit deferred during send reads the format after the sender publishes it.
+func FreezePermissionEdit(bs *types.BotState, snap stores.EntrySnapshot, label string, queueSinglePage bool) {
+	if bs.PendingMsgStore == nil {
+		return
+	}
+	suggestionLabel, _ := ParseSuggestionLabel(snap.PermSuggestions)
+	bs.PendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, body string, topicID int) {
+		rich := snap.Rich
+		if current, ok := bs.PendingWait.GetSnapshot(snap.UUID); ok {
+			rich = current.Rich
+		}
+		permissionPage := func() (*stores.PageEntry, bool) {
+			if bs.Pages == nil {
+				return nil, false
+			}
+			entry, ok := bs.Pages.Get(chatID, msgID)
+			return entry, ok && entry.MatchesPermissionPage(chatID, topicID, snap.SessionID)
+		}
+		_, paginated := permissionPage()
+		edit := func() error {
+			var err error
+			if paginated {
+				entry, ok := permissionPage()
+				if !ok {
+					return ErrPermissionPageExpired
+				}
+				rows := frozenPermRows(label, suggestionLabel)
+				if !bs.Pages.UpdatePermissionPage(chatID, msgID, entry, entry.CurrentPage, rows) {
+					return ErrPermissionPageExpired
+				}
+				err = editPermissionPage(bs.Bot, msgID, entry, entry.CurrentPage, rows)
+			} else {
+				msg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
+				_, err = RetryFreezeEditAuto(bs.Bot, msg, rich, body, BuildFrozenPermMarkup(label, suggestionLabel))
+			}
+			if err != nil {
+				logger.Error(fmt.Sprintf("FreezeWaitEntry: EDIT failed msg_id=%d label=%s err=%v", msgID, label, err))
+			} else {
+				logger.Info(fmt.Sprintf("FreezeWaitEntry: EDIT completed msg_id=%d label=%s", msgID, label))
+			}
+			return err
+		}
+		if paginated || queueSinglePage {
+			bs.MessageQueue.DispatchAsync(snap.SessionID, "msg:freeze-permission", edit)
+		} else {
+			_ = edit()
+		}
 	})
 }

@@ -92,6 +92,15 @@ func TestSplitBodyNoSplitInsideTag(t *testing.T) {
 
 // --- TC4: SplitBody rich + block-count tests ---
 
+func TestSplitRichBodyAtLineBreak(t *testing.T) {
+	body := "<p>中文 alpha<br>beta two<br>gamma three</p>"
+	want := []string{"<p>中文 alpha</p>", "<p>beta two</p>", "<p>gamma three</p>"}
+	chunks := SplitRichBody(body, 25)
+	if !slices.Equal(chunks, want) {
+		t.Fatalf("SplitRichBody returned %q, want %q", chunks, want)
+	}
+}
+
 // TestSplitBodyRichUnderThreshold verifies that a rich body just under 32768 runes returns 1 chunk.
 func TestSplitBodyRichUnderThreshold(t *testing.T) {
 	// 32760 runes of plain text — well under the 32768 threshold
@@ -255,5 +264,32 @@ func TestSplitBody21ColTable(t *testing.T) {
 	total := strings.Join(chunks, "")
 	if !strings.Contains(total, "<td>cell</td>") {
 		t.Errorf("content was lost after SplitBody of 21-column table")
+	}
+}
+
+func TestSplitBodyNonPositiveBudget(t *testing.T) {
+	const short = "<b>短消息 &amp;🙂</b>"
+	body := strings.Repeat("甲🙂", 3200)
+	long := "<b>" + body + "</b>"
+	for _, split := range []func(string, int) []string{SplitBody, SplitRichBody} {
+		for _, budget := range []int{0, -10000} {
+			if chunks := split(short, budget); !slices.Equal(chunks, []string{short}) {
+				t.Fatalf("budget %d fragmented short body: %q", budget, chunks)
+			}
+			chunks := split(long, budget)
+			if len(chunks) != 3 {
+				t.Fatalf("budget %d made %d chunks, want 3", budget, len(chunks))
+			}
+			var joined strings.Builder
+			for _, chunk := range chunks {
+				if !strings.HasPrefix(chunk, "<b>") || !strings.HasSuffix(chunk, "</b>") || len([]rune(chunk)) < 300 {
+					t.Fatalf("budget %d produced an unbalanced or tiny chunk", budget)
+				}
+				joined.WriteString(strings.TrimSuffix(strings.TrimPrefix(chunk, "<b>"), "</b>"))
+			}
+			if joined.String() != body {
+				t.Fatalf("budget %d changed the Unicode body", budget)
+			}
+		}
 	}
 }

@@ -52,6 +52,8 @@ func rewindDriverFor(backend string) (rewindDriver, error) {
 		return codexRewind{}, nil
 	case "pi":
 		return piRewind{}, nil
+	case "agy":
+		return agyRewind{}, nil
 	}
 	return nil, fmt.Errorf("rewind: unsupported backend %q", backend)
 }
@@ -65,7 +67,7 @@ func RewindActions(backend string, e RewindEntry) []string {
 			return []string{"Restore conversation", "Summarize from here", "Summarize up to here"}
 		}
 		return []string{"Restore code and conversation", "Restore conversation", "Restore code", "Summarize from here", "Summarize up to here"}
-	case "codex":
+	case "codex", "agy":
 		return []string{"Rewind conversation to here"}
 	}
 	return []string{"No summary", "Summarize"}
@@ -140,7 +142,7 @@ func RewindDrive(target injector.TmuxTarget, backend string, idx int, want Rewin
 		if restored {
 			// The action key was pressed, so the rewind has happened: a box that cannot be read in full or cleared is reported through InBox, never as an error. Text that was not read is never cleared.
 			var berr error
-			if res.Restored, berr = d.boxText(target); berr != nil || d.clearBox(target) != nil {
+			if res.Restored, berr = d.boxText(target); berr != nil || backend == "agy" || d.clearBox(target) != nil {
 				res.InBox = true
 			}
 		}

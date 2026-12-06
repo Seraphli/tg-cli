@@ -15,12 +15,13 @@ func registerPermission(mux *http.ServeMux, bs *types.BotState) {
 	mux.HandleFunc("/permission/decide", func(w http.ResponseWriter, r *http.Request) {
 		msgID, _ := strconv.Atoi(r.URL.Query().Get("msg_id"))
 		decision := r.URL.Query().Get("decision")
-		// Use FindByMsgIDSnapshot internally (TG-button path — real msgID from callback)
+		snap, ok := bs.PendingWait.FindByMessageSnapshot(msgID, 0, 0)
+		if !ok || snap.Backend == "agy" || snap.ToolName == "AskUserQuestion" {
+			http.Error(w, "no pending permission", http.StatusNotFound)
+			return
+		}
 		d, err := helpers.DoDecidePerm(
-			bs.Bot,
-			bs.PendingWait,
-			bs.ReactionTracker,
-			bs.PendingMsgStore,
+			bs,
 			func(target string) bool {
 				return helpers.CheckSessionAlive(target, func(t string) {
 					helpers.CleanDeadSession(bs.SessionState, bs.Pages, bs.SessionCounts, bs.InjectQueue, bs.HookRunning, t)
@@ -29,7 +30,7 @@ func registerPermission(mux *http.ServeMux, bs *types.BotState) {
 			func(text string) (*injector.TmuxTarget, error) {
 				return helpers.ExtractTmuxTargetFromText(text)
 			},
-			msgID,
+			snap,
 			decision,
 		)
 		if err != nil {

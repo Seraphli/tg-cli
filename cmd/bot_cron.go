@@ -177,7 +177,8 @@ func executeInjectJob(job *stores.CronJob, bs *BotState) {
 		return
 	}
 	injectText := job.Prompt
-	if !job.NoHeader {
+	agyCompact := helpers.IsAGYCompactCommand(injectText) && helpers.IsAGYTarget(bs.SessionState, info.TmuxTarget)
+	if !job.NoHeader && !agyCompact {
 		headerName := job.Name
 		if headerName == "" {
 			headerName = job.ID[:8]
@@ -201,10 +202,17 @@ func executeInjectJob(job *stores.CronJob, bs *BotState) {
 		},
 		FormatPaneID: notify.FormatPaneID,
 	}
+	var requeued bool
+	if agyCompact {
+		p.Requeued = &requeued
+	}
 	if err := helpers.SafeInjectText(p, info.TmuxTarget, injectText); err != nil {
 		logger.Error(fmt.Sprintf("Cron inject job: inject failed: %v", err))
 		// Per-call status prefix + RAW body (Markdown).
 		sendCronNotification(bs, job, fmt.Sprintf("❌ **Inject failed**\nAgent: %s\n\nError:\n%s", agentLabel, err.Error()), info.TmuxTarget)
+		return
+	}
+	if requeued {
 		return
 	}
 	logger.Info(fmt.Sprintf("Cron inject job: injected to '%s' target=%s text=%s", agentLabel, info.TmuxTarget, job.Prompt))
@@ -278,7 +286,7 @@ func sendCronNotification(bs *BotState, job *stores.CronJob, rawBody, tmuxTarget
 		return
 	}
 	if len(chunks) > 1 {
-		bs.Pages.Store(sent.ID, "", &stores.PageEntry{
+		bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, "", &stores.PageEntry{
 			Chunks:         chunks,
 			LegacyChunks:   legacyChunks,
 			Event:          "Cron",
@@ -289,7 +297,6 @@ func sendCronNotification(bs *BotState, job *stores.CronJob, rawBody, tmuxTarget
 			CronJobID:      job.ID,
 			CronName:       job.Name,
 			CronNoHeader:   job.NoHeader,
-			ChatID:         chat.ID,
 			Rich:           true,
 		})
 	}

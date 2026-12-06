@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 )
@@ -36,6 +37,7 @@ type SessionEntry struct {
 // SessionStateStore tracks active CC sessions and their associated info.
 type SessionStateStore struct {
 	mu           sync.RWMutex
+	saveMu       sync.Mutex
 	sessions     map[string]SessionInfo // session_id -> SessionInfo
 	pendingNames map[string]string      // tmuxTarget -> name (preserved across remove/add)
 	configDir    string
@@ -102,6 +104,53 @@ func (s *SessionStateStore) Add(sessionID, tmuxTarget, cwd, transcriptPath strin
 	s.save()
 }
 
+// RegisterAGY adopts the native conversation ID while keeping the pane's name and bindings.
+func (s *SessionStateStore) RegisterAGY(id, target, cwd, transcript string) error {
+	s.mu.Lock()
+	info, exists := s.sessions[id]
+	if exists && info.TmuxTarget == target && info.Backend == "agy" &&
+		(cwd == "" || info.CWD == cwd) && (transcript == "" || info.TranscriptPath == transcript) {
+		s.mu.Unlock()
+		return nil
+	}
+	for prior, priorInfo := range s.sessions {
+		if prior == id || priorInfo.TmuxTarget != target {
+			continue
+		}
+		if err := config.UpdateRoutes(func(routes *config.Routes) bool {
+			route, found := routes.NameRouteMap[prior]
+			if !found {
+				return false
+			}
+			if _, alreadyBound := routes.NameRouteMap[id]; !alreadyBound {
+				routes.NameRouteMap[id] = route
+			}
+			delete(routes.NameRouteMap, prior)
+			return true
+		}); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		info.Name = priorInfo.Name
+		delete(s.sessions, prior)
+	}
+	if info.Name == "" {
+		info.Name = s.pendingNames[target]
+	}
+	delete(s.pendingNames, target)
+	info.TmuxTarget, info.Backend = target, "agy"
+	if cwd != "" {
+		info.CWD = cwd
+	}
+	if transcript != "" {
+		info.TranscriptPath, info.ProjectDir = transcript, filepath.Dir(transcript)
+	}
+	s.sessions[id] = info
+	s.mu.Unlock()
+	s.save()
+	return nil
+}
+
 // SetBackend updates the backend field for an existing session.
 func (s *SessionStateStore) SetBackend(sessionID, backend string) {
 	s.mu.Lock()
@@ -146,6 +195,8 @@ func (s *SessionStateStore) ClearPendingName(tmuxTarget string) {
 
 // save persists the current session map to disk.
 func (s *SessionStateStore) save() {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	s.mu.RLock()
 	data := make(map[string]SessionEntry, len(s.sessions))
 	for sid, info := range s.sessions {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/notify"
 )
@@ -23,7 +24,8 @@ func TestInterruptIfBusyLiveCC(t *testing.T) {
 	hookRunning, pendingWait, pendingMsg := stores.NewHookRunningStateStore(), stores.NewPendingWaitStore(), stores.NewPendingMsgStore()
 	interrupt := func(t *testing.T) bool {
 		t.Helper()
-		sent, err := InterruptIfBusy(nil, pendingWait, pendingMsg, hookRunning, notify.FormatPaneID, target)
+		bs := &types.BotState{PendingWait: pendingWait, PendingMsgStore: pendingMsg, HookRunning: hookRunning}
+		sent, err := InterruptIfBusy(bs, notify.FormatPaneID, target)
 		if err != nil {
 			t.Fatal(err)
 		}

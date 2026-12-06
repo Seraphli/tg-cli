@@ -13,6 +13,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
+	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	tele "gopkg.in/telebot.v3"
 )
@@ -42,8 +43,18 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 			http.Error(w, "bad request", 400)
 			return
 		}
-		// Strip socket suffix so internal stores use bare pane IDs (e.g. %859 not %859@/tmp/...)
-		p.TmuxTarget = notify.FormatPaneID(p.TmuxTarget)
+		if p.Backend == "agy" {
+			target, err := injector.ParseTarget(p.TmuxTarget)
+			socket, socketErr := injector.GlobalTmuxCmd("display-message", "-p", "#{socket_path}").Output()
+			if err != nil || socketErr != nil || target.Socket == "" ||
+				target.Socket != strings.TrimSpace(string(socket)) || !helpers.ValidAGYID(p.SessionID) {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			p.TmuxTarget = target.PaneID
+		} else {
+			p.TmuxTarget = notify.FormatPaneID(p.TmuxTarget)
+		}
 		// Normalise pi's lowercase tool names onto the canonical CC names ONCE at ingest, before p.ToolName's
 		// first use, so all downstream CC logic (ShouldNotifyTool/knownTools, BuildCompactToolLine, the Tools
 		// menu, PendingWait match) applies unchanged. The archived `raw` payload keeps pi's actual name. `ls`
@@ -60,10 +71,12 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 		// register (off the FIFO) before the Stop or UserPromptSubmit job of the earlier event runs, and a
 		// SessionStart of a new id on the same pane can drop the old id before its SessionEnd job runs. The cancels
 		// freeze only the prompts that exist now (FreezeWaitEntryOnDesktop is exactly-once); the same holds for PreToolUse of an earlier turn.
-		switch event {
-		case "Stop", "UserPromptSubmit":
+		switch {
+		case p.Backend == "agy":
+			// The native UI owns this pending dialog. Its observer closes it.
+		case event == "Stop" || event == "UserPromptSubmit":
 			CancelPendingWaitBySession(bs, p.SessionID, "", "", "")
-		case "PreToolUse":
+		case event == "PreToolUse":
 			// Skips this tool's own entry: its PermissionRequest can register before this PreToolUse arrives.
 			CancelPendingWaitBySession(bs, p.SessionID, p.ToolName, helpers.CanonicalToolInput(p.ToolInput), p.ToolUseID)
 		}
@@ -93,7 +106,18 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 			logger.Info(fmt.Sprintf("Raw hook payload [%s]: %s", event, string(raw)))
 			// Re-register session on any hook event (survives bot restart)
 			// Exclude SessionStart (handled inside switch after filter) and SessionEnd
-			if event != "SessionEnd" && event != "SessionStart" && p.SessionID != "" && p.TmuxTarget != "" {
+			if p.Backend == "agy" {
+				_, liveID := helpers.AGYTitleState(helpers.GetPaneTitle(p.TmuxTarget))
+				knownID, _ := bs.SessionState.FindByTarget(p.TmuxTarget)
+				if helpers.GetPaneCommand(p.TmuxTarget) != "agy" ||
+					(liveID != "" && liveID != p.SessionID) ||
+					(liveID == "" && knownID != p.SessionID && event != "SessionStart") {
+					return nil
+				}
+				if err := bs.SessionState.RegisterAGY(p.SessionID, p.TmuxTarget, p.CWD, p.TranscriptPath); err != nil {
+					return err
+				}
+			} else if event != "SessionEnd" && event != "SessionStart" && p.SessionID != "" && p.TmuxTarget != "" {
 				bs.SessionState.Add(p.SessionID, p.TmuxTarget, p.CWD, p.TranscriptPath)
 				if p.Backend != "" {
 					bs.SessionState.SetBackend(p.SessionID, p.Backend)
@@ -110,6 +134,9 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 				hookAgentName = hookInfo.Name
 			}
 			chat, chatID, hookTopicID := cb.ResolveChat(bs, p.TmuxTarget)
+			if p.Backend == "agy" && handleAGYEvent(bs, cb, p, event, chat, chatID, cwdForRoute, hookAgentName, hookTopicID) {
+				return nil
+			}
 			switch event {
 			case "SessionStart":
 				// Skip temp usage sessions
@@ -260,7 +287,6 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 						}(peerInfo.TmuxTarget, msg)
 					}
 				}
-				bs.Pages.CleanupSession(p.SessionID)
 				// S3b: tool-use state cleanup stays on the Hook FIFO (INV5). CleanupSession drops any abandoned
 				// PreToolUse tool-use entry for this session.
 				bs.ToolUseMsgs.CleanupSession(p.SessionID)
@@ -270,6 +296,7 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 				// + MsgIDMap.DeleteSession through the Message FIFO (SYNC Dispatch) so the clear is totally ordered
 				// with every render op and the map delete runs after all prior mapping ops for this session (INV6).
 				bs.MessageQueue.Dispatch(p.SessionID, "msg:lifecycle-endsession", func() error {
+					bs.Pages.CleanupSession(p.SessionID)
 					bs.Streams.EndSession(p.SessionID)
 					bs.MsgIDMap.DeleteSession(p.SessionID)
 					return nil
@@ -620,7 +647,7 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 							logger.Info(fmt.Sprintf("PreToolUse Update skipped: session=%s tool=%s reason=no_new_assistant_text", p.SessionID, p.ToolName))
 						}
 					}
-				} else {
+				} else if p.Backend != "agy" {
 					if p.ToolName != "AskUserQuestion" {
 						if p.Backend == "cc" {
 							transcriptPath := p.TranscriptPath
@@ -939,7 +966,7 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 					// FreezeWaitEntryOnDesktop: ResolveIfUnresolved + BuildFrozenMarkup (state, Hook FIFO); the
 					// EditOrDefer callback enqueues msg:freeze-edit onto the Message FIFO (B.8)
 					if snap, ok := bs.PendingWait.GetSnapshot(waitEntry.UUID); ok {
-						helpers.FreezeWaitEntryOnDesktop(bs.Bot, bs.MessageQueue, bs.PendingWait, bs.PendingMsgStore, snap, label)
+						helpers.FreezeWaitEntryOnDesktop(bs, snap, label)
 					}
 					logger.Info(fmt.Sprintf("Resolved on desktop: uuid=%s tool=%s tool_use_id=%q label=%s", waitEntry.UUID, waitEntry.ToolName, p.ToolUseID, label))
 				}
@@ -1227,9 +1254,9 @@ func enqueueToolResultEdit(bs *types.BotState, sessionID, project, cwd, tmuxTarg
 			return nil
 		}
 		rl := applyToolResultEditAt(bs, sessionID, project, cwd, tmuxTarget, toolName, agentName, backend, tgMsgID, entry, toolResponse)
-		if inline {
+		if rl >= 0 && inline {
 			logger.Info(fmt.Sprintf("PostToolUse: updated msg_id=%d tool=%s tool_use_id=%s result_len=%d (inline: PostToolUse beat PreToolUse under async)", tgMsgID, toolName, toolUseID, rl))
-		} else {
+		} else if rl >= 0 {
 			logger.Info(fmt.Sprintf("PostToolUse: updated msg_id=%d tool=%s tool_use_id=%s result_len=%d", tgMsgID, toolName, toolUseID, rl))
 		}
 		bs.MsgIDMap.Delete(internalID)
@@ -1241,6 +1268,12 @@ func enqueueToolResultEdit(bs *types.BotState, sessionID, project, cwd, tmuxTarg
 // append the tool result. Runs INSIDE the msg:tool-result op on the Message FIFO. Returns result len.
 func applyToolResultEditAt(bs *types.BotState, sessionID, project, cwd, tmuxTarget, toolName, agentName, backend string, tgMsgID int, entry *stores.ToolUseMsgEntry, toolResponse json.RawMessage) int {
 	resultText := notify.BuildToolResultText(toolName, toolResponse)
+	if backend == "agy" {
+		var result struct{ Error string }
+		if json.Unmarshal(toolResponse, &result) == nil && result.Error != "" {
+			resultText = "❌ Tool failed:\n<pre>" + markdown.EscapeHTML(result.Error) + "</pre>"
+		}
+	}
 	// Insert result inside the <details> block (before closing </details>) so it expands with the args.
 	combinedBody := insertBeforeLastDetails(entry.Body, "\n\n"+resultText)
 	postBackend := "cc"
@@ -1260,13 +1293,12 @@ func applyToolResultEditAt(bs *types.BotState, sessionID, project, cwd, tmuxTarg
 		nd.ContextWindowSize = windowSize
 	}
 	postCfg, _ := config.LoadAppConfig()
-	// Use RichMaxRunes budget (tool notifications are now sent via rich Bot API)
-	richMax := 30000
-	if postCfg.RichMaxRunes > 0 {
-		richMax = postCfg.RichMaxRunes
+	budget := notify.NotificationBodyBudget(&nd, postCfg.RichMaxRunes, true)
+	if budget == 0 {
+		logger.Error(fmt.Sprintf("Tool result header exceeds transport budget: session=%s msg_id=%d chat=%d", sessionID, tgMsgID, entry.ChatID))
+		return -1
 	}
-	maxBodyRunes := richMax - notify.HeaderLen(nd) - 100
-	chunks := helpers.SplitBody(combinedBody, maxBodyRunes)
+	chunks := helpers.SplitBody(combinedBody, budget)
 	editMsg := &tele.Message{ID: tgMsgID, Chat: &tele.Chat{ID: entry.ChatID}}
 	// detailsReplacer strips <details>/<summary> tags for the legacy-safe LegacyHTML fallback.
 	detailsReplacer := strings.NewReplacer(
@@ -1288,22 +1320,14 @@ func applyToolResultEditAt(bs *types.BotState, sessionID, project, cwd, tmuxTarg
 		kb := helpers.BuildPageKeyboard(1, len(chunks))
 		richText := notify.BuildNotificationText(nd)
 		legacyText := detailsReplacer.Replace(richText)
-		helpers.RetryEditRich(bs.Bot, editMsg, richText, helpers.RichSendOpts{
+		_, err := helpers.RetryEditRich(bs.Bot, editMsg, richText, helpers.RichSendOpts{
 			SkipEntityDetection: true,
 			Markup:              kb,
 			LegacyHTML:          legacyText,
 		})
-		bs.Pages.Store(tgMsgID, sessionID, &stores.PageEntry{
-			Chunks: chunks, Event: "ToolUse", Project: project,
-			CWD: cwd, TmuxTarget: tmuxTarget, ChatID: entry.ChatID,
-			Rich:              true,
-			CLICommand:        nd.CLICommand,
-			AgentName:         nd.AgentName,
-			Backend:           nd.Backend,
-			ContextUsedPct:    nd.ContextUsedPct,
-			ContextUsedTokens: nd.ContextUsedTokens,
-			ContextWindowSize: nd.ContextWindowSize,
-		})
+		if err == nil {
+			bs.Pages.Store(entry.ChatID, tgMsgID, sessionID, stores.NewNotificationPageEntry(nd, chunks, true))
+		}
 	}
 	return len(resultText)
 }

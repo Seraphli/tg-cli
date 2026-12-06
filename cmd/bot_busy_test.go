@@ -2,13 +2,16 @@ package cmd
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
 
@@ -211,6 +214,12 @@ func TestStatusTextWaiting(t *testing.T) {
 	}
 }
 
+func TestStatusTextApproval(t *testing.T) {
+	if got, want := statusText("agynote", 15*time.Second, stores.BusyApproval, ""), "🔐 [agynote] Waiting for approval (15s)"; got != want {
+		t.Errorf("approval = %q, want %q", got, want)
+	}
+}
+
 // TestStatusTextCompacting covers the compaction text: its own message, in English.
 func TestStatusTextCompacting(t *testing.T) {
 	if got, want := statusText("mybot", 2*time.Minute+15*time.Second, stores.BusyCompacting, ""), "🗜️ [mybot] Compacting conversation (2m15s)"; got != want {
@@ -233,10 +242,170 @@ func TestDecideBusyAction_StateChange(t *testing.T) {
 		{stores.BusyWorking, stores.BusyWaiting, busyEdit},
 		{stores.BusyWaiting, stores.BusyWorking, busyEdit},
 		{stores.BusyWorking, stores.BusyCompacting, busyEdit},
+		{stores.BusyWorking, stores.BusyApproval, busyEdit},
+		{stores.BusyApproval, stores.BusyWorking, busyEdit},
 	} {
 		e.State = c.shown
 		if got := decideBusyAction(e, c.current, time.Time{}, false, now); got != c.want {
 			t.Errorf("message shows %v, session now %v: want %v, got %v", c.shown, c.current, c.want, got)
+		}
+	}
+}
+
+func TestBusyTick_AGYApprovalPreservesWaitingUntilResolved(t *testing.T) {
+	t.Cleanup(setTestConfigDir(t, t.TempDir()))
+	if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{
+		"approval": {ChatID: -1001},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	original := liveBusyState
+	live := stores.BusyIdle
+	liveBusyState = func(_ *stores.HookRunningStateStore, _ string) (stores.BusyState, string) {
+		return live, ""
+	}
+	t.Cleanup(func() { liveBusyState = original })
+	server := tgfake.New(t)
+	bs := &BotState{
+		Bot:          server.Bot(t),
+		SessionState: stores.NewSessionStateStore(t.TempDir()),
+		HookRunning:  stores.NewHookRunningStateStore(),
+		BusyStatus:   stores.NewBusyStatusStore(t.TempDir()),
+		PendingWait:  stores.NewPendingWaitStore(),
+		InjectQueue:  stores.NewInjectQueueStore(t.TempDir()),
+	}
+	const target = "%91@/tmp/tg-cli-busy-approval-test.sock"
+	bs.SessionState.Add("native-session", target, "/work", "")
+	bs.SessionState.SetBackend("native-session", "agy")
+	bs.SessionState.SetName("native-session", "approval")
+	bs.PendingWait.Register(&stores.PendingWaitEntry{
+		UUID: "native-approval", SessionID: "native-session", TmuxTarget: target, ToolName: "Bash",
+	})
+	bs.InjectQueue.Enqueue(target, stores.InjectItem{Text: "a later message"})
+	bs.HookRunning.SetBusyState(target, stores.BusyWorking, "")
+	runBusyTick(bs)
+	if state, _ := bs.HookRunning.GetBusyState(target); state != stores.BusyApproval {
+		t.Fatalf("pending native approval became state %v", state)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		entry, ok := bs.BusyStatus.Get(-1001, 0)
+		return ok && entry.MsgID != 0
+	})
+	if text := fmt.Sprint(server.Calls()[0].Params["text"]); !strings.Contains(text, "Waiting for approval") || strings.Contains(text, "API response") {
+		t.Fatalf("incorrect approval status message: %q", text)
+	}
+	if !bs.InjectQueue.HasItems(target) {
+		t.Fatal("approval wait released queued input")
+	}
+	bs.PendingWait.ResolveIfUnresolved("native-approval", stores.WaitEvent{Type: "cancel"})
+	live = stores.BusyWorking
+	runBusyTick(bs)
+	if state, _ := bs.HookRunning.GetBusyState(target); state != stores.BusyWorking {
+		t.Fatalf("resolved approval kept state %v", state)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		entry, ok := bs.BusyStatus.Get(-1001, 0)
+		return ok && entry.State == stores.BusyWorking
+	})
+	// An unresolved entry belonging to the replaced session cannot keep this one waiting.
+	bs.PendingWait.Register(&stores.PendingWaitEntry{
+		UUID: "old-approval", SessionID: "old-session", TmuxTarget: target, ToolName: "Bash",
+	})
+	runBusyTick(bs)
+	if state, _ := bs.HookRunning.GetBusyState(target); state != stores.BusyWorking {
+		t.Fatalf("old session's approval changed current state to %v", state)
+	}
+}
+
+func TestBusyTick_AGYCompactingFromPane(t *testing.T) {
+	idle := agyQueueComposer("")
+	compact := "⣻  Compacting conversation… (31s · esc to cancel)\n" +
+		"└ Tip: Press esc to interrupt generation.\n" +
+		"▸ queued text (alt+m to send immediately)\n" +
+		strings.Replace(idle, "? for shortcuts", "Press up to edit queued messages", 1)
+	working := "⣷  Generating...\n" + strings.Replace(idle, "? for shortcuts", "esc to cancel", 1)
+	rig, tmux, _, _ := newAGYQueueReceiptRig(t, compact, helpers.AGYCompacting)
+	bs := rig.bs
+	bs.BusyStatus = stores.NewBusyStatusStore(t.TempDir())
+	const chatID, topicID = -1001, 17
+	if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{
+		"agy-receipts": {ChatID: chatID, TopicID: topicID},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := injector.ParseTarget(tmux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tty, err := injector.TmuxCmd(target, "display-message", "-p", "-t", target.PaneID, "#{pane_tty}").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminal, err := os.OpenFile(strings.TrimSpace(string(tty)), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = terminal.Close() })
+	paint := func(screen string, expected helpers.AGYInputState) {
+		t.Helper()
+		if _, err := terminal.WriteString("\x1b[2J\x1b[H" + strings.ReplaceAll(screen, "\n", "\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 2*time.Second, func() bool {
+			view, err := helpers.ReadAGYView(target)
+			return err == nil && view.State == expected
+		})
+	}
+	var messageID int
+	for _, step := range []struct {
+		screen, method, text string
+		input                helpers.AGYInputState
+		state                stores.BusyState
+	}{
+		{compact, "sendMessage", "🗜️ [agy-receipts] Compacting conversation (", helpers.AGYCompacting, stores.BusyCompacting},
+		{working, "editMessageText", "⏳ [agy-receipts] Working… (", helpers.AGYWorking, stores.BusyWorking},
+		{compact, "editMessageText", "🗜️ [agy-receipts] Compacting conversation (", helpers.AGYCompacting, stores.BusyCompacting},
+		{idle, "deleteMessage", "", helpers.AGYEmpty, stores.BusyIdle},
+	} {
+		paint(step.screen, step.input)
+		priorCalls := len(rig.tg.Calls())
+		runBusyTick(bs)
+		if state, _ := bs.HookRunning.GetBusyState(tmux); state != step.state {
+			t.Fatalf("live busy state = %v, want %v", state, step.state)
+		}
+		key := routeKey(chatID, topicID)
+		waitUntil(t, 2*time.Second, func() bool {
+			entry, exists := bs.BusyStatus.Get(chatID, topicID)
+			if step.state == stores.BusyIdle {
+				if exists {
+					return false
+				}
+			} else if !exists || entry.MsgID == 0 || entry.State != step.state {
+				return false
+			}
+			if !bs.BusyStatus.TryBeginAction(key) {
+				return false
+			}
+			bs.BusyStatus.EndAction(key)
+			if step.method == "sendMessage" {
+				messageID = entry.MsgID
+			}
+			return true
+		})
+		calls := rig.tg.Calls()[priorCalls:]
+		if len(calls) != 1 || calls[0].Method != step.method || fmt.Sprint(calls[0].Params["chat_id"]) != fmt.Sprint(chatID) {
+			t.Fatalf("expected one %s in chat %d, got %+v", step.method, chatID, calls)
+		}
+		params := calls[0].Params
+		if step.text != "" && !strings.HasPrefix(fmt.Sprint(params["text"]), step.text) {
+			t.Fatalf("%s text = %q, want prefix %q", step.method, params["text"], step.text)
+		}
+		if step.method == "sendMessage" {
+			if fmt.Sprint(params["message_thread_id"]) != fmt.Sprint(topicID) {
+				t.Fatalf("status was sent in the wrong topic: %+v", params)
+			}
+		} else if fmt.Sprint(params["message_id"]) != fmt.Sprint(messageID) {
+			t.Fatalf("%s changed status message %d: %+v", step.method, messageID, params)
 		}
 	}
 }

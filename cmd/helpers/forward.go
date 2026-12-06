@@ -122,7 +122,7 @@ func SendPagedForward(bot *tele.Bot, chat *tele.Chat, header, body string, pages
 		if err != nil {
 			return err
 		}
-		pages.Store(sent.ID, sessionID, &stores.PageEntry{
+		pages.Store(MessageChatID(sent, chat), sent.ID, sessionID, &stores.PageEntry{
 			Chunks: []string{body},
 			Header: escHeader,
 			Rich:   true,
@@ -136,7 +136,7 @@ func SendPagedForward(bot *tele.Bot, chat *tele.Chat, header, body string, pages
 	if err != nil {
 		return err
 	}
-	pages.Store(sent.ID, sessionID, &stores.PageEntry{
+	pages.Store(MessageChatID(sent, chat), sent.ID, sessionID, &stores.PageEntry{
 		Chunks: chunks,
 		Header: escHeader,
 		Rich:   true,

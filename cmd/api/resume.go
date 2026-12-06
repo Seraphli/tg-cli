@@ -32,7 +32,9 @@ func registerResume(mux *http.ServeMux, bs *types.BotState) {
 		}
 		currentSID, _ := bs.SessionState.FindByTarget(tmuxStr)
 		var sessions []helpers.SessionListEntry
-		if info.ProjectDir != "" {
+		if info.Backend == "agy" {
+			sessions, err = helpers.ListAGYConversations(8, currentSID)
+		} else if info.ProjectDir != "" {
 			sessions, err = helpers.ListProjectSessionsByDir(info.ProjectDir, 8, currentSID)
 		} else {
 			sessions, err = helpers.ListProjectSessions(info.CWD, 8, currentSID)
@@ -81,7 +83,12 @@ func registerResume(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, "session not alive", 410)
 			return
 		}
-		if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, parsed, "/resume "+sessionID); err != nil {
+		if helpers.DetectBackend(target) == "agy" {
+			err = helpers.RestartAGY(bs.SessionState, parsed, sessionID)
+		} else {
+			err = helpers.QueuedInject(bs.SessionEvents, bs.SessionState, parsed, "/resume "+sessionID)
+		}
+		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}

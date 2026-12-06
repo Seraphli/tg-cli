@@ -73,7 +73,7 @@ func CancelPendingWaitBySession(bs *types.BotState, sessionID, skipToolName, ski
 		}
 		// FreezeWaitEntryOnDesktop handles ResolveIfUnresolved (state, Hook FIFO) + EditOrDefer that enqueues
 		// msg:freeze-edit onto the Message FIFO (B.8)
-		helpers.FreezeWaitEntryOnDesktop(bs.Bot, bs.MessageQueue, bs.PendingWait, bs.PendingMsgStore, snap, "⌨️ Answered on desktop")
+		helpers.FreezeWaitEntryOnDesktop(bs, snap, "⌨️ Answered on desktop")
 		logger.Info(fmt.Sprintf("CancelPendingWaitBySession: uuid=%s session=%s", snap.UUID, sessionID))
 	}
 }
@@ -149,10 +149,9 @@ func preparePendingMessage(bs *types.BotState, cb Callbacks, entry *stores.Pendi
 			bs.PendingMsgStore.Delete(capturedEntry.UUID)
 			return result.MainErr
 		}
-		// Store TG coordinates in PendingMsgStore (drains any deferred EDIT)
-		bs.PendingMsgStore.SetAndDrain(capturedEntry.UUID, result.MsgID, result.ChatID, result.MsgText, result.TopicID)
-		// Backfill MsgID/ChatID/TopicID/MsgText into PendingWait for TG-button callback correlation
+		// Publish callback coordinates after the send has recorded the rich text and pages.
 		bs.PendingWait.BackfillMsgID(capturedEntry.UUID, result.MsgID, result.ChatID, result.TopicID, result.MsgText)
+		bs.PendingMsgStore.SetAndDrain(capturedEntry.UUID, result.MsgID, result.ChatID, result.MsgText, result.TopicID)
 		// Send "update" frame to the ndjson stream (includes Rich so reconnect can restore it)
 		type updateMsg struct {
 			Type    string `json:"type"`
@@ -295,7 +294,7 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 		if err != nil {
 			return stores.SendResult{MainErr: fmt.Errorf("send AskUserQuestion: %w", err)}
 		}
-		entry.Rich = true
+		bs.PendingWait.SetRich(entry.UUID, true)
 		var qSummaries []string
 		for _, q := range askInput.Questions {
 			var labels []string
@@ -381,84 +380,81 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 	json.Unmarshal(p.ToolInput, &toolInput)
 	logger.Info(fmt.Sprintf("Permission payload: toolInput=%s suggestions=%s", string(p.ToolInput), string(p.PermSuggestions)))
 	btnLabel, sugDesc := helpers.ParseSuggestionLabel(p.PermSuggestions)
-	text := notify.BuildPermissionText(notify.PermissionData{
+	data := notify.PermissionData{
 		Project: p.Project, CWD: cwdForRoute, TmuxTarget: p.TmuxTarget,
 		ToolName: p.ToolName, ToolInput: toolInput, SuggestionDesc: sugDesc,
 		AgentName: agentName, CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget),
-	})
-	markup := &tele.ReplyMarkup{}
-	row1 := []tele.Btn{
-		markup.Data("Allow", "perm", "allow"),
-		markup.Data("Deny", "perm", "deny"),
 	}
-	btnPermCancel := markup.Data("❌ Cancel", "perm", "cancel")
-	var permBtnRows []tele.Row
-	permBtnRows = append(permBtnRows, row1)
-	if btnLabel != "" {
-		row2 := []tele.Btn{markup.Data(btnLabel, "perm", "sAll")}
-		permBtnRows = append(permBtnRows, row2)
-	}
-	permBtnRows = append(permBtnRows, markup.Row(btnPermCancel))
-	// Rich cap: permission bodies split at the rich rune/block limit (was 3900 legacy HTML).
-	richMax := 30000
-	if permCfg, cfgErr := config.LoadAppConfig(); cfgErr == nil && permCfg.RichMaxRunes > 0 {
-		richMax = permCfg.RichMaxRunes
-	}
-	permChunks := helpers.SplitBody(text, richMax)
-	if len(permChunks) <= 1 {
-		if btnLabel != "" {
-			markup.Inline(markup.Row(row1...), markup.Row(markup.Data(btnLabel, "perm", "sAll")), markup.Row(btnPermCancel))
-		} else {
-			markup.Inline(markup.Row(row1...), markup.Row(btnPermCancel))
-		}
-	} else {
-		text = permChunks[0] + fmt.Sprintf("\n\n📄 1/%d", len(permChunks))
-		kb := helpers.BuildPageKeyboardWithExtra(1, len(permChunks), permBtnRows)
-		markup = kb
-	}
-	// R5 (S11): route the blocking PermissionRequest SEND onto the Message FIFO via a SYNC Dispatch —
-	// executeSendPendingMessage runs ON the Hook FIFO (send:pending job), so per INV2 any blocking send
-	// reachable on the Hook FIFO must go onto the Message FIFO. SYNC because the caller needs the returned TG
-	// msg_id for the pending store (permission keeps using the TG msg_id directly — NOT the internal-id
-	// mechanism). Rich send: permission body has old_string/new_string in <pre> (code/diff) → skip entity
-	// detection so file paths/@words/flags are not turned into spurious links (C3).
-	var sent *tele.Message
-	var err error
+	// The Hook FIFO waits for the send on the Message FIFO so the hook can return its message ID.
+	var result stores.SendResult
 	flushCompactPending(bs, p.SessionID)
 	bs.MessageQueue.Dispatch(p.SessionID, "msg:perm-send", func() error {
-		sent, err = helpers.RetrySendRich(bs.Bot, chat, text, helpers.RichSendOpts{
-			TopicID:             topicID,
-			Markup:              markup,
-			SkipEntityDetection: true,
-			LegacyHTML:          text,
-		})
+		result = sendPermissionCard(bs, p.SessionID, entry.UUID, chat, topicID, data, btnLabel)
 		return nil
+	})
+	if result.MainErr == nil {
+		bs.SessionWatch.Notify(agentName, stores.WatchEvent{
+			Event:   "PermissionRequest",
+			Agent:   agentName,
+			Summary: fmt.Sprintf("Tool: %s", p.ToolName),
+			Detail:  result.MsgText,
+		})
+	}
+	return result
+}
+
+// sendPermissionCard runs on the Message FIFO. Callers publish the pending message
+// coordinates only after the rich format and pagination have been recorded.
+func sendPermissionCard(bs *types.BotState, sessionID, uuid string, chat *tele.Chat, topicID int, data notify.PermissionData, suggestionLabel string) stores.SendResult {
+	text := notify.BuildPermissionText(data)
+	markup := &tele.ReplyMarkup{}
+	rows := []tele.Row{markup.Row(markup.Data("Allow", "perm", "allow"), markup.Data("Deny", "perm", "deny"))}
+	if suggestionLabel != "" {
+		rows = append(rows, markup.Row(markup.Data(suggestionLabel, "perm", "sAll")))
+	}
+	rows = append(rows, markup.Row(markup.Data("❌ Cancel", "perm", "cancel")))
+
+	const defaultRichMax = 30000
+	richMax := defaultRichMax
+	if cfg, err := config.LoadAppConfig(); err == nil && cfg.RichMaxRunes > 0 {
+		richMax = min(cfg.RichMaxRunes, defaultRichMax)
+	}
+	chunks := helpers.SplitBody(text, richMax)
+	if len(chunks) > 1 {
+		// Leave room for the page footer and any closing tags added by SplitBody.
+		chunks = helpers.SplitBody(text, max(16, richMax-48))
+		text = chunks[0] + fmt.Sprintf("\n\n📄 1/%d", len(chunks))
+		markup = helpers.BuildPageKeyboardWithExtra(1, len(chunks), rows)
+	} else {
+		markup.Inline(rows...)
+	}
+	sent, err := helpers.RetrySendRich(bs.Bot, chat, text, helpers.RichSendOpts{
+		TopicID:             topicID,
+		Markup:              markup,
+		SkipEntityDetection: true,
+		LegacyHTML:          text,
 	})
 	if err != nil {
 		return stores.SendResult{MainErr: fmt.Errorf("send PermissionRequest: %w", err)}
 	}
-	entry.Rich = true
-	if len(permChunks) > 1 {
-		bs.Pages.Store(sent.ID, p.SessionID, &stores.PageEntry{
-			Chunks:     permChunks,
-			Event:      "PermissionRequest",
-			Project:    p.Project,
-			CWD:        cwdForRoute,
-			TmuxTarget: p.TmuxTarget,
-			PermRows:   permBtnRows,
-			ChatID:     chatIDInt,
-			Rich:       true,
+	chatID := helpers.MessageChatID(sent, chat)
+	bs.PendingWait.SetRich(uuid, true)
+	if len(chunks) > 1 {
+		bs.Pages.Store(chatID, sent.ID, sessionID, &stores.PageEntry{
+			Chunks:      chunks,
+			Event:       "PermissionRequest",
+			Project:     data.Project,
+			CWD:         data.CWD,
+			TmuxTarget:  data.TmuxTarget,
+			PermRows:    rows,
+			TopicID:     topicID,
+			Rich:        true,
+			CurrentPage: 1,
 		})
 	}
-	logger.Info(fmt.Sprintf("Permission request sent: tool=%s project=%s tmux=%s (msg_id=%d pages=%d) uuid=%s fmt=rich", p.ToolName, p.Project, p.TmuxTarget, sent.ID, len(permChunks), entry.UUID))
+	logger.Info(fmt.Sprintf("Permission request sent: tool=%s project=%s tmux=%s (msg_id=%d pages=%d) uuid=%s fmt=rich", data.ToolName, data.Project, data.TmuxTarget, sent.ID, len(chunks), uuid))
 	logger.Info(fmt.Sprintf("TG permission message sent full_text:\n%s", text))
-	bs.SessionWatch.Notify(agentName, stores.WatchEvent{
-		Event:   "PermissionRequest",
-		Agent:   agentName,
-		Summary: fmt.Sprintf("Tool: %s", p.ToolName),
-		Detail:  text,
-	})
-	return stores.SendResult{MsgID: sent.ID, ChatID: chatIDInt, TopicID: topicID, MsgText: text}
+	return stores.SendResult{MsgID: sent.ID, ChatID: chatID, TopicID: topicID, MsgText: text}
 }
 
 // pendingConnectHandler handles POST /pending/connect — streaming long-connection for blocking events.
@@ -680,7 +676,7 @@ func pendingConnectHandler(bs *types.BotState, cb Callbacks) http.HandlerFunc {
 				}
 				// Hook stayed away — cancel via ResolveIfUnresolved (state) + EditOrDefer that enqueues
 				// msg:freeze-edit onto the Message FIFO (B.8)
-				helpers.FreezeWaitEntryOnDesktop(bs.Bot, bs.MessageQueue, bs.PendingWait, bs.PendingMsgStore, waitSnap, "❌ Cancelled")
+				helpers.FreezeWaitEntryOnDesktop(bs, waitSnap, "❌ Cancelled")
 				bs.PendingWait.Remove(capturedUUID)
 				logger.Info(fmt.Sprintf("pendingConnect grace expired: cancelled uuid=%s", capturedUUID))
 			}()

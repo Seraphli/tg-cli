@@ -37,6 +37,7 @@ func main() {
 	rootCmd.AddCommand(cmd.TmuxManageCmd)
 	rootCmd.AddCommand(cmd.TmuxHookCmd)
 	rootCmd.AddCommand(cmd.UsageCmd)
+	rootCmd.SetArgs(cmd.NormalizeStatuslineArgs(os.Args[1:]))
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

@@ -1,16 +1,47 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	tele "gopkg.in/telebot.v3"
 )
+
+func lookupPageEntry(w http.ResponseWriter, r *http.Request, pages *stores.PageCacheStore, msgID int) *stores.PageEntry {
+	var entry *stores.PageEntry
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "invalid query", http.StatusBadRequest)
+		return nil
+	}
+	if query.Has("chat_id") {
+		chatID, err := strconv.ParseInt(query.Get("chat_id"), 10, 64)
+		if err != nil || chatID == 0 {
+			http.Error(w, "invalid chat_id", http.StatusBadRequest)
+			return nil
+		}
+		entry, _ = pages.Get(chatID, msgID)
+	} else {
+		var ambiguous bool
+		entry, ambiguous = pages.FindUniqueMessage(msgID)
+		if ambiguous {
+			http.Error(w, "ambiguous msg_id: chat_id is required", http.StatusConflict)
+			return nil
+		}
+	}
+	if entry == nil {
+		http.Error(w, "page entry not found", http.StatusNotFound)
+	}
+	return entry
+}
 
 func registerPagination(mux *http.ServeMux, bs *types.BotState) {
 	bot := bs.Bot
@@ -27,13 +58,25 @@ func registerPagination(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, "invalid page", 400)
 			return
 		}
-		entry, ok := bs.Pages.Get(msgID)
-		if !ok {
-			http.Error(w, "page entry not found", 404)
+		entry := lookupPageEntry(w, r, bs.Pages, msgID)
+		if entry == nil {
 			return
 		}
 		if pageNum < 1 || pageNum > len(entry.Chunks) {
 			http.Error(w, "page out of range", 400)
+			return
+		}
+		if entry.IsPermissionPage() {
+			if err := helpers.NavigatePermissionPage(bs, msgID, entry, pageNum); err != nil {
+				if errors.Is(err, helpers.ErrPermissionPageExpired) {
+					http.Error(w, "page entry not found", http.StatusNotFound)
+					return
+				}
+				logger.Error(fmt.Sprintf("Callback edit failed: %v", err))
+				http.Error(w, "edit failed: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Write([]byte("OK"))
 			return
 		}
 		chat := &tele.Chat{ID: entry.ChatID}

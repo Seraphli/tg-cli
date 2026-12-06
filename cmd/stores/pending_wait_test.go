@@ -649,3 +649,25 @@ func TestQuestionDeepCopyRace(t *testing.T) {
 }
 
 // (Tests 26-30 removed — they tested NotifOpQueue which has been retired)
+
+func TestFindByMessageSnapshotMatchesTelegramCoordinates(t *testing.T) {
+	s := NewPendingWaitStore()
+	s.Register(&PendingWaitEntry{UUID: "native", Backend: "agy", MsgID: 42, ChatID: -101, TopicID: 3})
+	s.Register(&PendingWaitEntry{UUID: "cc", MsgID: 42, ChatID: -102, TopicID: 3})
+	s.Register(&PendingWaitEntry{UUID: "unsent", Backend: "agy", ChatID: -101, TopicID: 3})
+	if snap, ok := s.FindByMessageSnapshot(42, -101, 3); !ok || snap.UUID != "native" || snap.Backend != "agy" {
+		t.Fatalf("lookup returned %+v, found=%t", snap, ok)
+	}
+	if snap, ok := s.FindByMessageSnapshot(42, -102, 3); !ok || snap.UUID != "cc" || snap.Backend != "" {
+		t.Fatalf("lookup returned %+v, found=%t", snap, ok)
+	}
+	for _, query := range []struct {
+		msgID   int
+		chatID  int64
+		topicID int
+	}{{42, 0, 0}, {42, -101, 4}, {42, -103, 3}, {0, -101, 3}} {
+		if snap, ok := s.FindByMessageSnapshot(query.msgID, query.chatID, query.topicID); ok {
+			t.Fatalf("invalid query %+v found %+v", query, snap)
+		}
+	}
+}

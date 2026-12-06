@@ -256,10 +256,8 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 	if existing != nil {
 		verb = "Retrying"
 	}
-	// displayEngine is set once and never reassigned: the ticker goroutine reads it concurrently with the
-	// handler goroutine until close(done)/wg.Wait() below, so it must stay immutable ([P.Step 2] round-1
-	// D1 fix). The engine actually returned by the transcription call goes into its own variable
-	// (resultEngine, below) instead of being written back here.
+	// The status goroutine uses this label throughout transcription. Keep it separate from the
+	// engine returned by the transcriber.
 	displayEngine := forcedEngine
 	if displayEngine == "" {
 		displayEngine = cfg.VoiceEngine
@@ -282,18 +280,21 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 		logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=%s", status.msgID(), audioStatusStateTag(initialText, verb)))
 	}
 
-	done := make(chan struct{})
+	statusResult := make(chan string, 1)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		tick, stop := statusTickerFn()
-		defer stop()
 		for {
 			select {
 			case <-tick:
 				updateAudioStatus(status, ticket, verb, displayEngine)
-			case <-done:
+			case transcript, ok := <-statusResult:
+				stop()
+				if ok && status.update(transcript, &tele.ReplyMarkup{}) {
+					logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=done", status.msgID()))
+				}
 				return
 			}
 		}
@@ -301,7 +302,7 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 
 	path, err := downloadAudio(bot, fileID, ext)
 	if err != nil {
-		close(done)
+		close(statusResult)
 		wg.Wait()
 		audioQueueLeave(ticket)
 		failAudioStatus(status, c, cfg, err)
@@ -322,8 +323,10 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 	duration := statusNowFn().Sub(start)
 	audioQueueLeave(ticket)
 
-	close(done)
-	wg.Wait()
+	if err != nil || text == "" {
+		close(statusResult)
+		wg.Wait()
+	}
 
 	if err != nil {
 		logger.Error(fmt.Sprintf("Audio transcription failed: %v", err))
@@ -336,10 +339,10 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 		return nil
 	}
 	logger.Info(fmt.Sprintf("Voice transcribed: engine=%s duration=%s text=%s", resultEngine, duration.Round(time.Millisecond), text))
-	if status.update(voicePrefix+" "+text, &tele.ReplyMarkup{}) {
-		logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=done", status.msgID()))
-	}
-	return processUserInputFn(bs, c, bot, text, true, voicePrefix)
+	statusResult <- voicePrefix + " " + text
+	routeErr := processUserInputFn(bs, c, bot, text, true, voicePrefix)
+	wg.Wait()
+	return routeErr
 }
 
 // isAudioDocument reports whether doc is an audio file, by MIME prefix or filename extension. Used to
@@ -463,7 +466,7 @@ func InjectMessage(bs *types.BotState, tmuxTarget string, text string, paths []s
 	if len(paths) == 0 {
 		return safeInjectText(bs, tmuxTarget, text)
 	}
-	return helpers.InjectPaths(injectParams(bs), tmuxTarget, paths, text)
+	return helpers.InjectPaths(injectParams(bs), tmuxTarget, stores.InjectItem{Paths: paths, Text: text})
 }
 
 // processUserInput handles shared logic for OnText and OnVoice after routing.
@@ -490,6 +493,15 @@ func isRestartCommand(text string) bool {
 	return text == "/restart" || strings.HasPrefix(text, "/restart@") ||
 		text == "/rs" || strings.HasPrefix(text, "/rs@") ||
 		text == "/r" || strings.HasPrefix(text, "/r@")
+}
+
+func injectTerminalText(bot *tele.Bot, target injector.TmuxTarget, text string, receipt stores.ReactionEntry) error {
+	receipt.Acknowledge(bot)
+	if err := injector.InjectTextAppend(target, text); err != nil {
+		return err
+	}
+	receipt.Clear(bot)
+	return nil
 }
 
 func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
@@ -525,8 +537,33 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 	if c.Message().OriginalUnixtime != 0 {
 		return nil
 	}
-	sendFeedback := func(tmuxTarget string) {
-		recordPending(bs, tmuxTarget, c.Message().Chat.ID, c.Message().ID)
+	msg := c.Message()
+	hasAttachment := isVoice || len(imagePath) > 0 || (msg != nil && (msg.Photo != nil || msg.Document != nil || msg.Voice != nil || msg.Audio != nil))
+	plainTerminal := func(tmuxTarget string) bool {
+		return !hasAttachment && helpers.IsPlainTerminal(bs.SessionState, bs.PendingWait, bs.HookRunning, tmuxTarget)
+	}
+	injectUserInput := func(tmuxTarget string, plain bool) error {
+		receipt := stores.ReactionEntry{ChatID: c.Message().Chat.ID, MsgID: c.Message().ID}
+		if plain {
+			target, err := injector.ParseTarget(tmuxTarget)
+			if err != nil {
+				return err
+			}
+			return injectTerminalText(bot, target, injectionText, receipt)
+		}
+		if len(imagePath) > 0 && strings.TrimSpace(injectionText) != "" && helpers.IsAGYTarget(bs.SessionState, tmuxTarget) {
+			receipt.Acknowledge(bot)
+			item := stores.InjectItem{Paths: imagePath, Text: injectionText, Receipt: &receipt}
+			return helpers.InjectPaths(injectParams(bs), tmuxTarget, item)
+		}
+		if len(imagePath) == 0 && helpers.IsAGYTarget(bs.SessionState, tmuxTarget) {
+			receipt.Acknowledge(bot)
+			p := injectParams(bs)
+			p.Receipt = &receipt
+			return helpers.SafeInjectText(p, tmuxTarget, injectionText)
+		}
+		recordPending(bs, tmuxTarget, receipt.ChatID, receipt.MsgID)
+		return InjectMessage(bs, tmuxTarget, injectionText, imagePath)
 	}
 	if c.Message().ReplyTo == nil || isTopicRootReply(c.Message()) {
 		if c.Chat().Type != "group" && c.Chat().Type != "supergroup" {
@@ -599,8 +636,7 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 				}
 			}
 		}
-		sendFeedback(tmuxStr)
-		if err := InjectMessage(bs, tmuxStr, injectionText, imagePath); err != nil {
+		if err := injectUserInput(tmuxStr, plainTerminal(tmuxStr)); err != nil {
 			return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
 		}
 		logger.Info(fmt.Sprintf("Group quick reply: target=%s voice=%v text=%s", tmuxStr, isVoice, text))
@@ -651,12 +687,14 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 		}
 		return nil
 	}
-	// Use FindByMsgIDSnapshot — safe because replyTo.ID is a real TG message ID
-	if snap, ok := bs.PendingWait.FindByMsgIDSnapshot(replyTo.ID); ok {
+	if snap, ok := bs.PendingWait.FindByMessageSnapshot(replyTo.ID, c.Chat().ID, c.Message().ThreadID); ok {
+		if snap.Backend == "agy" || helpers.IsAGYTarget(bs.SessionState, snap.TmuxTarget) {
+			return injectUserInput(snap.TmuxTarget, false)
+		}
 		switch snap.ToolName {
 		default:
-			// Cancel perm via DoCancelPerm (msgID-based — safe for TG message paths, any non-AskQ tool is a PermReq)
-			doCancelPerm(bs, replyTo.ID)
+			// Any non-AskUserQuestion entry here is a permission request.
+			doCancelPerm(bs, snap)
 			targetPtr, err := extractReplyTarget(replyTo)
 			if err == nil && targetPtr != nil {
 				tmuxStr := injector.FormatTarget(*targetPtr)
@@ -667,8 +705,7 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 							break
 						}
 					}
-					sendFeedback(tmuxStr)
-					InjectMessage(bs, tmuxStr, injectionText, imagePath)
+					injectUserInput(tmuxStr, false)
 					logger.Info(fmt.Sprintf("Permission cancelled via reply + inject: msg_id=%d target=%s voice=%v text=%s", replyTo.ID, tmuxStr, isVoice, text))
 				}
 			}
@@ -678,8 +715,7 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 			if err != nil || !injector.SessionExists(target) {
 				return c.Reply("❌ tmux session not found.")
 			}
-			sendFeedback(snap.TmuxTarget)
-			if err := InjectMessage(bs, snap.TmuxTarget, injectionText, imagePath); err != nil {
+			if err := injectUserInput(snap.TmuxTarget, false); err != nil {
 				logger.Error(fmt.Sprintf("AskUserQuestion safeInject failed: %v", err))
 			}
 			logger.Info(fmt.Sprintf("AskUserQuestion reply via safeInject: msg_id=%d target=%s voice=%v text=%s", replyTo.ID, snap.TmuxTarget, isVoice, text))
@@ -690,18 +726,19 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 	if err != nil {
 		return c.Reply("❌ No tmux session info found in the original message.")
 	}
-	if !checkSessionAlive(bs, injector.FormatTarget(target)) {
+	tmuxStr := injector.FormatTarget(target)
+	if !checkSessionAlive(bs, tmuxStr) {
 		return c.Reply("⚠️ Session is no longer running. Tmux route has been unbound.")
 	}
-	sendFeedback(injector.FormatTarget(target))
-	if replyTo.Text != "" && (c.Chat().Type == "group" || c.Chat().Type == "supergroup") {
+	plain := plainTerminal(tmuxStr)
+	if !plain && replyTo.Text != "" && (c.Chat().Type == "group" || c.Chat().Type == "supergroup") {
 		label := target.PaneID
-		if info := bs.SessionState.FindInfoByTarget(injector.FormatTarget(target)); info != nil && info.Name != "" {
+		if info := bs.SessionState.FindInfoByTarget(tmuxStr); info != nil && info.Name != "" {
 			label = info.Name
 		}
 		injectionText = withQuote(injectionText, replyTo.Text, uploadsDir, label)
 	}
-	if err := InjectMessage(bs, injector.FormatTarget(target), injectionText, imagePath); err != nil {
+	if err := injectUserInput(tmuxStr, plain); err != nil {
 		return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
 	}
 	logger.Info(fmt.Sprintf("Injected reply to %s voice=%v text=%s", injector.FormatTarget(target), isVoice, text))
@@ -867,6 +904,9 @@ func RegisterMessageHandlers(bs *types.BotState) {
 		chatID := strconv.FormatInt(c.Chat().ID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
 			return c.Reply("Not paired. Use /bot_pair first.")
+		}
+		if handled, err := handleAGYDraftReply(bs, c); handled {
+			return err
 		}
 		if c.Message().ReplyTo == nil || isTopicRootReply(c.Message()) {
 			if c.Chat().Type == "group" || c.Chat().Type == "supergroup" {

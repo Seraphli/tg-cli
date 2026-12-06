@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/cmd/types"
 	tele "gopkg.in/telebot.v3"
 )
 
@@ -99,7 +100,7 @@ func TestFreezeWaitEntry_ImmediatePath_EnqueuesFreezeEdit(t *testing.T) {
 	})
 	<-started
 
-	FreezeWaitEntryOnDesktop(bot, mq, pw, pms, snap, "❄️ frozen")
+	FreezeWaitEntryOnDesktop(&types.BotState{Bot: bot, MessageQueue: mq, PendingWait: pw, PendingMsgStore: pms}, snap, "❄️ frozen")
 
 	// While the worker is blocked on the sentinel, the freeze edit must NOT have run inline.
 	if got := o.calls(); got != 0 {
@@ -139,7 +140,7 @@ func TestFreezeWaitEntry_DeferredPath_EnqueuesFreezeEdit(t *testing.T) {
 	snap := registerAskQEntry(pw, "uuid-def", sessionID)
 
 	// No coords yet → FreezeWaitEntryOnDesktop stores a deferred callback and enqueues NOTHING.
-	FreezeWaitEntryOnDesktop(bot, mq, pw, pms, snap, "❄️ frozen")
+	FreezeWaitEntryOnDesktop(&types.BotState{Bot: bot, MessageQueue: mq, PendingWait: pw, PendingMsgStore: pms}, snap, "❄️ frozen")
 	if got := o.calls(); got != 0 {
 		t.Fatalf("deferred path must not run the edit before SetAndDrain; edit calls=%d", got)
 	}
@@ -190,7 +191,8 @@ func TestFreezeWaitEntry_EditPayloadIsEditMessageText(t *testing.T) {
 
 	snap := registerAskQEntry(pw, "uuid-pay", sessionID)
 	pms.SetAndDrain(snap.UUID, 4242, 999, "original text", 0)
-	FreezeWaitEntryOnDesktop(bot, mq, pw, pms, snap, "❄️ frozen")
+	bs := &types.BotState{Bot: bot, MessageQueue: mq, PendingWait: pw, PendingMsgStore: pms}
+	FreezeWaitEntryOnDesktop(bs, snap, "❄️ frozen")
 
 	if !waitForEdits(o, 1, 2*time.Second) {
 		t.Fatalf("freeze edit did not run: edit calls=%d", o.calls())
@@ -199,7 +201,7 @@ func TestFreezeWaitEntry_EditPayloadIsEditMessageText(t *testing.T) {
 		t.Fatalf("expected editMessageText, got path=%q", path)
 	}
 	// The winning ResolveIfUnresolved CAS means a second freeze attempt on the same entry is a no-op.
-	FreezeWaitEntryOnDesktop(bot, mq, pw, pms, snap, "❄️ frozen again")
+	FreezeWaitEntryOnDesktop(bs, snap, "❄️ frozen again")
 	time.Sleep(50 * time.Millisecond)
 	if got := o.calls(); got != 1 {
 		t.Fatalf("a second freeze on a resolved entry must NOT edit again; edit calls=%d", got)

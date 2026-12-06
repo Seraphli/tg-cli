@@ -132,7 +132,7 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 		pwSnap, hasPending := bs.PendingWait.FindByTmuxTarget(target)
 		if hasPending && pwSnap.ToolName != "AskUserQuestion" {
 			// Cancel perm via snapshot then delayed inject
-			helpers.CancelPermBySnapshot(bot, bs.PendingWait, bs.PendingMsgStore, notify.FormatPaneID, *pwSnap)
+			helpers.CancelPermBySnapshot(bs, notify.FormatPaneID, *pwSnap)
 			t, err := injector.ParseTarget(target)
 			if err != nil {
 				http.Error(w, "invalid target", 400)
@@ -171,7 +171,7 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 		waitEntry, waitOk := bs.PendingWait.Get(pwSnap.UUID)
 		if !waitOk {
 			// Stale: wait entry missing, clean and inject
-			helpers.CleanupPendingState(bot, bs.PendingWait, bs.PendingMsgStore, pwSnap.MsgID, pwSnap.UUID, "wait entry missing")
+			helpers.CleanupPendingState(bs, pwSnap.MsgID, pwSnap.UUID, "wait entry missing")
 			t, err := injector.ParseTarget(target)
 			if err != nil {
 				http.Error(w, "invalid target", 400)

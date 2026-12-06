@@ -36,6 +36,7 @@ type WaitEvent struct {
 // Removal lifecycle: entries are removed ONLY by (a) the connect handler after delivering a
 // terminal/answer, (b) SweepUndelivered, or (c) SessionEnd cleanup. Push NEVER removes.
 type PendingWaitEntry struct {
+	Backend            string // immutable source of the pending interaction
 	UUID               string
 	MsgID              int
 	ChatID             int64
@@ -62,6 +63,7 @@ type PendingWaitEntry struct {
 
 // EntrySnapshot is an immutable copy of key PendingWaitEntry fields.
 type EntrySnapshot struct {
+	Backend         string
 	UUID            string
 	MsgID           int
 	ChatID          int64
@@ -80,6 +82,7 @@ type EntrySnapshot struct {
 
 func snapshotOf(e *PendingWaitEntry) EntrySnapshot {
 	return EntrySnapshot{
+		Backend:         e.Backend,
 		UUID:            e.UUID,
 		MsgID:           e.MsgID,
 		ChatID:          e.ChatID,
@@ -452,6 +455,30 @@ func (s *PendingWaitStore) FindByMsgIDSnapshot(msgID int) (EntrySnapshot, bool) 
 		}
 	}
 	return EntrySnapshot{}, false
+}
+
+// FindByMessageSnapshot finds one pending card. Telegram callers must supply
+// chat and topic. The legacy local API has only a message ID and rejects ambiguity.
+func (s *PendingWaitStore) FindByMessageSnapshot(msgID int, chatID int64, topicID int) (EntrySnapshot, bool) {
+	if msgID <= 0 {
+		return EntrySnapshot{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var match *PendingWaitEntry
+	for _, e := range s.entries {
+		if e.MsgID != msgID || (chatID != 0 && (e.ChatID != chatID || e.TopicID != topicID)) {
+			continue
+		}
+		if match != nil {
+			return EntrySnapshot{}, false
+		}
+		match = e
+	}
+	if match == nil {
+		return EntrySnapshot{}, false
+	}
+	return snapshotOf(match), true
 }
 
 // FindBySessionSnapshots returns snapshots of all entries with the given SessionID.

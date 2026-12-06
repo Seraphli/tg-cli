@@ -1,0 +1,143 @@
+package cmd
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/internal/config"
+)
+
+func TestConfigureAGYTitleMigration(t *testing.T) {
+	originalConfigDir := config.ConfigDir
+	config.ConfigDir = t.TempDir()
+	t.Cleanup(func() { config.ConfigDir = originalConfigDir })
+	group := agyInstallGroup()
+	const foreignGroup = "tg-cli-fedcba9876543210"
+	const customTitle = "printf 'custom title\\n'"
+	const binary = "/new path/tg-cli's"
+	legacy := func(group, original string) string {
+		return fmt.Sprintf("'/old path/tg-cli' agy-title -- %s \"%x\"", group, original)
+	}
+	wrapped := func(group, original string) string {
+		return fmt.Sprintf("'/new path/tg-cli'\\''s' statusline --backend agy -- %s \"%x\"", group, original)
+	}
+
+	for _, test := range []struct {
+		name        string
+		before      string
+		upgraded    string
+		installed   string
+		uninstalled string
+	}{
+		{name: "unowned custom title", before: customTitle, upgraded: customTitle, installed: wrapped(group, customTitle), uninstalled: customTitle},
+		{name: "owned legacy wrapper", before: legacy(group, customTitle), upgraded: wrapped(group, customTitle), installed: wrapped(group, customTitle), uninstalled: customTitle},
+		{name: "owned legacy wrapper without original", before: legacy(group, ""), upgraded: wrapped(group, ""), installed: wrapped(group, "")},
+		{name: "owned new wrapper", before: wrapped(group, customTitle), upgraded: wrapped(group, customTitle), installed: wrapped(group, customTitle), uninstalled: customTitle},
+		{name: "foreign legacy wrapper", before: legacy(foreignGroup, customTitle), upgraded: legacy(foreignGroup, customTitle), installed: legacy(foreignGroup, customTitle), uninstalled: legacy(foreignGroup, customTitle)},
+		{name: "foreign new wrapper", before: wrapped(foreignGroup, customTitle), upgraded: wrapped(foreignGroup, customTitle), installed: wrapped(foreignGroup, customTitle), uninstalled: wrapped(foreignGroup, customTitle)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, operation := range []string{"install", "upgrade"} {
+				t.Run(operation, func(t *testing.T) {
+					home := t.TempDir()
+					dir := helpers.AGYConfigDir(home)
+					settingsPath := filepath.Join(dir, "settings.json")
+					initial := map[string]any{
+						"title":          map[string]any{"command": test.before, "type": "keep"},
+						"toolPermission": "always-proceed",
+					}
+					if err := os.MkdirAll(filepath.Join(dir, "cache"), 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(settingsPath, agyJSON(initial), 0600); err != nil {
+						t.Fatal(err)
+					}
+					hooksPath := filepath.Join(dir, "hooks.json")
+					onboardingPath := filepath.Join(dir, "cache", "onboarding.json")
+					const foreignHooks = `{"foreign":{"enabled":false}}`
+					const onboarding = `{"onboardingComplete":true,"unrelated":1}`
+					for path, contents := range map[string]string{hooksPath: foreignHooks, onboardingPath: onboarding} {
+						if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					read := func(path string) []byte {
+						t.Helper()
+						data, err := os.ReadFile(path)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return data
+					}
+					assertTitle := func(want string) {
+						t.Helper()
+						settings, err := readAGYConfig(settingsPath)
+						if err != nil {
+							t.Fatal(err)
+						}
+						title, command, err := readAGYTitle(settingsPath, settings)
+						if err != nil || command != want {
+							t.Fatalf("title command = %q, error = %v, want %q", command, err, want)
+						}
+						if want == "" && len(title["command"]) != 0 {
+							t.Fatalf("empty original should remove the title command: %s", title["command"])
+						}
+						if string(title["type"]) != `"keep"` || string(settings["toolPermission"]) != `"always-proceed"` {
+							t.Fatalf("unrelated settings changed: %s", read(settingsPath))
+						}
+					}
+					if operation == "upgrade" {
+						before := read(settingsPath)
+						if err := migrateAGYTitle(home, binary); err != nil {
+							t.Fatal(err)
+						}
+						assertTitle(test.upgraded)
+						after := read(settingsPath)
+						if test.upgraded == test.before && !bytes.Equal(before, after) {
+							t.Fatal("migration rewrote settings without an owned legacy wrapper")
+						}
+						if err := migrateAGYTitle(home, "/ignored binary"); err != nil {
+							t.Fatal(err)
+						}
+						if !bytes.Equal(after, read(settingsPath)) || string(read(hooksPath)) != foreignHooks || string(read(onboardingPath)) != onboarding {
+							t.Fatal("migration changed settings on repeat or touched hooks or onboarding")
+						}
+					}
+					if err := configureAGY(home, binary, 12500, false); err != nil {
+						t.Fatal(err)
+					}
+					assertTitle(test.installed)
+					after := read(settingsPath)
+					if err := configureAGY(home, "/ignored binary", 12500, false); err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(after, read(settingsPath)) {
+						t.Fatal("reinstall rewrote existing title wrapper")
+					}
+					if err := configureAGY(home, binary, 12500, true); err != nil {
+						t.Fatal(err)
+					}
+					assertTitle(test.uninstalled)
+					hooks, err := readAGYConfig(hooksPath)
+					if err != nil || string(hooks["foreign"]) == "" || len(hooks) != 1 {
+						t.Fatalf("uninstall changed foreign hooks: %s, error: %v", read(hooksPath), err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestMigrateAGYTitleMissingSettings(t *testing.T) {
+	home := t.TempDir()
+	if err := migrateAGYTitle(home, "/unused"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(helpers.AGYConfigDir(home)); !os.IsNotExist(err) {
+		t.Fatalf("migration unexpectedly created AGY configuration: %v", err)
+	}
+}

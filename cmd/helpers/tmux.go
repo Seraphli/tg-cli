@@ -1,11 +1,13 @@
 package helpers
 
 import (
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/injector"
 )
 
@@ -78,6 +80,16 @@ func GetPaneLabel(tmuxTarget string, formatPaneID func(string) string) string {
 // DetectPermMode captures pane content and detects the current CC permission mode.
 // Returns (mode, rawContent, error). Mode is one of: "default", "plan", "auto", "acceptEdits", "bypass", "question".
 func DetectPermMode(t injector.TmuxTarget) (string, string, error) {
+	if GetPaneCommand(injector.FormatTarget(t)) == "agy" {
+		view, err := ReadAGYView(t)
+		if err != nil {
+			return "", "", err
+		}
+		if view.Mode == "" {
+			return "", "", fmt.Errorf("Antigravity mode is unavailable while its input box is closed")
+		}
+		return view.Mode, "", nil
+	}
 	content, err := injector.CapturePane(t)
 	if err != nil {
 		return "", "", err
@@ -109,6 +121,9 @@ func DetectPermMode(t injector.TmuxTarget) (string, string, error) {
 // SwitchPermMode cycles BTab until the target mode is reached.
 // Returns the final mode name or error if target mode is not available.
 func SwitchPermMode(t injector.TmuxTarget, targetMode string) (string, error) {
+	if GetPaneCommand(injector.FormatTarget(t)) == "agy" {
+		return SwitchAGYMode(t, targetMode)
+	}
 	startMode, _, err := DetectPermMode(t)
 	if err != nil {
 		return "", err
@@ -207,6 +222,33 @@ func DetectBackend(tmuxTarget string) string {
 	})
 }
 
+// IsPlainTerminal requires a readable foreground command and no recorded agent activity.
+func IsPlainTerminal(sessions *stores.SessionStateStore, pending *stores.PendingWaitStore, hooks *stores.HookRunningStateStore, target string) bool {
+	if info := sessions.FindInfoByTarget(target); info != nil {
+		switch info.Backend {
+		case "cc", "codex", "pi", "agy":
+			return false
+		}
+	}
+	if _, waiting := pending.FindByTmuxTarget(target); waiting {
+		return false
+	}
+	if running, _ := hooks.IsRunning(target); running || IsSessionRunning(hooks, target) || hooks.CCActive(target, stores.CCBusyTTL) {
+		return false
+	}
+	command := GetPaneCommand(target)
+	if command == "" {
+		return false
+	}
+	known := true
+	backend := detectBackend(command, func() string {
+		cliCommand := GetPaneCLICommand(target)
+		known = cliCommand != ""
+		return cliCommand
+	})
+	return known && backend == ""
+}
+
 // detectBackend maps a pane's current command to "cc"/"codex"/"" — the single backend switch shared by
 // the live path (DetectBackend, above). cliCommand is a closure so it is invoked ONLY for a "node" pane or a
 // version-number pane; claude/codex/pi/other panes never trigger the extra pid fetch or the ps call, so
@@ -219,6 +261,8 @@ func detectBackend(command string, cliCommand func() string) string {
 		return "codex"
 	case "pi":
 		return "pi"
+	case "agy":
+		return "agy"
 	case "node":
 		for _, token := range strings.Fields(cliCommand()) {
 			base := filepath.Base(token)

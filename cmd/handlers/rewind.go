@@ -3,6 +3,7 @@ package handlers
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,7 +50,12 @@ type rewindMenu struct {
 	More    bool                  // older entries exist beyond Entries
 	Page    int                   // index of the first entry on the list page
 	Picked  int                   // entry whose actions are shown, -1 on the list page
-	mu      sync.Mutex            // held by every callback while it works on the menu; a tap that finds it held is answered and dropped
+	Session string
+	Process string
+	Turn    string
+	Draft   string
+	Topic   int
+	mu      sync.Mutex // held by every callback while it works on the menu; a tap that finds it held is answered and dropped
 }
 
 // rewindKey identifies a /rewind message: Telegram message ids are unique only within one chat.
@@ -69,10 +75,10 @@ func rewindNumber(idx int) int { return idx + 1 }
 // rewindBackendRefusal is the reply for a backend /rewind does not drive ("" for cc, codex and pi). It reads no pane.
 func rewindBackendRefusal(backend string) string {
 	switch backend {
-	case "cc", "codex", "pi":
+	case "cc", "codex", "pi", "agy":
 		return ""
 	}
-	return "❌ Rewind from Telegram works with Claude Code, codex and pi sessions."
+	return "❌ Rewind from Telegram works with Claude Code, Codex, pi and Antigravity sessions."
 }
 
 // rewindCheck is the refusal check RewindList and RewindDrive run first inside the per-target injection mutex, before
@@ -85,6 +91,12 @@ func rewindCheck(bs *types.BotState, tmuxStr string, target injector.TmuxTarget)
 		}
 		if _, ok := bs.PendingWait.FindByTmuxTarget(tmuxStr); ok {
 			return "❓ A question or permission is waiting. Answer it or press /t, then run /rewind again."
+		}
+		if helpers.IsAGYTarget(bs.SessionState, tmuxStr) {
+			view, _ := helpers.ReadAGYView(target)
+			if view.State == helpers.AGYDraft {
+				return "⚠️ Antigravity already has a draft. Submit or discard it before rewinding."
+			}
 		}
 		if state, _ := helpers.LiveBusyState(bs.HookRunning, tmuxStr); state != stores.BusyIdle {
 			return "⏳ The agent is busy. Press /t to interrupt it, then run /rewind again."
@@ -147,6 +159,11 @@ func handleRewindCommand(bs *types.BotState, c tele.Context) error {
 		return nil
 	}
 	menu := &rewindMenu{Target: target, Backend: backend, Entries: entries, More: more, Picked: -1}
+	if backend == "agy" {
+		menu.Session, menu.Turn = agyRewindBoundary(bs, tmuxStr)
+		menu.Process = helpers.AGYProcessID(target)
+		menu.Topic = c.Message().ThreadID
+	}
 	text, kb := rewindListView(menu, tmuxStr)
 	if _, err := helpers.RetryEdit(bs.Bot, status, text, kb, tele.ModeHTML); err != nil {
 		return c.Reply(fmt.Sprintf("❌ Failed to send: %v", err))
@@ -305,6 +322,9 @@ func registerRewindCallbacks(bs *types.BotState) {
 				return c.Respond()
 			}
 			defer menu.mu.Unlock()
+			if menu.Draft != "" && name != "rw_draft" {
+				return c.Respond()
+			}
 			return fn(c, menu)
 		})
 	}
@@ -313,10 +333,11 @@ func registerRewindCallbacks(bs *types.BotState) {
 		if err != nil || i < 0 || i >= len(menu.Entries) {
 			return c.Respond()
 		}
+		c.Respond()
 		menu.Picked = i
 		text, kb := rewindActionView(menu)
 		helpers.RetryEdit(bot, c.Message(), text, kb, tele.ModeHTML)
-		return c.Respond()
+		return nil
 	})
 	withMenu("rw_back", func(c tele.Context, menu *rewindMenu) error {
 		menu.Picked = -1
@@ -336,9 +357,12 @@ func registerRewindCallbacks(bs *types.BotState) {
 		tmuxStr := injector.FormatTarget(menu.Target)
 		if menu.Page+rewindPageSize >= len(menu.Entries) {
 			helpers.RetryEdit(bot, c.Message(), "⏳ Loading older messages…")
-			entries, more, err := helpers.RewindList(menu.Target, menu.Backend, len(menu.Entries)+rewindPageSize, rewindCheck(bs, tmuxStr, menu.Target))
+			entries, more, err := helpers.RewindList(menu.Target, menu.Backend, len(menu.Entries)+rewindPageSize, rewindMenuCheck(bs, menu))
 			if err != nil {
 				return rewindFail(bs, c, menu, err)
+			}
+			if menu.Backend == "agy" && (len(entries) < len(menu.Entries) || !slices.Equal(entries[:len(menu.Entries)], menu.Entries)) {
+				return rewindFail(bs, c, menu, helpers.ErrRewindListChanged)
 			}
 			menu.Entries, menu.More = entries, more
 		}
@@ -354,6 +378,18 @@ func registerRewindCallbacks(bs *types.BotState) {
 		helpers.RetryEdit(bot, c.Message(), "Rewind cancelled")
 		return c.Respond()
 	})
+	withMenu("rw_draft", func(c tele.Context, menu *rewindMenu) error {
+		discard := c.Data() == "discard"
+		if menu.Draft == "" || c.Message().ThreadID != menu.Topic || (!discard && c.Data() != "send") {
+			return c.Respond(&tele.CallbackResponse{Text: "Draft expired"})
+		}
+		if err := helpers.AGYApplyRestoredDraft(menu.Target, menu.Session, menu.Process, menu.Draft, "", discard); err != nil {
+			return c.Respond(&tele.CallbackResponse{Text: err.Error()})
+		}
+		c.Respond()
+		finishAGYDraft(bs, c.Message(), rewindKeyOf(c), discard)
+		return nil
+	})
 	bot.Handle(&tele.InlineButton{Unique: "rw_act"}, func(c tele.Context) error {
 		val, ok := bs.RewindMenus.Load(rewindKeyOf(c))
 		if !ok {
@@ -366,7 +402,14 @@ func registerRewindCallbacks(bs *types.BotState) {
 		}
 		defer menu.mu.Unlock()
 		// The menu stays stored while the drive runs: a tap during it finds the lock held and is answered with c.Respond() only. The delete is deferred after the Unlock defer, so it runs first, still under the lock: a tap after the handler finds nothing.
-		defer bs.RewindMenus.Delete(rewindKeyOf(c))
+		if menu.Draft != "" {
+			return c.Respond()
+		}
+		defer func() {
+			if menu.Draft == "" {
+				bs.RewindMenus.Delete(rewindKeyOf(c))
+			}
+		}()
 		c.Respond(&tele.CallbackResponse{Text: "⏳ Rewinding"})
 		var actions []string
 		if menu.Picked >= 0 {
@@ -383,7 +426,7 @@ func registerRewindCallbacks(bs *types.BotState) {
 		if strings.HasPrefix(action, "Summarize") {
 			helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("⏳ Summarizing: %s. This can take up to 10 minutes.", action))
 		}
-		res, err := helpers.RewindDrive(menu.Target, menu.Backend, menu.Picked, menu.Entries[menu.Picked], action, rewindCheck(bs, tmuxStr, menu.Target))
+		res, err := helpers.RewindDrive(menu.Target, menu.Backend, menu.Picked, menu.Entries[menu.Picked], action, rewindMenuCheck(bs, menu))
 		if errors.Is(err, helpers.ErrRewindNotConfirmed) {
 			return rewindNotConfirmed(bs, c, menu, action)
 		}
@@ -392,13 +435,83 @@ func registerRewindCallbacks(bs *types.BotState) {
 		}
 		logger.Info(fmt.Sprintf("Rewind done: target=%s backend=%s action=%q restored_len=%d", tmuxStr, menu.Backend, action, len(res.Restored)))
 		text, rest := rewindDoneText(action, res)
-		helpers.RetryEdit(bot, c.Message(), text, tele.ModeHTML)
+		if menu.Backend == "agy" && res.Restored != "" {
+			menu.Draft = res.Restored
+			kb := &tele.ReplyMarkup{}
+			kb.Inline(kb.Row(kb.Data("Send restored prompt", "rw_draft", "send"), kb.Data("Discard draft", "rw_draft", "discard")))
+			helpers.RetryEdit(bot, c.Message(), text+"\nReply here to edit and send.", kb, tele.ModeHTML)
+		} else {
+			helpers.RetryEdit(bot, c.Message(), text, tele.ModeHTML)
+		}
 		for _, part := range rest {
 			helpers.RetrySend(bot, c.Chat(), "<pre>"+markdown.EscapeHTML(part)+"</pre>", inTopic(topicOf(c.Message()), tele.ModeHTML)...)
 		}
-		if res.Pane != "" {
+		if res.Pane != "" && menu.Backend != "agy" {
 			SendCaptureReply(bot, c.Chat(), topicOf(c.Message()), bs.Pages, res.Pane, true)
 		}
 		return nil
 	})
+}
+
+func agyRewindBoundary(bs *types.BotState, target string) (string, string) {
+	id, ok := bs.SessionState.FindByTarget(target)
+	if !ok {
+		return "", ""
+	}
+	info := bs.SessionState.FindInfoByID(id)
+	if info == nil {
+		return "", ""
+	}
+	turn, _, _ := helpers.ReadAGYTurn(info.TranscriptPath)
+	return id, turn.Identity()
+}
+
+func rewindMenuCheck(bs *types.BotState, menu *rewindMenu) func() string {
+	target := injector.FormatTarget(menu.Target)
+	check := rewindCheck(bs, target, menu.Target)
+	return func() string {
+		if menu.Backend == "agy" {
+			id, turn := agyRewindBoundary(bs, target)
+			if id != menu.Session || turn != menu.Turn || menu.Process == "" || helpers.AGYProcessID(menu.Target) != menu.Process {
+				return "⚠️ The conversation changed. Run /rewind again."
+			}
+		}
+		return check()
+	}
+}
+
+func finishAGYDraft(bs *types.BotState, notice *tele.Message, key rewindKey, discard bool) {
+	bs.RewindMenus.Delete(key)
+	text := "✅ Restored prompt sent."
+	if discard {
+		text = "✅ Restored draft discarded."
+	}
+	helpers.RetryEdit(bs.Bot, notice, text, &tele.ReplyMarkup{InlineKeyboard: [][]tele.InlineButton{}})
+}
+
+func handleAGYDraftReply(bs *types.BotState, c tele.Context) (bool, error) {
+	msg := c.Message()
+	if msg.ReplyTo == nil {
+		return false, nil
+	}
+	key := rewindKey{msg.Chat.ID, msg.ReplyTo.ID}
+	val, ok := bs.RewindMenus.Load(key)
+	if !ok {
+		return false, nil
+	}
+	menu := val.(*rewindMenu)
+	menu.mu.Lock()
+	defer menu.mu.Unlock()
+	if menu.Draft == "" || menu.Topic != msg.ThreadID {
+		return false, nil
+	}
+	text := strings.TrimSpace(c.Text())
+	if text == "" {
+		return true, c.Reply("The edited prompt is empty.")
+	}
+	if err := helpers.AGYApplyRestoredDraft(menu.Target, menu.Session, menu.Process, menu.Draft, text, false); err != nil {
+		return true, c.Reply("❌ " + err.Error())
+	}
+	finishAGYDraft(bs, msg.ReplyTo, key, false)
+	return true, nil
 }

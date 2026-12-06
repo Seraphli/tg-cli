@@ -117,11 +117,15 @@ func TestStoreOrTitleBusyPi(t *testing.T) {
 // although a trailing MessageDisplay stamped CCActive after the Stop, and a pane that decides nothing reads
 // working while the stamp is fresh. codex: a compaction line reads compacting at the live status position only.
 // pi: a compaction line reads compacting whatever the store says, a normal turn keeps the store's answer.
+// agy: the spinner above the current input box and its cancel footer identify a running turn.
 func TestBusyStateFor(t *testing.T) {
 	var body string
 	orig := captureViewport
 	defer func() { captureViewport = orig }()
 	captureViewport = func(ctx context.Context, target injector.TmuxTarget) (string, error) { return body, nil }
+	agyWorkingBox := agyTestInputBox(">", "esc to cancel    Test Model")
+	agyIdleTitle := "Antigravity [tg-cli-agy:idle:]"
+	agyIdleFooter := "? for shortcuts    Test Model"
 	for _, c := range []struct {
 		name, backend, title, viewport string
 		piRunning                      bool
@@ -134,6 +138,13 @@ func TestBusyStateFor(t *testing.T) {
 		{"pi manual compaction, no store entry", "pi", "π - proj", fixture(t, "../pi-busy/compacting-manual-085.txt"), false, stores.BusyCompacting},
 		{"pi automatic compaction, store running", "pi", "π - proj", fixture(t, "../pi-busy/compacting-auto-085.txt"), true, stores.BusyCompacting},
 		{"pi normal turn, store running", "pi", "π - proj", fixture(t, "../pi-busy/working-085.txt"), true, stores.BusyWorking},
+		{"agy generating, no title", "agy", "", "⣷  Generating...\n" + agyWorkingBox, false, stores.BusyWorking},
+		{"agy working, idle title", "agy", agyIdleTitle, "⡿  Working...\n" + agyWorkingBox, false, stores.BusyWorking},
+		{"agy idle, stale status and working title", "agy", "Antigravity [tg-cli-agy:working:]", "⡿  Working...\n" + agyTestInputBox(">", agyIdleFooter), false, stores.BusyIdle},
+		{"agy background only, working title", "agy", "Antigravity [tg-cli-agy:working:]", agyTestBackgroundBox(">", agyTestTaskRow, agyIdleFooter+" · 1 task(s) · /tasks"), false, stores.BusyIdle},
+		{"agy foreground and background, idle title", "agy", agyIdleTitle, "⣷  Generating...\n" + agyTestBackgroundBox(">", agyTestTaskRow, "esc to cancel    "+agyTestTaskFooter), false, stores.BusyWorking},
+		{"agy draft, idle title", "agy", agyIdleTitle, agyTestInputBox("> local draft", agyIdleFooter), false, stores.BusyIdle},
+		{"agy auto hint, idle title", "agy", agyIdleTitle, agyTestInputBox("> "+agyTestAutoHint, agyIdleFooter), false, stores.BusyIdle},
 	} {
 		body = c.viewport
 		store := stores.NewHookRunningStateStore()

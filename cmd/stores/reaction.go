@@ -10,8 +10,18 @@ import (
 
 // ReactionEntry tracks a Telegram message that is showing the ✍ receipt-acknowledgement reaction.
 type ReactionEntry struct {
-	ChatID int64
-	MsgID  int
+	ChatID int64 `json:"chat_id"`
+	MsgID  int   `json:"message_id"`
+}
+
+// Acknowledge sets the receipt reaction on the original Telegram message.
+func (e ReactionEntry) Acknowledge(bot *tele.Bot) {
+	setReaction(bot, e.ChatID, e.MsgID, "✍")
+}
+
+// Clear removes the receipt reaction from the original Telegram message.
+func (e ReactionEntry) Clear(bot *tele.Bot) {
+	setReaction(bot, e.ChatID, e.MsgID)
 }
 
 // ReactionTrackerStore tracks messages currently showing the ✍ receipt-acknowledgement reaction,
@@ -33,10 +43,11 @@ func NewReactionTrackerStore() *ReactionTrackerStore {
 // the ✍ reaction to acknowledge receipt. The reaction is cleared once CC starts processing the
 // prompt (ClearReactions).
 func (rt *ReactionTrackerStore) RecordPending(bot *tele.Bot, tmuxTarget string, chatID int64, msgID int) {
+	entry := ReactionEntry{ChatID: chatID, MsgID: msgID}
 	rt.mu.Lock()
-	rt.showing[tmuxTarget] = append(rt.showing[tmuxTarget], ReactionEntry{ChatID: chatID, MsgID: msgID})
+	rt.showing[tmuxTarget] = append(rt.showing[tmuxTarget], entry)
 	rt.mu.Unlock()
-	setReaction(bot, chatID, msgID, "✍")
+	entry.Acknowledge(bot)
 	logger.Debug(fmt.Sprintf("Reaction set (receipt ack): target=%s msg_id=%d emoji=✍", tmuxTarget, msgID))
 }
 
@@ -55,7 +66,7 @@ func (rt *ReactionTrackerStore) TakeReactions(tmuxTarget string) []ReactionEntry
 // Runs inside a Message-FIFO op (INV2).
 func (rt *ReactionTrackerStore) ApplyClear(bot *tele.Bot, entries []ReactionEntry) {
 	for _, e := range entries {
-		setReaction(bot, e.ChatID, e.MsgID)
+		e.Clear(bot)
 	}
 	if len(entries) > 0 {
 		logger.Debug(fmt.Sprintf("Reactions cleared: cleared=%d", len(entries)))

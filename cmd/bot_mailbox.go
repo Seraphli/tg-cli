@@ -41,7 +41,7 @@ func buildMailboxChunks(firstLine, from, to, timestamp, msgID, subject, text, st
 	// Use RichMaxRunes threshold for rich messages; subtract 500 runes for header headroom
 	cfg, _ := config.LoadAppConfig()
 	richMax := cfg.RichMaxRunes
-	if richMax <= 0 {
+	if richMax < 500+64 {
 		richMax = 30000
 	}
 	return assembleMailboxChunks(true, firstLine, from, to, timestamp, msgID, esc, renderedSubject, renderedText, status, richMax-500)

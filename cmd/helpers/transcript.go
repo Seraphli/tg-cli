@@ -408,13 +408,15 @@ func ReadLastNRounds(transcriptPath string, n int, backend string) ([]Transcript
 		entries = ParseCodexTranscript(f, true, noToolsFilter, noopDetail)
 	} else if backend == "pi" {
 		entries = ParsePiTranscript(f, true, noToolsFilter, noopDetail)
+	} else if backend == "agy" {
+		entries = ParseAGYTranscript(f, true, noToolsFilter, noopDetail)
 	} else {
 		entries = ParseCCTranscript(f, true, noToolsFilter, noopDetail)
 	}
 	var rounds []TranscriptRound
 	var current TranscriptRound
 	lastRole := ""
-	ccBackend := backend != "codex" && backend != "pi"
+	ccBackend := backend != "codex" && backend != "pi" && backend != "agy"
 	for _, e := range entries {
 		if e.Text == "" {
 			continue
@@ -472,6 +474,8 @@ func ReadLastNLines(transcriptPath string, n int, backend string) ([]TranscriptL
 		entries = ParseCodexTranscript(f, true, noToolsFilter, noopDetail)
 	} else if backend == "pi" {
 		entries = ParsePiTranscript(f, true, noToolsFilter, noopDetail)
+	} else if backend == "agy" {
+		entries = ParseAGYTranscript(f, true, noToolsFilter, noopDetail)
 	} else {
 		entries = ParseCCTranscript(f, true, noToolsFilter, noopDetail)
 	}
@@ -555,6 +559,8 @@ func ReadContextBlock(path string, rounds, lines int, backend, sessionName, disp
 		entries = ParsePiTranscript(f, false, nil, func(name string, input map[string]interface{}) string {
 			return extractToolParam(name, input)
 		})
+	} else if backend == "agy" {
+		entries = ParseAGYTranscript(f, false, nil, extractToolParam)
 	} else {
 		entries = ParseCCTranscript(f, false, nil, func(name string, input map[string]interface{}) string {
 			return extractToolParam(name, input)
@@ -586,7 +592,7 @@ func ReadContextBlock(path string, rounds, lines int, backend, sessionName, disp
 		var rnds []ctxRound
 		var current ctxRound
 		lastRole := ""
-		ccBackend := backend != "codex" && backend != "pi"
+		ccBackend := backend != "codex" && backend != "pi" && backend != "agy"
 		for _, e := range filtered {
 			role := e.Type
 			// A user entry opens a new round only if it is a genuine human turn. On the CC path that

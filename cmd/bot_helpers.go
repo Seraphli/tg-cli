@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
@@ -93,18 +94,21 @@ func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, eve
 		// Raw mode: send body as-is without HTML conversion or table image rendering
 		parseMode = ""
 	}
-	headerLen := notify.HeaderLen(nd)
+	limit := cfg.PaginationMaxRunes
+	if useRich {
+		limit = cfg.RichMaxRunes
+	}
+	budget := notify.NotificationBodyBudget(&nd, limit, useRich)
+	if budget == 0 {
+		logger.Error(fmt.Sprintf("Notification header exceeds transport budget: event=%s session=%s chat=%s pane_runes=%d", event, sessionID, chatID, utf8.RuneCountInString(tmuxTarget)))
+		return 0
+	}
 	// detailsReplacer strips <details>/<summary> tags for legacy-safe LegacyHTML fallback.
 	// <details> and <summary> are not valid in Telegram legacy HTML — inner content is preserved.
 	detailsReplacer := strings.NewReplacer(
 		"<details>", "", "</details>", "",
 		"<summary>", "", "</summary>", "",
 	)
-	paginationMax := 4000
-	if cfg.PaginationMaxRunes > 0 {
-		paginationMax = cfg.PaginationMaxRunes
-	}
-	maxBodyRunes := paginationMax - headerLen - 100
 	if useRich {
 		// Rich path: for ToolUse body is pre-built rich HTML (with <details>); for other events render markdown.
 		var richBody, legacyBody string
@@ -122,14 +126,13 @@ func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, eve
 			skipEntityDetection = false
 		}
 		logger.Debug(fmt.Sprintf("TG message [%s] full_body:\n%s", event, helpers.FinalizeRichHTML(richBody)))
-		// Use RichMaxRunes threshold for the rich path (up to 32768 API limit)
-		richMax := 30000
-		if cfg.RichMaxRunes > 0 {
-			richMax = cfg.RichMaxRunes
+		var chunks []string
+		if event == "ToolUse" {
+			chunks = helpers.SplitBody(richBody, budget)
+		} else {
+			chunks = helpers.SplitRichBody(richBody, budget)
 		}
-		maxRichBody := richMax - headerLen - 100
-		chunks := helpers.SplitBody(richBody, maxRichBody)
-		legacyChunks := helpers.SplitBody(legacyBody, maxRichBody)
+		legacyChunks := helpers.SplitBody(legacyBody, budget)
 		if len(chunks) <= 1 {
 			nd.Body = richBody
 			richText := notify.BuildNotificationText(nd)
@@ -171,21 +174,7 @@ func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, eve
 				logger.Error(fmt.Sprintf("Failed to send notification: %v html=%s", err, richText))
 			} else {
 				sentMsgID = sent.ID
-				bs.Pages.Store(sent.ID, sessionID, &stores.PageEntry{
-					Chunks:            chunks,
-					Rich:              true,
-					Event:             event,
-					Project:           project,
-					CWD:               cwd,
-					TmuxTarget:        tmuxTarget,
-					ChatID:            chat.ID,
-					CLICommand:        nd.CLICommand,
-					AgentName:         nd.AgentName,
-					Backend:           nd.Backend,
-					ContextUsedPct:    nd.ContextUsedPct,
-					ContextUsedTokens: nd.ContextUsedTokens,
-					ContextWindowSize: nd.ContextWindowSize,
-				})
+				bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, sessionID, stores.NewNotificationPageEntry(nd, chunks, true))
 				logger.Info(fmt.Sprintf("Notification sent to chat %s: %s [%s] tmux=%s (%d pages, msg_id=%d) body_len=%d body=%s", chatID, event, project, tmuxTarget, len(chunks), sent.ID, len([]rune(richBody)), richBody))
 				logger.Debug(fmt.Sprintf("TG message sent [%s] page=1/%d full_text:\n%s", event, len(chunks), richText))
 			}
@@ -193,7 +182,7 @@ func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, eve
 	} else {
 		// Legacy path: raw mode only — send body verbatim (no HTML conversion, no table images).
 		logger.Debug(fmt.Sprintf("TG message [%s] full_body:\n%s", event, body))
-		chunks := helpers.SplitBody(body, maxBodyRunes)
+		chunks := helpers.SplitBody(body, budget)
 		var sendOpts []interface{}
 		if topicID > 0 {
 			sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
@@ -226,20 +215,7 @@ func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, eve
 				logger.Error(fmt.Sprintf("Failed to send notification: %v html=%s", err, text))
 			} else {
 				sentMsgID = sent.ID
-				bs.Pages.Store(sent.ID, sessionID, &stores.PageEntry{
-					Chunks:            chunks,
-					Event:             event,
-					Project:           project,
-					CWD:               cwd,
-					TmuxTarget:        tmuxTarget,
-					ChatID:            chat.ID,
-					CLICommand:        nd.CLICommand,
-					AgentName:         nd.AgentName,
-					Backend:           nd.Backend,
-					ContextUsedPct:    nd.ContextUsedPct,
-					ContextUsedTokens: nd.ContextUsedTokens,
-					ContextWindowSize: nd.ContextWindowSize,
-				})
+				bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, sessionID, stores.NewNotificationPageEntry(nd, chunks, false))
 				logger.Info(fmt.Sprintf("Notification sent to chat %s: %s [%s] tmux=%s (%d pages, msg_id=%d) body_len=%d body=%s", chatID, event, project, tmuxTarget, len(chunks), sent.ID, len([]rune(body)), body))
 				logger.Debug(fmt.Sprintf("TG message sent [%s] page=1/%d full_text:\n%s", event, len(chunks), text))
 			}
@@ -332,6 +308,9 @@ func flushInjectQueue(bs *BotState, tmuxTarget string, toolUseID string) {
 	// R3 permission guard: never inject into a permission picker — keep the queue.
 	if snap, ok := bs.PendingWait.FindByTmuxTarget(tmuxTarget); ok && snap.ToolName != "AskUserQuestion" {
 		logger.Info(fmt.Sprintf("flushInjectQueue: PermissionRequest pending, keeping queue for target=%s", tmuxTarget))
+		return
+	}
+	if info := bs.SessionState.FindInfoByTarget(tmuxTarget); info != nil && info.Backend == "agy" && !helpers.AGYInputReady(tmuxTarget) {
 		return
 	}
 	// R4 exactly-once claim: guard the idle-ticker path with the SAME claim so it never double-injects
@@ -480,7 +459,7 @@ func deliverInjectQueue(bs *BotState, tmuxTarget, toolUseID string, mode stores.
 		text := strings.Join(texts, "\n")
 		later := items[k+len(g):]
 		// AN3 re-queue guardrail: phase1 may re-queue (CC busy again after the idle wait, or a PermissionRequest
-		// appeared) instead of injecting; it then queues the later groups behind this one (RequeueAfter).
+		// appeared) instead of injecting; restore all undelivered original items (RequeueItems).
 		// requeued tells the code below to log/notify accurately rather than reporting a re-queue as "Injected".
 		var requeued, answered bool
 		p := helpers.SafeInjectTextParams{
@@ -503,12 +482,12 @@ func deliverInjectQueue(bs *BotState, tmuxTarget, toolUseID string, mode stores.
 			InjectDiag:     diag,
 			AwaitAskQReady: mode == stores.InjectModeAskQCustomReply && gi == 0,
 			Requeued:       &requeued,
-			RequeueAfter:   later,
+			RequeueItems:   items[k:],
 			AskAnswered:    &answered,
 		}
 		var err error
 		if len(g[0].Paths) > 0 {
-			err = helpers.InjectPaths(p, tmuxTarget, g[0].Paths, text)
+			err = helpers.InjectPaths(p, tmuxTarget, g[0])
 		} else {
 			err = helpers.SafeInjectText(p, tmuxTarget, text)
 		}
@@ -540,6 +519,13 @@ func deliverInjectQueue(bs *BotState, tmuxTarget, toolUseID string, mode stores.
 				edit(partial(k), items[:k], k, "")
 			}
 			return
+		}
+		if len(g[0].Paths) == 0 {
+			for _, it := range g {
+				if it.Receipt != nil {
+					it.Receipt.Clear(bs.Bot)
+				}
+			}
 		}
 		k += len(g)
 		// Claude Code hands plain prompts to the running turn at the next tool boundary but runs a queued slash

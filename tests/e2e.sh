@@ -1,6 +1,22 @@
 #!/bin/bash
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+for option in "$@"; do
+  if [ "$option" = --help ] || [ "$option" = -h ]; then
+    echo "Usage: tests/e2e.sh [--backend all|cc|codex|pi|agy] [--phase N | --start N [--end M]] [--session NAME]"
+    exit 0
+  fi
+done
+if [ "${E2E_AGY_ISOLATED:-}" != 1 ]; then
+  previous=""
+  for option in "$@"; do
+    if [ "$previous" = --backend ] && [ "$option" = agy ]; then
+      source "$SCRIPT_DIR/agy/agy_common.sh"
+      agy_sandbox "$@"
+    fi
+    previous="$option"
+  done
+fi
 source "$SCRIPT_DIR/e2e_common.sh"
 
 E2E_LOG_FILE="/tmp/tg-cli-e2e-$(date +%Y%m%d-%H%M%S).log"
@@ -49,6 +65,7 @@ source "$SCRIPT_DIR/pinned_tools.sh"
 export DISABLE_AUTOUPDATER=1
 # Records each main install's path+mtime, installs/verifies the three pins into PINNED_PREFIX, and
 # exits 1 (after a `[pinned-versions] ...` stderr line) on any version mismatch that survives install.
+if [ "$BACKEND" != agy ]; then
 ensure_pinned_tools
 # Put the pinned bin dir first on PATH and pin PI_BIN so every backend resolves the pinned tool.
 export PATH="$PINNED_PREFIX/bin:$PATH"
@@ -63,8 +80,10 @@ if [ "$PI_BIN" != "$PINNED_PREFIX/bin/pi" ]; then
   echo "[pinned-versions] pi PATH-assert expected=$PINNED_PREFIX/bin/pi got=$PI_BIN" >&2
   exit 1
 fi
+fi
 
 case "$BACKEND" in
+  agy) source "$SCRIPT_DIR/agy/agy_common.sh" ;;
   cc) source "$SCRIPT_DIR/cc/cc_common.sh" ;;
   codex) source "$SCRIPT_DIR/codex/codex_common.sh" ;;
   pi) source "$SCRIPT_DIR/pi/pi_common.sh" ;;
@@ -87,7 +106,13 @@ run_phase() {
   export PHASE_LOG_BEFORE="$log_before_phase"
   rm -f "$TEST_CONFIG_DIR/.phase-validated" 2>/dev/null || true
   bash "$script" || rc=$?
+  if [ "$BACKEND" = agy ]; then
+    e2e_tg_receipts_since "$log_before_phase" > "$AGY_EVIDENCE/$(basename "$script" .sh)-telegram.jsonl"
+  fi
   if [ $rc -ne 0 ]; then
+    if [ "$BACKEND" = agy ]; then
+      agy_update "/m cancel" || true
+    fi
     pane_log "[$(basename "$script")] CRASH capture"
     # Record the crash but DO NOT abort the suite — continue to remaining phases (final report exits 1 if any FAIL).
     record_fail "Phase $(basename "$script") crashed with exit code $rc"
@@ -95,7 +120,7 @@ run_phase() {
     crashed_stale=$($TMUX_TEST list-sessions -F "#{session_name}" 2>/dev/null | grep -v "^${BOT_SESSION}$" || true)
     for s in $crashed_stale; do
       pane_log "[crash-cleanup] stale session $s"
-      $TMUX_TEST kill-session -t "=$s" 2>/dev/null || true
+      cleanup_test_session "$s"
     done
   else
     # Post-phase sanity checks
@@ -105,7 +130,7 @@ run_phase() {
       echo "  WARN: stale tmux sessions after $(basename "$script"): $stale_sessions"
       for s in $stale_sessions; do
         pane_log "[post-phase] stale session $s"
-        $TMUX_TEST kill-session -t "=$s" 2>/dev/null || true
+        cleanup_test_session "$s"
       done
       record_fail "Phase $(basename "$script") left stale tmux sessions: $stale_sessions"
     fi
@@ -126,10 +151,24 @@ run_phase() {
   return 0
 }
 
+cleanup_test_session() {
+  local name="$1" pane
+  if [ "$BACKEND" = agy ]; then
+    while IFS= read -r pane; do
+      [ -n "$pane" ] || continue
+      agy_post tmux/kill "$(jq -nc --arg target "$pane" '{target:$target}')" >/dev/null || true
+    done < <($TMUX_TEST list-panes -s -t "=$name" -F '#{pane_id}' 2>/dev/null)
+  fi
+  $TMUX_TEST kill-session -t "=$name" 2>/dev/null || true
+}
+
 # Build phase list based on --backend
 build_phase_list() {
   local phases=()
   case "$BACKEND" in
+    agy)
+      phases+=( "$SCRIPT_DIR"/agy/phase*.sh )
+      ;;
     cc)
       phases+=( $(ls "$SCRIPT_DIR/common"/phase*.sh 2>/dev/null | sort -V) )
       phases+=( $(ls "$SCRIPT_DIR/cc"/phase*.sh 2>/dev/null | sort -V) )
@@ -148,7 +187,7 @@ build_phase_list() {
       phases+=( $(ls "$SCRIPT_DIR/codex"/phase*.sh 2>/dev/null | sort -V) )
       ;;
     *)
-      echo "ERROR: Unknown backend '$BACKEND'. Use cc, codex, pi, or all."
+      echo "ERROR: Unknown backend '$BACKEND'. Use cc, codex, pi, agy, or all."
       exit 1
       ;;
   esac
@@ -161,6 +200,7 @@ find_phase() {
   local matched=""
   local dirs
   case "$BACKEND" in
+    agy) dirs="agy" ;;
     cc) dirs="cc common" ;;
     codex) dirs="codex common" ;;
     pi) dirs="pi common" ;;
@@ -172,7 +212,26 @@ find_phase() {
   done
 }
 
-if [ -n "$PHASE_NUM" ]; then
+if [ "$BACKEND" = agy ]; then
+  trap agy_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  build_test_binary
+  agy_setup
+  if [ -n "$PHASE_NUM" ]; then
+    MATCHED=$(find_phase "$PHASE_NUM")
+    [ -n "$MATCHED" ] || fail "Antigravity phase $PHASE_NUM not found"
+    run_phase "$MATCHED"
+  else
+    for phase in $(build_phase_list); do
+      num=$(basename "$phase" | cut -d_ -f1)
+      num="${num#phase}"
+      [ -z "$PHASE_START" ] || [ "$num" -ge "$PHASE_START" ] || continue
+      [ -z "$PHASE_END" ] || [ "$num" -le "$PHASE_END" ] || continue
+      run_phase "$phase"
+    done
+  fi
+elif [ -n "$PHASE_NUM" ]; then
   # Single phase
   MATCHED=$(find_phase "$PHASE_NUM")
   if [ -z "$MATCHED" ]; then
@@ -241,7 +300,9 @@ else
 fi
 
 # Pinned-tool gate: confirm the gate/install never modified the user's main installs.
-verify_main_untouched
+if [ "$BACKEND" != agy ]; then
+  verify_main_untouched
+fi
 
 # Final report
 echo ""

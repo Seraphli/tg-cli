@@ -79,6 +79,8 @@ func statusText(label string, elapsed time.Duration, state stores.BusyState, cou
 	switch state {
 	case stores.BusyWaiting:
 		return fmt.Sprintf("⚠️ [%s] Waiting for API response · retry in %s (%s)", label, countdown, dStr)
+	case stores.BusyApproval:
+		return fmt.Sprintf("🔐 [%s] Waiting for approval (%s)", label, dStr)
 	case stores.BusyCompacting:
 		return fmt.Sprintf("🗜️ [%s] Compacting conversation (%s)", label, dStr)
 	}
@@ -214,12 +216,21 @@ func runBusyTick(bs *BotState) {
 		target := info.TmuxTarget
 		prev, _ := bs.HookRunning.GetBusyState(target)
 		state, countdown := liveBusyState(bs.HookRunning, target)
+		if info.Backend == "agy" && bs.PendingWait != nil {
+			if pending, ok := bs.PendingWait.FindByTmuxTarget(target); ok && pending.SessionID == sid {
+				state, countdown = stores.BusyApproval, ""
+			}
+		}
 		bs.HookRunning.SetBusyState(target, state, countdown)
 		seenTargets[target] = true
 
 		// A codex turn that ended on an API error leaves no hook: its rollout file holds the error.
 		if prev != stores.BusyIdle && state == stores.BusyIdle && info.Backend == "codex" {
 			notifyCodexTurnError(bs, sid, info)
+		}
+		if prev != stores.BusyIdle && state == stores.BusyIdle && info.Backend == "agy" &&
+			helpers.DetectBackend(target) == "agy" && bs.InjectQueue.HasItems(target) {
+			go flushInjectQueue(bs, target, "")
 		}
 
 		chat, _, topic := helpers.ResolveChat(bs.SessionState, target)

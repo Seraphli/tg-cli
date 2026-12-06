@@ -37,6 +37,19 @@ tool_notify_list_json() {
 TEST_CONFIG_DIR="${TEST_CONFIG_DIR:-$HOME/.tg-cli-test/${E2E_RUN_ID}}"
 export TEST_CONFIG_DIR
 _E2E_SHARED_CONFIG="$HOME/.tg-cli-test"
+
+e2e_validate_config_dir() {
+  case "$TEST_CONFIG_DIR" in
+    "$_E2E_SHARED_CONFIG/"*|/tmp/*) ;;
+    *) echo "E2E config directory must be under $_E2E_SHARED_CONFIG or /tmp" >&2; return 1 ;;
+  esac
+  if [ "$(realpath -m -- "$TEST_CONFIG_DIR")" != "$TEST_CONFIG_DIR" ]; then
+    echo "E2E config directory must use an absolute path without symlinks: $TEST_CONFIG_DIR" >&2
+    return 1
+  fi
+}
+
+e2e_validate_config_dir || return 1
 mkdir -p "$TEST_CONFIG_DIR"
 if [ ! -f "$TEST_CONFIG_DIR/credentials.json" ] && [ -f "$_E2E_SHARED_CONFIG/credentials.json" ]; then
   cp "$_E2E_SHARED_CONFIG/credentials.json" "$TEST_CONFIG_DIR/credentials.json"
@@ -57,11 +70,7 @@ CC_WORKDIR="$TEST_CONFIG_DIR/cwd"
 mkdir -p "$CC_WORKDIR"
 export CC_WORKDIR
 # --- pi backend isolation (t11) ---
-# PI_CODING_AGENT_DIR overrides pi's config dir (default ~/.pi/agent). Export it GLOBALLY for every
-# backend: `tg-cli install`/`setup`/`upgrade` (run by setup_hooks) now calls InstallPiExtension
-# (setup.go:594), which writes the pi extension into <PI_CODING_AGENT_DIR>/extensions/tg-cli.ts — so this
-# MUST point at the isolated per-run test dir, NEVER the boss's live ~/.pi/agent. A pi-less cc/codex run
-# is unaffected (the extension just lands in the throwaway test dir).
+# The test CLI uses this profile at runtime. e2e_install mounts it at the native installation path.
 export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-$TEST_CONFIG_DIR/pi-agent}"
 # pi provider/model for the E2E: openai-completions via the NewAPI proxy (streams token-by-token, unlike
 # CC's anthropic-messages dump-at-Stop). The proxy TOKEN is env-var only (NEWAPI_E2E_KEY), never hardcoded
@@ -73,6 +82,41 @@ export PI_E2E_BASE_URL="${PI_E2E_BASE_URL:-https://newapi.seraphli.eu.cc/v1}"
 # One common wait budget for all backends, sized for the slowest (codex). Formerly split by E2E_BACKEND;
 # flattened per boss ruling 2026-07-31 so a range run gives codex the same 180 the all-phases branch already did.
 TIMEOUT=180
+
+# Read Bot API receipts newer than a bot.log line watermark.
+e2e_tg_receipts_since() {
+  local offset="$1"
+  awk -v offset="$offset" 'NR > offset && sub(/^\[[^]]+\] \[PID=[0-9]+\] \[DEBUG\] TG API: /, "")' "$LOG_FILE"
+}
+
+# Test control requests use the real Bot API without a forwarding server.
+e2e_telegram() {
+  local method="$1"
+  shift
+  local token response data status delay remaining deadline=$((SECONDS + TIMEOUT))
+  token="$(jq -er '.botToken' "$CREDENTIALS")" || return 1
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    response="$(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$token" "$method" |
+      curl -q -sS --config - --max-time "$remaining" -w '\n%{http_code}' "$@")" || return 1
+    data="${response%$'\n'*}"
+    status="${response##*$'\n'}"
+    if [[ "$status" == 2[0-9][0-9] ]] && jq -e '.ok == true' >/dev/null <<< "$data"; then
+      printf '%s\n' "$data"
+      return 0
+    fi
+    if [[ "$status" != 429 ]] ||
+       ! delay="$(jq -er '.parameters.retry_after | numbers | select(. > 0 and . == floor)' <<< "$data")"; then
+      echo "Telegram $method failed (HTTP $status)" >&2
+      return 1
+    fi
+    if (( delay >= deadline - SECONDS )); then
+      break
+    fi
+    sleep "$delay"
+  done
+  echo "Telegram $method exceeded the ${TIMEOUT}s retry budget" >&2
+  return 1
+}
 
 # Results tracking via shared file
 E2E_RESULTS_FILE="${E2E_RESULTS_FILE:-/tmp/tg-cli-e2e-results-$$.txt}"
@@ -591,7 +635,62 @@ start_bot() {
   wait_for_bot_ready
 }
 
+e2e_validate_install_paths() {
+  e2e_validate_config_dir || return 1
+  local path
+  for path in "$TEST_CLAUDE_CONFIG_DIR" "$TEST_SETTINGS" "$PI_CODING_AGENT_DIR"; do
+    if [[ "$path" != "$TEST_CONFIG_DIR/"* || "$(realpath -m -- "$path")" != "$path" ]]; then
+      echo "E2E profile path must be inside this run's config directory: $path" >&2
+      return 1
+    fi
+  done
+}
+
+# Run the real installer with writable per-run profiles and a read-only host filesystem.
+e2e_install() {
+  e2e_validate_install_paths || return 1
+  local binary gemini_dir path
+  binary="$(pwd -P)/tg-cli"
+  if [[ ! -x "$binary" || "$(realpath -m -- "$binary")" != "$binary" ]]; then
+    echo "E2E install requires the built test binary: $binary" >&2
+    return 1
+  fi
+  if [[ -z "$TMUX_SERVER_NAME" || "$TMUX_SERVER_NAME" = default ]]; then
+    echo "E2E install requires a private tmux server" >&2
+    return 1
+  fi
+  gemini_dir="$TEST_CONFIG_DIR/gemini"
+  if [ "${E2E_AGY_ISOLATED:-}" = 1 ]; then
+    if [[ -z "${AGY_EVIDENCE:-}" || "$TEST_CONFIG_DIR" != "$AGY_EVIDENCE/config" ]]; then
+      echo "E2E install requires the current Antigravity evidence directory" >&2
+      return 1
+    fi
+    gemini_dir="$AGY_EVIDENCE/gemini"
+  fi
+  for path in "$gemini_dir" "$TEST_CONFIG_DIR/codex-home" "$TEST_CONFIG_DIR/pi-home" "$TEST_CONFIG_DIR/xdg"; do
+    if [ "$(realpath -m -- "$path")" != "$path" ]; then
+      echo "E2E install cannot mount a symlinked profile: $path" >&2
+      return 1
+    fi
+  done
+  mkdir -p "$TEST_CLAUDE_CONFIG_DIR" "$TEST_CONFIG_DIR/codex-home" "$gemini_dir/antigravity-cli" \
+    "$TEST_CONFIG_DIR/pi-home/agent" "$PI_CODING_AGENT_DIR" "$TEST_CONFIG_DIR/xdg" || return 1
+  bwrap --die-with-parent --ro-bind / / --dev /dev \
+    --bind "$TEST_CONFIG_DIR" "$TEST_CONFIG_DIR" \
+    --bind "$TEST_CLAUDE_CONFIG_DIR" "$HOME/.claude" \
+    --bind "$TEST_CONFIG_DIR/codex-home" "$HOME/.codex" \
+    --bind "$gemini_dir" "$HOME/.gemini" \
+    --bind "$TEST_CONFIG_DIR/pi-home" "$HOME/.pi" \
+    --bind "$PI_CODING_AGENT_DIR" "$HOME/.pi/agent" \
+    --bind "$TEST_CONFIG_DIR/xdg" "$HOME/.config" \
+    --unsetenv CODEX_HOME --unsetenv PI_CODING_AGENT_DIR --unsetenv CLAUDE_CONFIG_DIR \
+    --unsetenv TMUX --unsetenv TMUX_PANE \
+    "$binary" install "$@" --config-dir "$TEST_CONFIG_DIR" --port "$TEST_PORT" \
+    --settings "$TEST_SETTINGS" --tmux-server "$TMUX_SERVER_NAME" --tmux-conf "$TEST_CONFIG_DIR/tmux.conf"
+}
+
 setup_hooks() {
+  e2e_validate_install_paths || return 1
   # Clean previous test config
   rm -rf "$TEST_CLAUDE_CONFIG_DIR" 2>/dev/null || true
   mkdir -p "$TEST_CLAUDE_CONFIG_DIR"
@@ -611,7 +710,7 @@ setup_hooks() {
 EOF
   # Install hooks to user-level settings (CLAUDE_CONFIG_DIR/settings.json)
   TEST_SETTINGS="$TEST_CLAUDE_CONFIG_DIR/settings.json"
-  echo "" | ./tg-cli --config-dir "$TEST_CONFIG_DIR" install --port "$TEST_PORT" --settings "$TEST_SETTINGS" --skip-tmux
+  e2e_install --skip-tmux <<< ""
   # Add skipDangerousModePermissionPrompt to settings
   python3 -c "import json;f='$TEST_SETTINGS';d=json.load(open(f));d['skipDangerousModePermissionPrompt']=True;p=d.setdefault('permissions',{});a=p.setdefault('allow',[]);r='Read(//tmp/**)';a.append(r) if r not in a else None;json.dump(d,open(f,'w'),indent=2)"
   # Write test app config

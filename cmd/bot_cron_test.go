@@ -1,9 +1,13 @@
 package cmd
 
 import (
+	"encoding/json"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 )
 
@@ -31,4 +35,84 @@ func TestCheckAndRunCronJobs_OnceJobInjectedOnceWhileFIFOBlocked(t *testing.T) {
 	}
 	close(release)
 	waitUntil(t, 3*time.Second, func() bool { return len(bs.CronJobs.All()) == 0 })
+}
+
+func TestExecuteInjectJob_AGYCompactQueuesWithoutHeaderOrInjectedNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name, screen, pendingTool string
+		state                     helpers.AGYInputState
+	}{
+		{name: "working", screen: "⣷  Generating...\n" + strings.Replace(agyQueueComposer(""), "? for shortcuts", "esc to cancel", 1), state: helpers.AGYWorking},
+		{name: "compacting", screen: "⣽  Compacting conversation… (0s · esc to cancel)\n" + agyQueueComposer(""), state: helpers.AGYCompacting},
+		{name: "pending question", screen: agyQueueComposer(""), state: helpers.AGYEmpty, pendingTool: "AskUserQuestion"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig, target, keys, _ := newAGYQueueReceiptRig(t, tc.screen, tc.state)
+			if tc.pendingTool != "" {
+				rig.bs.PendingWait.Register(&stores.PendingWaitEntry{UUID: "pending", TmuxTarget: target, ToolName: tc.pendingTool})
+			}
+			job := &stores.CronJob{ID: "a6fc63c9-job", Name: "scheduled compaction", Prompt: "/compact keep the decision", AgentName: "agy-receipts"}
+			executeInjectJob(job, rig.bs)
+			if items := rig.bs.InjectQueue.Flush(target); len(items) != 1 || items[0].Text != job.Prompt {
+				t.Fatalf("Cron did not queue the original compact command: %+v", items)
+			}
+			if data, err := os.ReadFile(keys); err != nil || len(data) != 0 {
+				t.Fatalf("queued Cron command reached the pane: %q, err=%v", data, err)
+			}
+			if tc.pendingTool != "" {
+				if snap, ok := rig.bs.PendingWait.GetSnapshot("pending"); !ok || snap.Resolved {
+					t.Fatal("Cron compact resolved the pending question")
+				}
+			}
+			var html string
+			richCalls := 0
+			for _, call := range rig.tg.Calls() {
+				if call.Method == "sendRichMessage" {
+					richCalls++
+					rich, _ := call.Params["rich_message"].(map[string]interface{})
+					html, _ = rich["html"].(string)
+				}
+			}
+			if richCalls != 1 {
+				t.Fatalf("queued Cron compact sent %d rich notices, want 1", richCalls)
+			}
+			if !strings.HasPrefix(html, "⏳ Queued") || !strings.Contains(html, job.Prompt) ||
+				strings.Contains(html, "⏰ Cron") || strings.Contains(html, "✅ Injected") ||
+				strings.Contains(html, "Inject failed") {
+				t.Fatalf("queued Cron compact reported the wrong notice: %q", html)
+			}
+		})
+	}
+}
+
+func TestCheckAndRunCronJobs_AGYCompactOnceKeepsPromptAndNotificationName(t *testing.T) {
+	rig, target, keys, _ := newAGYQueueReceiptRig(t, agyQueueComposer(""), helpers.AGYEmpty)
+	bs := rig.bs
+	bs.CronJobs = stores.NewCronJobStore(t.TempDir())
+	now := time.Now()
+	job := &stores.CronJob{
+		ID: "a6fc63c9-job", Name: "scheduled compaction", Prompt: "/compact keep the decision", TmuxTarget: target,
+		Mode: "inject", Schedule: "1m", Once: true, CreatedAt: now.Add(-time.Minute),
+	}
+	if err := bs.CronJobs.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	checkAndRunCronJobs(bs, now)
+	waitUntil(t, 3*time.Second, func() bool { data, _ := os.ReadFile(keys); return string(data) == job.Prompt })
+	paintAGYQueuePane(t, target, agyQueueComposer(job.Prompt))
+	waitUntil(t, 3*time.Second, func() bool { data, _ := os.ReadFile(keys); return string(data) == job.Prompt+"\r" })
+	checkAndRunCronJobs(bs, now.Add(2*time.Minute))
+	bs.InjectConfirm.NotifyUserPromptSubmit(target, job.Prompt)
+	waitUntil(t, 3*time.Second, func() bool { return bs.CronJobs.Get(job.ID) == nil })
+	checkAndRunCronJobs(bs, now.Add(3*time.Minute))
+	if data, err := os.ReadFile(keys); err != nil || string(data) != job.Prompt+"\r" {
+		t.Fatalf("one-shot Cron changed or duplicated the command: %q, err=%v", data, err)
+	}
+	body, err := json.Marshal(rig.tg.Calls())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rig.tg.Count("sendRichMessage") != 1 || !strings.Contains(string(body), "Injected") || !strings.Contains(string(body), job.Name) {
+		t.Fatalf("successful Cron notification lost its job name or result: %s", body)
+	}
 }

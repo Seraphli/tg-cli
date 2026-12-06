@@ -229,22 +229,23 @@ type SafeInjectTextParams struct {
 	// pending) instead of injecting/answering. Lets a caller (deliverInjectQueue) log/notify accurately
 	// rather than reporting a re-queue as "Injected". Nil for callers that do not care.
 	Requeued *bool
-	// RequeueAfter lists items phase1 appends behind this text when it re-queues the text (CC busy or a
-	// PermissionRequest pending): the later groups of a flush stay behind it in order, in the same "⏳ Queued"
-	// notification, with nothing arriving in between. Ignored when the text is injected or answers a picker.
-	RequeueAfter []stores.InjectItem
+	// RequeueItems contains the current group and all later original items of a flush. If phase1 queues
+	// again, restore them ahead of newer arrivals without losing their message receipts or timestamps.
+	RequeueItems []stores.InjectItem
 	// AskAnswered, when non-nil, is set to true when the text answered a pending AskUserQuestion instead of
 	// being injected (deliverInjectQueue starts no hold after such a group).
 	AskAnswered *bool
 	// Media, when non-nil, is the picture/file message whose first path is the text being injected: when phase1 re-queues
 	// (CC busy or a PermissionRequest pending) it queues this whole item (paths and text) instead of the path alone. Set by InjectPaths.
 	Media *stores.InjectItem
+	// Receipt belongs to this Telegram text message, independently of the target's hook reaction tracker.
+	Receipt *stores.ReactionEntry
 }
 
 // queueItem is what phase1 puts in the inject queue when it re-queues text: the whole media item when p.Media is set, else the text.
 func (p SafeInjectTextParams) queueItem(text string, chatID int64, topicID int) stores.InjectItem {
 	if p.Media == nil {
-		return stores.InjectItem{Text: text, ChatID: chatID, TopicID: topicID}
+		return stores.InjectItem{Text: text, Receipt: p.Receipt, ChatID: chatID, TopicID: topicID}
 	}
 	item := *p.Media
 	item.ChatID, item.TopicID = chatID, topicID
@@ -255,7 +256,7 @@ func (p SafeInjectTextParams) queueItem(text string, chatID int64, topicID int) 
 type injectResult struct {
 	err           error
 	ch            chan bool
-	confirmType   string // "askq", "prompt", "codex_slash", "pi_slash", ""
+	confirmType   string // "askq", "prompt", "codex_slash", "pi_slash", "agy", "agy_manual", ""
 	shouldSubmit  bool
 	captureTarget injector.TmuxTarget
 	snippet       string
@@ -277,6 +278,14 @@ func IsSlashText(text string) bool {
 	}
 	token := strings.Fields(text)[0]
 	return len(token) > 1 && !strings.Contains(token[1:], "/")
+}
+
+// IsAGYCompactCommand reports whether text starts with the AGY /compact command.
+func IsAGYCompactCommand(text string) bool {
+	if !strings.HasPrefix(text, "/compact") {
+		return false
+	}
+	return strings.Fields(text)[0] == "/compact"
 }
 
 // isLocalSlash reports whether text is a LOCAL slash-command — a built-in that its backend intercepts BEFORE
@@ -423,11 +432,18 @@ func SafeInjectText(p SafeInjectTextParams, tmuxTarget string, text string, subm
 // leading space), a paste of "\n"+text, then Enter once (right after the last path when there is no text). When the
 // session is busy or a PermissionRequest is pending nothing is pasted: SafeInjectText queues the whole message as one
 // media item (p.Media) and sets *p.Requeued.
-func InjectPaths(p SafeInjectTextParams, tmuxTarget string, paths []string, text string) error {
+func InjectPaths(p SafeInjectTextParams, tmuxTarget string, item stores.InjectItem) error {
+	paths, text := item.Paths, item.Text
+	if len(paths) == 0 {
+		return SafeInjectText(p, tmuxTarget, text)
+	}
 	if p.Requeued == nil {
 		p.Requeued = new(bool)
 	}
-	p.Media = &stores.InjectItem{Paths: paths, Text: text}
+	p.Media = &item
+	if IsAGYTarget(p.SessionState, tmuxTarget) {
+		return SafeInjectText(p, tmuxTarget, text)
+	}
 	p.AltSnippet = "[Image"
 	if err := SafeInjectText(p, tmuxTarget, paths[0], len(paths) == 1 && text == ""); err != nil || *p.Requeued {
 		return err
@@ -474,8 +490,14 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 	}
 	target, err := injector.ParseTarget(tmuxTarget)
 	if err != nil {
+		if sessionMu != nil {
+			sessionMu.Unlock()
+		}
 		return injectResult{err: err}
 	}
+	agy := IsAGYTarget(p.SessionState, tmuxTarget)
+	shouldSubmit := len(submit) == 0 || submit[0]
+	agyCompact := agy && shouldSubmit && p.Media == nil && IsAGYCompactCommand(text)
 	// R1 (AskQ handshake): the AskQ-custom-reply router routes on PreToolUse(AskUserQuestion), but the
 	// PendingWait AskQ entry registers in /pending/connect — it may not exist yet. Bounded-wait (up to 3s)
 	// for the AskQ snapshot to appear before the state check below, so we do not fall through to a direct
@@ -501,7 +523,43 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 	// PRE-INJECT: check if there's a pending entry (AskQ or PermissionRequest) via PendingWait
 	pwSnap, hasPending := p.PendingWait.FindByTmuxTarget(tmuxTarget)
 	hasAskQ := hasPending && pwSnap != nil && pwSnap.ToolName == "AskUserQuestion"
-	if !p.Force && IsSessionRunning(p.HookRunning, tmuxTarget) && !hasPending {
+	hasPermission := hasPending && pwSnap != nil && pwSnap.ToolName != "AskUserQuestion"
+	var agyState AGYInputState
+	if agy {
+		view, err := ReadAGYView(target)
+		if err == nil && view.State == AGYLogin {
+			err = ErrAGYLogin
+		}
+		if err == nil && view.State == AGYTrust {
+			err = ErrAGYNotReady
+		}
+		if err != nil {
+			if sessionMu != nil {
+				sessionMu.Unlock()
+			}
+			return injectResult{err: err}
+		}
+		agyState = view.State
+		// Native UI keys are not model prompts. Keep ordinary pending text/media
+		// queued, and recheck the current pane and pending state under the inject lock.
+		if !agyCompact && !hasAskQ && p.Media == nil && agyManualInputAllowed(agyState, text, hasPermission) {
+			err := injectAGYManual(target, text, shouldSubmit, p.PendingWait)
+			if sessionMu != nil {
+				sessionMu.Unlock()
+			}
+			if err != nil {
+				return injectResult{err: err}
+			}
+			return injectResult{confirmType: "agy_manual"}
+		}
+		if !hasPermission && !(agyCompact && hasAskQ) && agyState == AGYUnknown {
+			if sessionMu != nil {
+				sessionMu.Unlock()
+			}
+			return injectResult{err: ErrAGYNotReady}
+		}
+	}
+	if (agy && !hasPermission && (agyState != AGYEmpty || agyCompact && hasAskQ)) || (!agy && !p.Force && IsSessionRunning(p.HookRunning, tmuxTarget) && !hasPending) {
 		chat, chatIDStr, topicID := p.ResolveChat(tmuxTarget)
 		chatIDInt := int64(0)
 		for _, c := range chatIDStr {
@@ -509,12 +567,17 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 				chatIDInt = chatIDInt*10 + int64(c-'0')
 			}
 		}
-		p.InjectQueue.Enqueue(tmuxTarget, p.queueItem(text, chatIDInt, topicID))
-		for _, it := range p.RequeueAfter {
-			p.InjectQueue.Enqueue(tmuxTarget, it)
+		if len(p.RequeueItems) > 0 {
+			p.InjectQueue.ReEnqueue(tmuxTarget, p.RequeueItems)
+		} else {
+			p.InjectQueue.Enqueue(tmuxTarget, p.queueItem(text, chatIDInt, topicID))
 		}
 		count := p.InjectQueue.ItemCount(tmuxTarget)
-		logger.Info(fmt.Sprintf("safeInjectText: CC busy, queued for target=%s count=%d text=%s", tmuxTarget, count, strings.ReplaceAll(text, "\n", "\\n")))
+		backendLabel := "CC"
+		if agy {
+			backendLabel = "Antigravity"
+		}
+		logger.Info(fmt.Sprintf("safeInjectText: %s busy, queued for target=%s count=%d text=%s", backendLabel, tmuxTarget, count, strings.ReplaceAll(text, "\n", "\\n")))
 		if chat != nil {
 			NotifyQueued(p.Bot, p.InjectQueue, chat, topicID, tmuxTarget, p.FormatPaneID(tmuxTarget))
 		}
@@ -588,7 +651,7 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 		}
 	}
 	// PermissionRequest pending — pwSnap exists but ToolName is not AskUserQuestion
-	if pwSnap != nil && pwSnap.ToolName != "AskUserQuestion" {
+	if hasPermission {
 		chat, chatIDStr, topicID := p.ResolveChat(tmuxTarget)
 		chatIDInt := int64(0)
 		for _, c := range chatIDStr {
@@ -596,9 +659,10 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 				chatIDInt = chatIDInt*10 + int64(c-'0')
 			}
 		}
-		p.InjectQueue.Enqueue(tmuxTarget, p.queueItem(text, chatIDInt, topicID))
-		for _, it := range p.RequeueAfter {
-			p.InjectQueue.Enqueue(tmuxTarget, it)
+		if len(p.RequeueItems) > 0 {
+			p.InjectQueue.ReEnqueue(tmuxTarget, p.RequeueItems)
+		} else {
+			p.InjectQueue.Enqueue(tmuxTarget, p.queueItem(text, chatIDInt, topicID))
 		}
 		count := p.InjectQueue.ItemCount(tmuxTarget)
 		logger.Info(fmt.Sprintf("safeInjectText: PermissionRequest pending, queued for target=%s count=%d text=%s", tmuxTarget, count, text))
@@ -629,7 +693,41 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 	logger.Info(fmt.Sprintf("safeInjectText: direct inject path, target=%s text=%s", tmuxTarget, text))
 	// Wait for Stop event cooldown before injecting
 	p.StopCooldown.WaitIfNeeded(tmuxTarget, 3*time.Second)
-	shouldSubmit := len(submit) == 0 || submit[0]
+	if agy {
+		hasMedia := p.Media != nil && len(p.Media.Paths) > 0
+		prompt := text
+		if hasMedia {
+			prompt = strings.TrimSpace(text)
+		}
+		var ch chan bool
+		if agyCompact {
+			ch = p.InjectConfirm.RegisterExactUserPromptSubmit(tmuxTarget, injector.NormalizeText(prompt))
+		} else if shouldSubmit && prompt != "" && (hasMedia || !IsSlashText(text)) {
+			ch = p.InjectConfirm.Register(tmuxTarget, stores.ConfirmUserPromptSubmit, prompt)
+		}
+		err := injectAGY(target, text, p.Media, shouldSubmit)
+		if err == nil && shouldSubmit {
+			if agyCompact {
+				p.HookRunning.SetBusyState(tmuxTarget, stores.BusyCompacting, "")
+			} else if !IsSlashText(text) || p.Media != nil {
+				p.HookRunning.SetBusyState(tmuxTarget, stores.BusyWorking, "")
+			}
+		}
+		if sessionMu != nil {
+			sessionMu.Unlock()
+		}
+		if err != nil && ch != nil {
+			p.InjectConfirm.Cancel(tmuxTarget, ch)
+		}
+		if err == nil && shouldSubmit && p.Media == nil && IsSlashText(text) && !agyCompact {
+			// The composer and Enter were confirmed; a local slash emits no model prompt hook.
+			return injectResult{confirmType: "agy_manual"}
+		}
+		if err != nil || ch == nil {
+			return injectResult{err: err}
+		}
+		return injectResult{ch: ch, confirmType: "agy"}
+	}
 	snippet := text
 	if idx := strings.Index(snippet, "\n"); idx >= 0 {
 		snippet = snippet[:idx]
@@ -688,6 +786,29 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 // safeInjectPhase2 handles CapturePane verification and confirmation wait.
 // Runs OUTSIDE Dispatch so hook handlers can deliver signals into the queue.
 func safeInjectPhase2(p SafeInjectTextParams, tmuxTarget string, res injectResult) error {
+	if res.confirmType == "agy_manual" {
+		if p.Receipt != nil {
+			p.Receipt.Clear(p.Bot)
+		}
+		return nil
+	}
+	if res.confirmType == "agy" {
+		select {
+		case ok := <-res.ch:
+			if ok {
+				if p.Media != nil && p.Media.Receipt != nil {
+					p.Media.Receipt.Clear(p.Bot)
+				} else if p.Receipt != nil {
+					p.Receipt.Clear(p.Bot)
+				}
+				logger.Info(fmt.Sprintf("safeInjectText: Antigravity input confirmed, target=%s", tmuxTarget))
+				return nil
+			}
+		case <-time.After(10 * time.Second):
+			p.InjectConfirm.Cancel(tmuxTarget, res.ch)
+		}
+		return fmt.Errorf("%w for target=%s", ErrInjectNotConfirmed, tmuxTarget)
+	}
 	if res.confirmType == "askq" {
 		select {
 		case ok := <-res.ch:

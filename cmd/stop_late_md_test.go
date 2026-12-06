@@ -34,6 +34,11 @@ const rigSession = "sess-late"
 
 func newHookRig(t *testing.T, backend string) *hookRig {
 	t.Helper()
+	return newHookRigAt(t, backend, "%900")
+}
+
+func newHookRigAt(t *testing.T, backend, target string) *hookRig {
+	t.Helper()
 	t.Cleanup(setTestConfigDir(t, t.TempDir()))
 	var next atomic.Int64
 	next.Store(9000)
@@ -50,7 +55,7 @@ func newHookRig(t *testing.T, backend string) *hookRig {
 		HookRunning: stores.NewHookRunningStateStore(), StopCooldown: stores.NewStopCooldownStore(), ToolUseMsgs: stores.NewToolUseMsgStore(),
 		SessionEvents: stores.NewSessionEventStore(), MessageQueue: stores.NewSessionEventStore(), MsgIDMap: stores.NewMsgIDMap(),
 		AtChannels: stores.NewAtChannelStore(dir), CompactTools: stores.NewCompactToolStore(), Streams: stores.NewStreamStore(),
-		PendingWait: stores.NewPendingWaitStore(), PendingMsgStore: stores.NewPendingMsgStore(),
+		PendingWait: stores.NewPendingWaitStore(), PendingMsgStore: stores.NewPendingMsgStore(), Pages: stores.NewPageCacheStore(),
 	}
 	mux := http.NewServeMux()
 	hooks.Register(mux, bs, 0, hooks.Callbacks{
@@ -61,7 +66,6 @@ func newHookRig(t *testing.T, backend string) *hookRig {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	const target = "%900"
 	bs.SessionState.Add(rigSession, target, "/work", "")
 	post := func(event string, p map[string]interface{}) {
 		p["session_id"], p["tmux_target"], p["backend"] = rigSession, target, backend

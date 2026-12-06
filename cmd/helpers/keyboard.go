@@ -156,12 +156,14 @@ func BuildFrozenMarkup(questions []stores.QuestionMeta, footer string) *tele.Rep
 // BuildFrozenPermMarkup creates frozen markup for PermissionRequest showing the selected decision.
 func BuildFrozenPermMarkup(selectedDecision string, suggestionLabel string) *tele.ReplyMarkup {
 	markup := &tele.ReplyMarkup{}
-	var rows []tele.Row
+	markup.Inline(frozenPermRows(selectedDecision, suggestionLabel)...)
+	return markup
+}
 
+func frozenPermRows(selectedDecision string, suggestionLabel string) []tele.Row {
+	markup := &tele.ReplyMarkup{}
 	if strings.Contains(selectedDecision, "Cancel") {
-		rows = append(rows, markup.Row(markup.Data("❌ Cancelled", "perm", "noop")))
-		markup.Inline(rows...)
-		return markup
+		return []tele.Row{markup.Row(markup.Data("❌ Cancelled", "perm", "noop"))}
 	}
 
 	allowLabel := "Allow"
@@ -172,10 +174,10 @@ func BuildFrozenPermMarkup(selectedDecision string, suggestionLabel string) *tel
 		denyLabel = "✅ Deny"
 	}
 
-	rows = append(rows, markup.Row(
+	rows := []tele.Row{markup.Row(
 		markup.Data(allowLabel, "perm", "allow"),
 		markup.Data(denyLabel, "perm", "deny"),
-	))
+	)}
 
 	if suggestionLabel != "" {
 		label := suggestionLabel
@@ -185,8 +187,7 @@ func BuildFrozenPermMarkup(selectedDecision string, suggestionLabel string) *tel
 		rows = append(rows, markup.Row(markup.Data(label, "perm", "sAll")))
 	}
 
-	markup.Inline(rows...)
-	return markup
+	return rows
 }
 
 // BuildAnswers builds a map of question text to selected answer label.

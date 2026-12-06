@@ -74,7 +74,7 @@ start_codex() {
   local update_handled=false
   local idle_stable=0
   while [ $elapsed -lt 90 ]; do
-    PANE_CONTENT=$($TMUX_TEST capture-pane -t "${E2E_PANE%@*}" -p -S - 2>/dev/null || true)
+    PANE_CONTENT=$($TMUX_TEST capture-pane -t "${E2E_PANE%@*}" -p 2>/dev/null || true)
     set +eo pipefail
     echo "$PANE_CONTENT" | grep -qi "Hooks need review"
     _ps_hooks=("${PIPESTATUS[@]}")
@@ -140,13 +140,13 @@ start_codex() {
     # (non-spinner) string — which is ALSO true while a dialog is displayed and during the brief gap
     # between the trust dialog dismissing and the hooks dialog appearing. So a single idle==True check
     # can preempt a not-yet-rendered dialog (the warmup inject then hits the dialog screen -> HTTP 500).
-    # Guard: treat codex as ready only when idle==True AND no dialog is currently visible, held for
-    # several consecutive checks so any pending dialog has time to render and be handled first.
+    # Guard: require a nonempty viewport with no visible dialog and idle==True for several consecutive
+    # checks so any pending dialog has time to render and be handled first.
     local dialog_visible=false
     if [ "${_ps_trust[1]}" -eq 0 ] || [ "${_ps_hooks[1]}" -eq 0 ] || { [ "${_ps_update_now[1]}" -eq 0 ] && [ "${_ps_update_skip[1]}" -eq 0 ]; }; then
       dialog_visible=true
     fi
-    if [ "$api_idle" = "True" ] && [ "$dialog_visible" = false ]; then
+    if [ "$api_idle" = "True" ] && [ -n "$PANE_CONTENT" ] && [ "$dialog_visible" = false ]; then
       idle_stable=$((idle_stable + 1))
     else
       idle_stable=0
@@ -160,7 +160,8 @@ start_codex() {
     elapsed=$((elapsed + 2))
   done
   if [ $elapsed -ge 90 ]; then
-    echo "WARN: Codex idle detection timed out after 90s"
+    pane_log "[start_codex] readiness timeout"
+    fail "Codex did not become ready within 90s"
   fi
   pane_log "[start_codex] after idle detection"
   echo "Codex warmup: injecting warmup prompt to register session..."

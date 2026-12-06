@@ -15,6 +15,7 @@ import (
 
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
 	tele "gopkg.in/telebot.v3"
 )
 
@@ -625,6 +626,134 @@ func TestHandleAudioTranscription_TickerSkipsUnchangedText(t *testing.T) {
 	}
 }
 
+func TestHandleAudioTranscription_RoutesWhileStatusEditBlocked(t *testing.T) {
+	for _, stage := range []string{"progress", "final"} {
+		t.Run(stage, func(t *testing.T) {
+			assertAudioQueueEmpty(t)
+			setupTestConfig(t, config.AppConfig{VoiceEngine: "whisper"})
+			server := tgfake.New(t)
+			bot := server.Bot(t)
+			ctx := newAudioCtx(bot)
+			clock := newFakeClock(time.Unix(0, 0))
+			ticker := newFakeTicker()
+
+			origNow, origTicker, origDL, origTF, origPUI := statusNowFn, statusTickerFn, downloadAudio, transcribeFn, processUserInputFn
+			t.Cleanup(func() {
+				statusNowFn, statusTickerFn, downloadAudio, transcribeFn, processUserInputFn = origNow, origTicker, origDL, origTF, origPUI
+			})
+			statusNowFn, statusTickerFn = clock.Now, ticker.seam
+			downloadAudio = func(*tele.Bot, string, string) (string, error) {
+				return writeTempFile(t, "audio-bytes"), nil
+			}
+
+			engineStarted := make(chan struct{})
+			engineGate := make(chan struct{})
+			releaseEngine := sync.OnceFunc(func() { close(engineGate) })
+			transcribeFn = func(string) (string, string, error) {
+				close(engineStarted)
+				<-engineGate
+				return "transcript", "whisper", nil
+			}
+
+			editStarted := make(chan struct{})
+			editGate := make(chan struct{})
+			markEditStarted := sync.OnceFunc(func() { close(editStarted) })
+			releaseEdit := sync.OnceFunc(func() { close(editGate) })
+			const progressText = "⏳ Transcribing with Whisper… 10s"
+			const finalText = "🗣️ transcript"
+			blockedText := finalText
+			if stage == "progress" {
+				blockedText = progressText
+			}
+			server.On("editMessageText", func(params map[string]interface{}) tgfake.Reply {
+				if params["text"] == blockedText {
+					markEditStarted()
+					<-editGate
+				}
+				return tgfake.Reply{Result: &tele.Message{ID: 9001, Chat: &tele.Chat{ID: 1}}}
+			})
+
+			type handoff struct {
+				ctx         tele.Context
+				text        string
+				isVoice     bool
+				voicePrefix string
+			}
+			routed := make(chan handoff, 1)
+			routeCalls := 0
+			processUserInputFn = func(_ *types.BotState, c tele.Context, _ *tele.Bot, text string, isVoice bool, voicePrefix string, _ ...string) error {
+				routeCalls++
+				if routeCalls == 1 {
+					routed <- handoff{c, text, isVoice, voicePrefix}
+				}
+				return nil
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				done <- handleAudioTranscription(&types.BotState{}, ctx, bot, "file1", "ogg", "🗣️", "", nil)
+			}()
+			wait := sync.OnceValue(func() error { return <-done })
+			t.Cleanup(func() {
+				releaseEngine()
+				releaseEdit()
+				wait()
+			})
+
+			select {
+			case <-engineStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("transcription did not start")
+			}
+			if stage == "progress" {
+				clock.Advance(10 * time.Second)
+				ticker.fire(t, 1, clock.Now())
+			} else {
+				releaseEngine()
+			}
+			select {
+			case <-editStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("status edit %q did not start", blockedText)
+			}
+			releaseEngine()
+			select {
+			case got := <-routed:
+				if want := (handoff{ctx, "transcript", true, "🗣️"}); got != want {
+					t.Errorf("voice handoff = %+v, want %+v", got, want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("voice routing waited for the status edit")
+			}
+
+			releaseEdit()
+			if err := wait(); err != nil {
+				t.Fatalf("handleAudioTranscription: %v", err)
+			}
+			if routeCalls != 1 {
+				t.Errorf("voice routed %d times, want 1", routeCalls)
+			}
+			calls := server.Calls()
+			wantCalls := 2
+			if stage == "progress" {
+				wantCalls = 3
+			}
+			if len(calls) != wantCalls || calls[0].Method != "sendMessage" {
+				t.Fatalf("Bot API calls = %+v, want one initial send and %d edits", calls, wantCalls-1)
+			}
+			for _, call := range calls[1:] {
+				if call.Method != "editMessageText" || call.Params["message_id"] != "9001" {
+					t.Errorf("call = %+v, want an edit of the original message", call)
+				}
+			}
+			final := calls[len(calls)-1].Params
+			if final["text"] != finalText || final["reply_markup"] != "{}" {
+				t.Errorf("final edit = %+v, want the transcript with explicit empty markup", final)
+			}
+		})
+	}
+}
+
 func TestHandleAudioTranscription_QueueLeavesBeforeRoutingCompletes(t *testing.T) {
 	assertAudioQueueEmpty(t)
 	pinStatusClock(t)
@@ -636,37 +765,52 @@ func TestHandleAudioTranscription_QueueLeavesBeforeRoutingCompletes(t *testing.T
 
 	downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
 	transcribeFn = func(path string) (string, string, error) { return "transcript", "whisper", nil }
+	routingEntered := make(chan struct{}, 1)
 	routingGate := make(chan struct{})
 	releaseRouting := sync.OnceFunc(func() { close(routingGate) })
 	processUserInputFn = func(bs *types.BotState, c tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
+		select {
+		case routingEntered <- struct{}{}:
+		default:
+		}
 		<-routingGate
 		return nil
 	}
 
 	done1 := make(chan error, 1)
-	done2 := make(chan error, 1)
 	wait1 := sync.OnceValue(func() error { return <-done1 })
-	wait2 := sync.OnceValue(func() error { return <-done2 })
 	t.Cleanup(func() {
 		releaseRouting()
 		wait1()
-		wait2()
 	})
 
 	go func() {
 		done1 <- handleAudioTranscription(&types.BotState{}, newAudioCtx(bot), bot, "file1", "ogg", "🗣️", "", nil)
 	}()
-	// 2 recorded calls = the initial send + the final transcript edit — proof the engine call has
-	// already returned (audioQueueLeave already ran) and processUserInputFn has now been entered (and
-	// is blocked on routingGate).
-	tc.waitFor(t, 2, 2*time.Second)
-
+	// Wait until the first transcript enters the router and blocks on routingGate.
+	select {
+	case <-routingEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first transcript did not enter routing")
+	}
+	done2 := make(chan error, 1)
+	wait2 := sync.OnceValue(func() error { return <-done2 })
 	go func() {
 		done2 <- handleAudioTranscription(&types.BotState{}, newAudioCtx(bot), bot, "file2", "ogg", "🗣️", "", nil)
 	}()
-	calls := tc.waitFor(t, 3, 2*time.Second)
-	if p := decodeCallParams(t, calls[2].body); p["text"] != "⏳ Transcribing with Whisper… 0s" {
-		t.Errorf("2nd call's initial send text = %q, want exactly the running-at-0s status (queue already released by call1's engine return, not blocked on call1's still-running processUserInputFn)", p["text"])
+	t.Cleanup(func() {
+		releaseRouting()
+		wait2()
+	})
+	var secondStatus string
+	for _, call := range tc.waitFor(t, 3, 2*time.Second)[1:] {
+		if call.method == "sendMessage" {
+			secondStatus = decodeCallParams(t, call.body)["text"]
+			break
+		}
+	}
+	if secondStatus != "⏳ Transcribing with Whisper… 0s" {
+		t.Errorf("2nd call's initial send text = %q, want exactly the running-at-0s status (queue already released by call1's engine return, not blocked on call1's still-running processUserInputFn)", secondStatus)
 	}
 
 	releaseRouting()

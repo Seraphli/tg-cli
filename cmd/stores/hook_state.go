@@ -11,7 +11,7 @@ import (
 // CCBusyTTL bridges spinner-less streaming pauses between cc MessageDisplay deltas (phase31 TC-b).
 const CCBusyTTL = 4 * time.Second
 
-// BusyState is the stored busy state of one session: idle, working, waiting or compacting. The 1 s busy
+// BusyState is the stored busy state of one session: idle, working, waiting, compacting or approval. The 1 s busy
 // loop stores it once per tick and the UserPromptSubmit hook stores working at once; every other place reads
 // the stored value instead of the pane.
 type BusyState int
@@ -21,6 +21,7 @@ const (
 	BusyWorking
 	BusyWaiting    // cc stall banner: no data from the API for 20 s
 	BusyCompacting // the CLI compacts the conversation (manual /compact or automatic), read from the pane
+	BusyApproval   // a native AGY permission is waiting for a user decision
 )
 
 // busyEntry is the stored state plus, for BusyWaiting, the retry countdown copied from the pane.

@@ -34,7 +34,7 @@ var hookBackendFlag string
 
 func init() {
 	HookCmd.Flags().IntVar(&hookPortFlag, "port", 0, "HTTP server port")
-	HookCmd.Flags().StringVar(&hookBackendFlag, "backend", "cc", "Backend CLI type (cc, codex, or pi)")
+	HookCmd.Flags().StringVar(&hookBackendFlag, "backend", "cc", "Backend CLI type (cc, codex, pi, or agy)")
 }
 
 // hookLog appends a debug line to bot.log.
@@ -123,6 +123,20 @@ func runHook(cmd *cobra.Command, args []string) {
 	if err != nil {
 		hookExit(1, fmt.Sprintf("stdin read error: %v", err))
 	}
+	port := hookPortFlag
+	if port == 0 {
+		creds, _ := config.LoadCredentials()
+		port = creds.Port
+	}
+	if port == 0 {
+		port = 12500
+	}
+	if hookBackendFlag == "agy" {
+		if err := forwardAGYHook(data, detectTmuxTarget(), port); err != nil {
+			hookLog("Antigravity hook: %v", err)
+		}
+		return
+	}
 	raw := strings.TrimSpace(string(data))
 	if raw == "" {
 		hookExit(1, "empty stdin")
@@ -144,15 +158,6 @@ func runHook(cmd *cobra.Command, args []string) {
 		payload["project"] = filepath.Base(cwd)
 	}
 	payload["backend"] = hookBackendFlag
-	// Determine port
-	port := hookPortFlag
-	if port == 0 {
-		creds, _ := config.LoadCredentials()
-		port = creds.Port
-	}
-	if port == 0 {
-		port = 12500
-	}
 	// Marshal enriched payload
 	enrichedJSON, _ := json.Marshal(payload)
 

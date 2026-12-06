@@ -20,6 +20,9 @@ func TestCaptureCollapse(t *testing.T) {
 	chat := &tele.Chat{ID: -1001234567890, Type: tele.ChatSuperGroup}
 	allowChat(t, chat.ID)
 	s := tgfake.New(t)
+	s.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
+		return tgfake.Reply{Result: map[string]interface{}{"message_id": 9001}}
+	})
 	bot := s.Bot(t)
 	bs := &types.BotState{Bot: bot, Pages: stores.NewPageCacheStore(), SessionState: stores.NewSessionStateStore(t.TempDir()), CommandStats: stores.NewCommandStatsStore(t.TempDir())}
 	Register(bs)
@@ -53,6 +56,9 @@ func TestCaptureCollapse(t *testing.T) {
 	sent, err := SendCaptureReply(bot, chat, 0, bs.Pages, content, false)
 	if err != nil {
 		t.Fatalf("SendCaptureReply (/p path): %v", err)
+	}
+	if page, ok := bs.Pages.Get(chat.ID, sent.ID); !ok || page.ChatID != chat.ID {
+		t.Fatalf("capture was not stored under its recipient: %+v", page)
 	}
 	press(bot, chat, sent.ID, 0, "ce", "c")
 	check("after Collapse", lastCall(t, s, "editMessageText"), isCollapsed, collapsed, "📖 Expand", "🗑 Delete")

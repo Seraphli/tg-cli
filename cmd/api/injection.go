@@ -35,8 +35,14 @@ func registerInjection(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
-		logger.Info(fmt.Sprintf("Inject API: target=%s text=%s", injector.FormatTarget(target), req.Text))
-		if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, req.Text); err != nil {
+		tmuxTarget := injector.FormatTarget(target)
+		logger.Info(fmt.Sprintf("Inject API: target=%s text=%s", tmuxTarget, req.Text))
+		if helpers.IsAGYCompactCommand(req.Text) && helpers.IsAGYTarget(bs.SessionState, tmuxTarget) {
+			err = helpers.SafeInjectText(buildSafeInjectParams(bs), tmuxTarget, req.Text)
+		} else {
+			err = helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, req.Text)
+		}
+		if err != nil {
 			logger.Error(fmt.Sprintf("Inject API failed: %v", err))
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

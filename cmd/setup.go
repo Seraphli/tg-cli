@@ -585,6 +585,9 @@ func runSetup(cmd *cobra.Command, args []string) {
 	} else {
 		fmt.Printf("Skill doc installed: %s\n", agentDocPath)
 	}
+	if err := configureAGY(home, hookBin, port, setupUninstallFlag); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: Antigravity setup failed: %v\n", err)
+	}
 	// Register Codex hooks (write to ~/.codex/hooks.json)
 	if !setupUninstallFlag {
 		if err := InstallCodexHooks(home, hookCommand); err != nil {
@@ -632,7 +635,6 @@ func runSetup(cmd *cobra.Command, args []string) {
 	skipTmux, _ := cmd.Flags().GetBool("skip-tmux")
 	if !skipTmux {
 		// Register tmux hooks for session lifecycle events
-		hookBinForTmux := installBinPath()
 		tmuxServer, _ := cmd.Flags().GetString("tmux-server")
 		tmuxConfFlag, _ := cmd.Flags().GetString("tmux-conf")
 		tmuxConf := filepath.Join(home, ".tmux.conf")
@@ -651,7 +653,7 @@ func runSetup(cmd *cobra.Command, args []string) {
 		os.WriteFile(tmuxConf, []byte(cleanedConf+"\n"), 0644)
 		confContent = []byte(cleanedConf)
 		for _, event := range []string{"session-created", "session-closed"} {
-			hookCmd := fmt.Sprintf("%s tmux-hook --event %s --session '#{hook_session_name}' --port %d", hookBinForTmux, event, port)
+			hookCmd := fmt.Sprintf("%s tmux-hook --event %s --session '#{hook_session_name}' --port %d", hookBin, event, port)
 			hookShell := fmt.Sprintf("run-shell \"%s\"", hookCmd)
 			confLine := fmt.Sprintf("set-hook -g %s '%s'", event, hookShell)
 			// Always register runtime hook (overwrite any existing), optionally targeting a specific server

@@ -1,6 +1,54 @@
 package stores
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestInjectConfirmStore_ExactUserPromptSubmit(t *testing.T) {
+	store := NewInjectConfirmStore()
+	const target = "agy-target"
+	bare := store.RegisterExactUserPromptSubmit(target, "/compact")
+	prefix := "/compact " + strings.Repeat("keep ", 12)
+	args := store.RegisterExactUserPromptSubmit(target, prefix+"this decision")
+	legacy := store.Register(target, ConfirmUserPromptSubmit, "legacy snippet")
+
+	store.NotifyUserPromptSubmit(target, "explain /compact to me")
+	store.NotifyUserPromptSubmit(target, prefix+"another decision")
+	select {
+	case v := <-legacy:
+		if v {
+			t.Fatal("unmatched legacy submission was accepted")
+		}
+	default:
+		t.Fatal("legacy registration lost its mismatch signal")
+	}
+	for _, ch := range []chan bool{bare, args} {
+		select {
+		case v := <-ch:
+			t.Fatalf("unrelated prompt removed an exact registration: %v", v)
+		default:
+		}
+	}
+	store.NotifyUserPromptSubmit(target, prefix+"this decision")
+	select {
+	case v := <-args:
+		if !v {
+			t.Fatal("exact parameterized prompt was rejected")
+		}
+	default:
+		t.Fatal("missing exact parameterized confirmation")
+	}
+	store.NotifyUserPromptSubmit(target, "/compact")
+	select {
+	case v := <-bare:
+		if !v {
+			t.Fatal("exact bare prompt was rejected")
+		}
+	default:
+		t.Fatal("missing exact bare confirmation")
+	}
+}
 
 // TestInjectConfirmStore_NoEviction_DifferentSnippets verifies a second Register for the same target
 // does not evict an earlier caller's still-waiting channel. notify (the fix) is synchronous — it locks,

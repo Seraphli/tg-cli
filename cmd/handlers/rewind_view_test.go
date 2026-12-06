@@ -2,12 +2,17 @@ package handlers
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/cmd/types"
+	"github.com/Seraphli/tg-cli/internal/injector"
 	tele "gopkg.in/telebot.v3"
 )
 
@@ -77,5 +82,62 @@ func TestRewindActionPage(t *testing.T) {
 	got := keyboardTexts(t, kb)
 	if !strings.HasPrefix(text, "13. message 13") || !slices.Equal(got[len(got)-2:], []string{"◀️ Back", "❌ Cancel"}) {
 		t.Errorf("action page text %q, rows %q: want the text to start with \"13. message 13\" and the last rows ◀️ Back and ❌ Cancel", text, got)
+	}
+}
+
+func TestAGYRewindBoundaryChangesOnSystemWake(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transcript.jsonl")
+	const first = `{"step_index":4,"type":"USER_INPUT","content":"previous prompt"}
+`
+	if err := os.WriteFile(path, []byte(first), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := injector.TmuxTarget{PaneID: "%42", Socket: filepath.Join(dir, "tmux.sock")}
+	tmuxTarget := injector.FormatTarget(target)
+	bs := &types.BotState{SessionState: stores.NewSessionStateStore(dir)}
+	bs.SessionState.Add("agy-session", tmuxTarget, dir, path)
+	bs.SessionState.SetBackend("agy-session", "agy")
+	id, turn := agyRewindBoundary(bs, tmuxTarget)
+	if id != "agy-session" || turn != "4/" {
+		t.Fatalf("original rewind boundary = %q %q, want agy-session 4/", id, turn)
+	}
+	menu := rewindMenu{Backend: "agy", Target: target, Session: id, Turn: turn}
+	if err := os.WriteFile(path, []byte(first+`{"step_index":15,"type":"PLANNER_RESPONSE","content":"foreground reply"}
+{"step_index":16,"type":"SYSTEM_MESSAGE","content":"background task completed"}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	id, turn = agyRewindBoundary(bs, tmuxTarget)
+	if id != menu.Session || turn != "16/" || turn == menu.Turn {
+		t.Errorf("after system wake, rewind boundary = %q %q, want %s 16/ to invalidate menu turn %q", id, turn, menu.Session, menu.Turn)
+	}
+}
+
+func TestAGYRewindBoundaryKeepsUserTurnOnNotice(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transcript.jsonl")
+	const first = `{"step_index":4,"type":"USER_INPUT","content":"resumed prompt"}
+`
+	if err := os.WriteFile(path, []byte(first), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := injector.TmuxTarget{PaneID: "%42", Socket: filepath.Join(dir, "tmux.sock")}
+	tmuxTarget := injector.FormatTarget(target)
+	bs := &types.BotState{SessionState: stores.NewSessionStateStore(dir)}
+	bs.SessionState.Add("agy-session", tmuxTarget, dir, path)
+	bs.SessionState.SetBackend("agy-session", "agy")
+	id, turn := agyRewindBoundary(bs, tmuxTarget)
+	if id != "agy-session" || turn != "4/" {
+		t.Fatalf("original rewind boundary = %q %q, want agy-session 4/", id, turn)
+	}
+	menu := rewindMenu{Backend: "agy", Target: target, Session: id, Turn: turn}
+	if err := os.WriteFile(path, []byte(first+`{"step_index":5,"type":"SYSTEM_MESSAGE","content":"resumption notice"}
+{"step_index":6,"type":"PLANNER_RESPONSE","content":"foreground reply"}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if id, turn := agyRewindBoundary(bs, tmuxTarget); id != menu.Session || turn != menu.Turn {
+		t.Errorf("after resumption notice, rewind boundary = %q %q, want %q %q", id, turn, menu.Session, menu.Turn)
 	}
 }

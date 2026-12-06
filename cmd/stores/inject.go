@@ -15,11 +15,12 @@ import (
 // InjectItem represents a queued message to inject when CC becomes idle: a text, or (Paths set) a media item, the
 // files of one picture/file message with its caption, which only an idle-mode flush pastes.
 type InjectItem struct {
-	Text       string    `json:"text"`
-	Paths      []string  `json:"paths,omitempty"`
-	ChatID     int64     `json:"chat_id"`
-	TopicID    int       `json:"topic_id"`
-	EnqueuedAt time.Time `json:"enqueued_at"`
+	Text       string         `json:"text"`
+	Paths      []string       `json:"paths,omitempty"`
+	Receipt    *ReactionEntry `json:"receipt,omitempty"`
+	ChatID     int64          `json:"chat_id"`
+	TopicID    int            `json:"topic_id"`
+	EnqueuedAt time.Time      `json:"enqueued_at"`
 }
 
 // Display is how the item reads in the "⏳ Queued" and "✅ Injected" messages: its text, and for a media item the
@@ -334,6 +335,7 @@ const (
 type confirmEntry struct {
 	expectedType    InjectConfirmType
 	expectedSnippet string
+	exactPrompt     bool
 	ch              chan bool
 }
 
@@ -356,14 +358,24 @@ func NewInjectConfirmStore() *InjectConfirmStore {
 // the target's slice instead of overwriting, so concurrent in-flight registrations for the same target
 // coexist without evicting each other.
 func (ic *InjectConfirmStore) Register(tmuxTarget string, expectedType InjectConfirmType, expectedSnippet string) chan bool {
+	if len(expectedSnippet) > 50 {
+		expectedSnippet = expectedSnippet[:50]
+	}
+	return ic.register(tmuxTarget, expectedType, expectedSnippet, false)
+}
+
+// RegisterExactUserPromptSubmit waits for the complete prompt, ignoring unrelated submissions.
+func (ic *InjectConfirmStore) RegisterExactUserPromptSubmit(tmuxTarget, prompt string) chan bool {
+	return ic.register(tmuxTarget, ConfirmUserPromptSubmit, prompt, true)
+}
+
+func (ic *InjectConfirmStore) register(tmuxTarget string, expectedType InjectConfirmType, expectedSnippet string, exactPrompt bool) chan bool {
 	ic.mu.Lock()
 	defer ic.mu.Unlock()
-	snippet := expectedSnippet
-	if len(snippet) > 50 {
-		snippet = snippet[:50]
-	}
 	ch := make(chan bool, 1)
-	ic.entries[tmuxTarget] = append(ic.entries[tmuxTarget], &confirmEntry{expectedType: expectedType, expectedSnippet: snippet, ch: ch})
+	ic.entries[tmuxTarget] = append(ic.entries[tmuxTarget], &confirmEntry{
+		expectedType: expectedType, expectedSnippet: expectedSnippet, exactPrompt: exactPrompt, ch: ch,
+	})
 	return ch
 }
 
@@ -372,7 +384,7 @@ func (ic *InjectConfirmStore) Register(tmuxTarget string, expectedType InjectCon
 // entry matches by content, the OLDEST entry of expectedType (if any) is removed and signaled false —
 // this preserves today's single-entry "content mismatch" behavior exactly when only one entry is
 // pending, and gives FIFO resolution for ties (e.g. two entries sharing an identical snippet) because
-// the front-to-back scan finds the oldest matching entry first.
+// the front-to-back scan finds the oldest matching entry first. Exact prompt entries only resolve on a match.
 func (ic *InjectConfirmStore) notify(tmuxTarget string, expectedType InjectConfirmType, matches func(*confirmEntry) bool) {
 	ic.mu.Lock()
 	list := ic.entries[tmuxTarget]
@@ -382,7 +394,7 @@ func (ic *InjectConfirmStore) notify(tmuxTarget string, expectedType InjectConfi
 		if entry.expectedType != expectedType {
 			continue
 		}
-		if oldestOfType == -1 {
+		if !entry.exactPrompt && oldestOfType == -1 {
 			oldestOfType = i
 		}
 		if matches(entry) {
@@ -412,6 +424,9 @@ func (ic *InjectConfirmStore) notify(tmuxTarget string, expectedType InjectConfi
 // NotifyUserPromptSubmit signals confirmation for UserPromptSubmit events with content matching.
 func (ic *InjectConfirmStore) NotifyUserPromptSubmit(tmuxTarget, prompt string) {
 	ic.notify(tmuxTarget, ConfirmUserPromptSubmit, func(e *confirmEntry) bool {
+		if e.exactPrompt {
+			return prompt == e.expectedSnippet
+		}
 		return strings.Contains(prompt, e.expectedSnippet)
 	})
 }

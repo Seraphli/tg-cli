@@ -253,6 +253,30 @@ func buildTmuxTargetFromEnv() string {
 	return pane
 }
 
+type sessionLookupItem struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Target     string `json:"target"`
+	SelfTarget string `json:"self_target"`
+}
+
+func findSessionSelf(sessions []sessionLookupItem, target string) *sessionLookupItem {
+	if target == "" {
+		return nil
+	}
+	for i := range sessions {
+		if sessions[i].Target == target {
+			return &sessions[i]
+		}
+	}
+	for i := range sessions {
+		if sessions[i].SelfTarget == target {
+			return &sessions[i]
+		}
+	}
+	return nil
+}
+
 // tryResolveSessionSelf is like resolveSessionSelf but returns "" on failure instead of exiting.
 func tryResolveSessionSelf(port int) string {
 	target := buildTmuxTargetFromEnv()
@@ -267,18 +291,13 @@ func tryResolveSessionSelf(port int) string {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	var result struct {
-		Sessions []struct {
-			Name   string `json:"name"`
-			Target string `json:"target"`
-		} `json:"sessions"`
+		Sessions []sessionLookupItem `json:"sessions"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return ""
 	}
-	for _, s := range result.Sessions {
-		if s.Target == target {
-			return s.Name
-		}
+	if match := findSessionSelf(result.Sessions, target); match != nil {
+		return match.Name
 	}
 	return ""
 }
@@ -299,19 +318,14 @@ func resolveSessionSelf(port int) string {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	var result struct {
-		Sessions []struct {
-			Name   string `json:"name"`
-			Target string `json:"target"`
-		} `json:"sessions"`
+		Sessions []sessionLookupItem `json:"sessions"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to parse session list: %v\n", err)
 		os.Exit(1)
 	}
-	for _, s := range result.Sessions {
-		if s.Target == target {
-			return s.Name
-		}
+	if match := findSessionSelf(result.Sessions, target); match != nil {
+		return match.Name
 	}
 	fmt.Fprintf(os.Stderr, "Error: no session found for target %s\n", target)
 	os.Exit(1)
@@ -730,11 +744,7 @@ func runSessionName(cmd *cobra.Command, args []string) {
 	defer listResp.Body.Close()
 	listBody, _ := io.ReadAll(listResp.Body)
 	var listResult struct {
-		Sessions []struct {
-			ID     string `json:"id"`
-			Name   string `json:"name"`
-			Target string `json:"target"`
-		} `json:"sessions"`
+		Sessions []sessionLookupItem `json:"sessions"`
 	}
 	if err := json.Unmarshal(listBody, &listResult); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: failed to parse session list: %v\n", err)
@@ -747,12 +757,8 @@ func runSessionName(cmd *cobra.Command, args []string) {
 			fmt.Fprintln(os.Stderr, "Error: --self requires TMUX_PANE environment variable")
 			os.Exit(1)
 		}
-		for _, s := range listResult.Sessions {
-			if s.Target == target {
-				sessionID = s.ID
-				currentName = s.Name
-				break
-			}
+		if match := findSessionSelf(listResult.Sessions, target); match != nil {
+			sessionID, currentName = match.ID, match.Name
 		}
 		if sessionID == "" {
 			fmt.Fprintf(os.Stderr, "Error: no session found for target %s\n", target)

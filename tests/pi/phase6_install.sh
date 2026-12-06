@@ -12,21 +12,30 @@ echo "--- pi (f) install / uninstall lifecycle ---"
 
 ensure_infrastructure
 
-FDIR="$TEST_CONFIG_DIR/pi-ftest"
-rm -rf "$FDIR"
+(
+TEST_CONFIG_DIR="$(mktemp -d /tmp/tg-cli-e2e-pi-install.XXXXXXXX)"
+TEST_CLAUDE_CONFIG_DIR="$TEST_CONFIG_DIR/claude-config"
+TEST_SETTINGS="$TEST_CLAUDE_CONFIG_DIR/settings.json"
+CODEX_HOME="$TEST_CONFIG_DIR/codex-home"
+PI_CODING_AGENT_DIR="$TEST_CONFIG_DIR/pi-agent"
+trap 'rm -f "$TEST_CONFIG_DIR/credentials.json"' EXIT
+install -m 600 "$CREDENTIALS" "$TEST_CONFIG_DIR/credentials.json"
+echo "  Pi install evidence: $TEST_CONFIG_DIR"
+FDIR="$PI_CODING_AGENT_DIR"
 EXT="$FDIR/extensions/tg-cli.ts"
 
-pi_install() {
-  PI_CODING_AGENT_DIR="$FDIR" ./tg-cli --config-dir "$TEST_CONFIG_DIR" install --port "$TEST_PORT" \
-    --settings "$TEST_SETTINGS" --skip-tmux > /dev/null 2>&1
-}
-pi_uninstall() {
-  PI_CODING_AGENT_DIR="$FDIR" ./tg-cli --config-dir "$TEST_CONFIG_DIR" install --uninstall \
-    --settings "$TEST_SETTINGS" --skip-tmux > /dev/null 2>&1
+pi_install_step() {
+  local stage="$1" rc=0
+  shift
+  e2e_install --skip-tmux "$@" </dev/null > "$TEST_CONFIG_DIR/$stage.log" 2>&1 || rc=$?
+  echo "$rc" > "$TEST_CONFIG_DIR/$stage.exit"
+  if [ "$rc" -ne 0 ] || grep -Fiq 'Warning:' "$TEST_CONFIG_DIR/$stage.log"; then
+    fail "pi (f): $stage failed or reported a warning; see $TEST_CONFIG_DIR/$stage.log"
+  fi
 }
 
 # (f.1) fresh install into a dir with no extensions/ subdir creates the dir + writes tg-cli.ts.
-pi_install
+pi_install_step install
 if [ -f "$EXT" ] && [ -d "$FDIR/extensions" ]; then
   pass "pi (f): install created extensions/tg-cli.ts in the test pi dir"
 else
@@ -34,21 +43,15 @@ else
 fi
 
 # (f.2) the written file has the substituted bot port and NO leftover __HOOK_PORT__ placeholder.
-set +eo pipefail
-grep -F "$TEST_PORT" "$EXT" > /dev/null 2>&1
-_ps_port=("${PIPESTATUS[@]}")
-grep -F "__HOOK_PORT__" "$EXT" > /dev/null 2>&1
-_ps_ph=("${PIPESTATUS[@]}")
-set -eo pipefail
-if [ "${_ps_port[0]}" -eq 0 ] && [ "${_ps_ph[0]}" -ne 0 ]; then
+if grep -Fq "$TEST_PORT" "$EXT" && ! grep -Fq '__HOOK_PORT__' "$EXT"; then
   pass "pi (f): extension carries the substituted port ($TEST_PORT) and no __HOOK_PORT__ placeholder"
 else
-  fail "pi (f): port substitution wrong (port_found=${_ps_port[0]} placeholder_found=${_ps_ph[0]})"
+  fail "pi (f): extension has an incorrect port or an unsubstituted port placeholder"
 fi
 
 # (f.3) idempotent: re-install with the same port is byte-identical.
 cp "$EXT" "$TEST_CONFIG_DIR/pi-ext-snapshot.ts"
-pi_install
+pi_install_step reinstall
 if cmp -s "$EXT" "$TEST_CONFIG_DIR/pi-ext-snapshot.ts"; then
   pass "pi (f): re-install is byte-idempotent (same port -> identical bytes)"
 else
@@ -56,7 +59,7 @@ else
 fi
 
 # (f.4) uninstall removes ONLY the file; the extensions/ dir survives.
-pi_uninstall
+pi_install_step uninstall --uninstall
 if [ ! -f "$EXT" ] && [ -d "$FDIR/extensions" ]; then
   pass "pi (f): uninstall removed tg-cli.ts and left the extensions/ dir intact"
 else
@@ -64,3 +67,4 @@ else
 fi
 
 echo "  pi (f) install/uninstall test complete."
+)

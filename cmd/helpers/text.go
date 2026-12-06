@@ -13,7 +13,7 @@ import (
 // Includes both legacy tags and rich dialect block/inline tags.
 var htmlTags = []string{
 	"b", "i", "code", "pre", "s", "a", "blockquote",
-	"h1", "h2", "h3", "h4", "h5", "h6",
+	"p", "h1", "h2", "h3", "h4", "h5", "h6",
 	"table", "tr", "td", "th",
 	"details", "summary",
 	"ul", "ol", "li",
@@ -137,6 +137,18 @@ func chunkFits(s string, maxRuneLen int) bool {
 // Checks for unclosed HTML tags after each split and appends/prepends closing/opening tags.
 // The threshold sourced from cfg.RichMaxRunes should be passed as maxRuneLen by callers.
 func SplitBody(body string, maxRuneLen int) []string {
+	return splitBody(body, maxRuneLen, false)
+}
+
+// SplitRichBody splits rendered Markdown HTML, treating <br> as a line boundary.
+func SplitRichBody(body string, maxRuneLen int) []string {
+	return splitBody(body, maxRuneLen, true)
+}
+
+func splitBody(body string, maxRuneLen int, preferHTMLLineBreak bool) []string {
+	if maxRuneLen <= 0 {
+		maxRuneLen = 3000
+	}
 	runes := []rune(body)
 	if chunkFits(body, maxRuneLen) {
 		return []string{body}
@@ -166,6 +178,15 @@ func SplitBody(body string, maxRuneLen int) []string {
 			end = window
 			skip = 0
 		}
+		if preferHTMLLineBreak {
+			if idx := strings.LastIndex(chunk, "<br>"); idx > 0 {
+				lineEnd := utf8.RuneCountInString(chunk[:idx])
+				if lineEnd >= end || (end == window && skip == 0) {
+					end = lineEnd
+					skip = len("<br>")
+				}
+			}
+		}
 		// Never split inside an HTML tag: if the split point falls between a '<'
 		// and its closing '>', back up to before the '<' so a tag is never cut
 		// in half (a half-cut tag like "</cod" makes findUnclosedTags mis-close
@@ -193,6 +214,21 @@ func SplitBody(body string, maxRuneLen int) []string {
 				end--
 			}
 			skip = 0
+		}
+		// Escaped markup such as &amp; must stay on one page.
+		for offset := 1; offset <= min(4, end-1); offset++ {
+			start := end - offset
+			if runes[start] != '&' {
+				continue
+			}
+			entity := string(runes[start:min(start+5, len(runes))])
+			for _, escaped := range []string{"&amp;", "&lt;", "&gt;"} {
+				if offset < len(escaped) && strings.HasPrefix(entity, escaped) {
+					end, skip = start, 0
+					break
+				}
+			}
+			break
 		}
 		if end <= 0 {
 			// Emergency fallback: take at least 1 rune to avoid an infinite loop

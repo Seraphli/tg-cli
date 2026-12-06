@@ -202,17 +202,9 @@ func flushSession(bs *BotState, sessionID string, stop, force bool, mode flushDi
 	if len(jobs) == 0 {
 		return false
 	}
-	// p2 (outside DataMu, FlushMu still held): build the FROZEN render plan per job (f25 MAJOR). Freeze nd
-	// (incl. the UNBOUNDED GetPaneCLICommand output + context usage) AND the rich/legacy chunk lists once, so
-	// the snapshot-time chunk prediction and renderStreamChunks use the IDENTICAL data — no TOCTOU, the -100
-	// budget margin is no longer load-bearing. planned=len(chunks) > positionedAtSnapshot => a new TG message
-	// will be SENT below (new bubble or pagination growth) => willSendBelow.
-	richMax := 30000
-	if cfg.RichMaxRunes > 0 {
-		richMax = cfg.RichMaxRunes
-	}
-	for i := range jobs {
-		j := &jobs[i]
+	// Freeze the header and both chunk lists before predicting whether a new message will be sent below.
+	renderable := jobs[:0]
+	for _, j := range jobs {
 		nd := notify.NotificationData{
 			Event:          "Message",
 			Project:        j.e.Project,
@@ -226,11 +218,20 @@ func flushSession(bs *BotState, sessionID string, stop, force bool, mode flushDi
 		if pct, used, win, ok := helpers.ReadContextUsage(sessionID); ok {
 			nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = pct, used, win
 		}
-		budget := richMax - notify.HeaderLen(nd) - 100
+		budget := notify.NotificationBodyBudget(&nd, cfg.RichMaxRunes, true)
+		if budget == 0 {
+			logger.Error(fmt.Sprintf("Stream header exceeds transport budget: session=%s message=%s chat=%d", sessionID, j.mid, j.e.ChatID))
+			continue
+		}
 		j.nd = nd
 		j.chunks = helpers.SplitBody(markdown.RenderRichHTML(j.text), budget)
 		j.legacyChunks = helpers.SplitBody(markdown.RenderTelegramHTML(j.text), budget)
 		j.willSendBelow = len(j.chunks) > j.positionedAtSnapshot
+		renderable = append(renderable, j)
+	}
+	jobs = renderable
+	if len(jobs) == 0 {
+		return false
 	}
 	// A new message goes out below: the compact tool message above gets its pending lines first. The edit is taken
 	// here (the hook that follows may discard the entry) and runs at the start of the render op, before the send.

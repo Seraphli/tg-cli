@@ -188,5 +188,5 @@ func TestRewindLiveBot(t *testing.T) {
 		helpers.LiveFail(t, target, "a key reached the busy cc: the rewind menu is open or /rewind is in the box %q", text)
 	}
 	// the 45 s command must not outlive the test
-	helpers.InterruptIfBusy(bs.Bot, bs.PendingWait, bs.PendingMsgStore, bs.HookRunning, notify.FormatPaneID, target)
+	helpers.InterruptIfBusy(bs, notify.FormatPaneID, target)
 }

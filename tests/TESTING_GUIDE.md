@@ -48,6 +48,13 @@ fi
 - Always call `ensure_infrastructure` at the top for interactive tests (skipped automatically in orchestrated mode)
 - Capture `LOG_BEFORE_PHASE` immediately after `ensure_infrastructure` — use it for all log grep patterns in this phase
 - Each step should have a `pane_log` BEFORE and AFTER to record TUI state changes
+- Call `e2e_install` for every test installation, including repeated installs and uninstalls. It
+  runs the native installer with isolated writable profiles.
+- Start the test bot with `--debug` as `start_bot` does. Save the current `bot.log` line count
+  before an action and use `e2e_tg_receipts_since` to read the real Telegram responses after that
+  line, including rich blocks, button markup, edits and deletes.
+- Use real interactive clients for model responses and native hooks. HTTP tests with synthetic
+  responses cover the HTTP boundary separately from model E2E.
 
 ---
 

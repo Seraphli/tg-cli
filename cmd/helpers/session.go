@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
@@ -75,21 +76,20 @@ func CleanDeadSession(
 // CleanupPendingState cleans up bot memory state and freezes TG buttons.
 // Uses GetSnapshot(uuid) when uuid is available to look up entry data.
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
-func CleanupPendingState(
-	bot *tele.Bot,
-	pendingWait *stores.PendingWaitStore,
-	pendingMsgStore *stores.PendingMsgStore,
-	msgID int,
-	uuid string,
-	reason string,
-) {
+func CleanupPendingState(bs *types.BotState, msgID int, uuid, reason string) {
+	bot, pendingWait, pendingMsgStore := bs.Bot, bs.PendingWait, bs.PendingMsgStore
 	if uuid != "" {
 		snap, ok := pendingWait.GetSnapshot(uuid)
 		if !ok {
 			logger.Info(fmt.Sprintf("Stale pending cleanup: msg_id=%d uuid=%s reason=%s (entry not found)", msgID, uuid, reason))
 			return
 		}
-		// Pre-build frozen markup before CAS
+		won, _, _ := pendingWait.ResolveIfUnresolved(uuid, stores.WaitEvent{Type: "cancel"})
+		if won && snap.ToolName != "AskUserQuestion" && pendingMsgStore != nil {
+			FreezePermissionEdit(bs, snap, "❌ Cancelled", false)
+			logger.Info(fmt.Sprintf("Stale pending cleanup: msg_id=%d uuid=%s reason=%s", msgID, uuid, reason))
+			return
+		}
 		var frozenMarkup *tele.ReplyMarkup
 		var msgText string
 		if snap.ToolName == "AskUserQuestion" {
@@ -100,7 +100,6 @@ func CleanupPendingState(
 			sugLabel, _ := ParseSuggestionLabel(snap.PermSuggestions)
 			frozenMarkup = BuildFrozenPermMarkup("❌ Cancelled", sugLabel)
 		}
-		won, _, _ := pendingWait.ResolveIfUnresolved(uuid, stores.WaitEvent{Type: "cancel"})
 		if won && frozenMarkup != nil {
 			if pendingMsgStore != nil {
 				capturedMarkup := frozenMarkup
@@ -131,21 +130,23 @@ func IsSessionRunning(hookRunning *stores.HookRunningStateStore, tmuxTarget stri
 	return state != stores.BusyIdle
 }
 
-// LiveBusyState classifies the session's pane now (title, backend, and the viewport of a cc, a pi or a busy
-// codex pane) and stores nothing. Only the 1 s busy loop (which stores the result) and the unregistered-target
-// branch of /session/idle (no stored entry can exist yet) call it. A closed pane (empty title) is idle before
-// DetectBackend, so it costs no further tmux call.
+// LiveBusyState classifies the current pane without writing to the busy store.
+// AGY uses the viewport directly. Other backends require a pane title before classification.
 func LiveBusyState(hookRunning *stores.HookRunningStateStore, tmuxTarget string) (stores.BusyState, string) {
+	backend := DetectBackend(tmuxTarget)
+	if backend == "agy" {
+		return busyStateFor(context.Background(), hookRunning, backend, tmuxTarget, "")
+	}
 	title := GetPaneTitle(tmuxTarget)
 	if title == "" {
 		return stores.BusyIdle, ""
 	}
-	return busyStateFor(context.Background(), hookRunning, DetectBackend(tmuxTarget), tmuxTarget, title)
+	return busyStateFor(context.Background(), hookRunning, backend, tmuxTarget, title)
 }
 
-// busyStateFor is the per-backend classification, unit-testable without a live pane: cc by the pane rules
-// (ccBusyFromContent), pi by the hook store, codex by the pane title; a compaction is read from the pane for codex
-// (only while its title spinner shows, so an idle pane costs no capture) and pi (every tick), and wins.
+// busyStateFor classifies cc by the pane rules, pi by the hook store, codex by the pane title,
+// and agy by the spinner above the current input box. Compaction takes precedence for codex
+// (checked while the title spinner shows) and pi (checked every tick).
 func busyStateFor(ctx context.Context, hookRunning *stores.HookRunningStateStore, backend, tmuxTarget, title string) (stores.BusyState, string) {
 	switch backend {
 	case "cc":
@@ -160,6 +161,15 @@ func busyStateFor(ctx context.Context, hookRunning *stores.HookRunningStateStore
 		if viewport, _ := capturePane(ctx, tmuxTarget); piCompacting(viewport) {
 			return stores.BusyCompacting, ""
 		}
+	case "agy":
+		viewport, _ := capturePane(ctx, tmuxTarget)
+		switch ParseAGYView(viewport).State {
+		case AGYCompacting:
+			return stores.BusyCompacting, ""
+		case AGYWorking:
+			return stores.BusyWorking, ""
+		}
+		return stores.BusyIdle, ""
 	}
 	if storeOrTitleBusy(hookRunning, backend, tmuxTarget, title) {
 		return stores.BusyWorking, ""
@@ -171,13 +181,8 @@ func busyStateFor(ctx context.Context, hookRunning *stores.HookRunningStateStore
 // passed in, never a package var. For a pi target it consults the run-state store
 // first (return running when known); every other backend uses the title path.
 //
-// NORMATIVE (do not reorder): the pi branch is gated on THIS-TICK backend detection — the LIVE
-// DetectBackend(target) == "pi" (the LiveBusyState path), NOT any stored/remembered backend — and the
-// classifier sits AFTER the title == "" guard in LiveBusyState. When the pi process dies,
-// pane_current_command is no longer "pi" -> detection returns "" -> the store is bypassed -> the pane
-// reads idle (the dead-pi self-heal). A remembered backend would keep it busy forever. The title == ""
-// guard first means a closed/dead pane returns idle regardless of the store. No timeout/reaper. No package var, no nil fallback — a required param fails loud if misused rather
-// than silently degrading pi to the title path.
+// LiveBusyState consults the pi store only when live detection reports pi and the pane has a title.
+// If the process exits or the pane closes, these checks let it read idle even with a stored running state.
 func storeOrTitleBusy(hookRunning *stores.HookRunningStateStore, backend, target, title string) bool {
 	if backend == "pi" {
 		if running, known := hookRunning.IsRunning(target); known {
@@ -213,7 +218,10 @@ func TitleIsBusy(backend, title string) bool {
 // CancelPermBySnapshot cancels a PermissionRequest using a snapshot (target-based path).
 // Sends ESC to the tmux pane, resolves the entry, and defers an EDIT to freeze TG buttons.
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
-func CancelPermBySnapshot(bot *tele.Bot, pendingWait *stores.PendingWaitStore, pendingMsgStore *stores.PendingMsgStore, extractTarget func(string) string, snap stores.EntrySnapshot) {
+func CancelPermBySnapshot(bs *types.BotState, extractTarget func(string) string, snap stores.EntrySnapshot) {
+	if snap.Backend == "agy" {
+		return
+	}
 	// Parse snap.TmuxTarget → send ESC
 	target := extractTarget(snap.TmuxTarget)
 	if target != "" {
@@ -223,25 +231,9 @@ func CancelPermBySnapshot(bot *tele.Bot, pendingWait *stores.PendingWaitStore, p
 		}
 	}
 	// ResolveIfUnresolved — if !won, return
-	won, _, _ := pendingWait.ResolveIfUnresolved(snap.UUID, stores.WaitEvent{Type: "cancel"})
-	if !won {
-		return
+	if won, _, _ := bs.PendingWait.ResolveIfUnresolved(snap.UUID, stores.WaitEvent{Type: "cancel"}); won {
+		FreezePermissionEdit(bs, snap, "❌ Cancelled", false)
 	}
-	// Build frozen perm markup from snap.PermSuggestions
-	sugLabel, _ := ParseSuggestionLabel(snap.PermSuggestions)
-	frozenMarkup := BuildFrozenPermMarkup("❌ Cancelled", sugLabel)
-	capturedMarkup := frozenMarkup
-	capturedRich := snap.Rich
-	// EditOrDefer EDIT — editFunc uses PendingMsgStore-provided msgID/chatID
-	pendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, editMsgText string, topicID int) {
-		editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-		_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
-		if err != nil {
-			logger.Error(fmt.Sprintf("CancelPermBySnapshot: EDIT failed uuid=%s err=%v", snap.UUID, err))
-		} else {
-			logger.Info(fmt.Sprintf("CancelPermBySnapshot: EDIT completed uuid=%s", snap.UUID))
-		}
-	})
 }
 
 // CancelAskBySnapshot cancels an AskUserQuestion using a snapshot (session-exit path).
@@ -284,61 +276,45 @@ func CancelAskBySnapshot(bot *tele.Bot, pendingWait *stores.PendingWaitStore, pe
 // longer exists is an error. An unresolved permission or AskUserQuestion dialog on the target counts as busy and is
 // dismissed through CancelPermBySnapshot or CancelAskBySnapshot (Escape, entry resolved, buttons frozen); otherwise
 // the live pane decides (LiveBusyState) and an idle pane gets nothing.
-func InterruptIfBusy(bot *tele.Bot, pendingWait *stores.PendingWaitStore, pendingMsgStore *stores.PendingMsgStore, hookRunning *stores.HookRunningStateStore, extractTarget func(string) string, target injector.TmuxTarget) (bool, error) {
+func InterruptIfBusy(bs *types.BotState, extractTarget func(string) string, target injector.TmuxTarget) (bool, error) {
 	if !injector.SessionExists(target) {
 		return false, fmt.Errorf("tmux pane %s no longer exists", target.PaneID)
 	}
 	tmuxTarget := injector.FormatTarget(target)
-	if snap, ok := pendingWait.FindByTmuxTarget(tmuxTarget); ok {
+	if snap, ok := bs.PendingWait.FindByTmuxTarget(tmuxTarget); ok {
 		if snap.ToolName == "AskUserQuestion" {
-			CancelAskBySnapshot(bot, pendingWait, pendingMsgStore, extractTarget, *snap)
+			CancelAskBySnapshot(bs.Bot, bs.PendingWait, bs.PendingMsgStore, extractTarget, *snap)
 		} else {
-			CancelPermBySnapshot(bot, pendingWait, pendingMsgStore, extractTarget, *snap)
+			CancelPermBySnapshot(bs, extractTarget, *snap)
 		}
 		return true, nil
 	}
-	if state, _ := LiveBusyState(hookRunning, tmuxTarget); state == stores.BusyIdle {
+	if state, _ := LiveBusyState(bs.HookRunning, tmuxTarget); state == stores.BusyIdle {
 		return false, nil
 	}
 	return true, injector.SendKeys(target, "Escape")
 }
 
-// DoCancelPerm cancels a PermissionRequest via TG-button path (real msgID from callback).
-// Uses FindByMsgIDSnapshot — safe because msgID is real Telegram callback ID.
+// DoCancelPerm cancels a CC PermissionRequest selected by its Telegram coordinates.
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
 func DoCancelPerm(
-	bot *tele.Bot,
-	pendingWait *stores.PendingWaitStore,
-	pendingMsgStore *stores.PendingMsgStore,
+	bs *types.BotState,
 	extractTarget func(string) (*injector.TmuxTarget, error),
-	msgID int,
+	snap stores.EntrySnapshot,
 ) string {
-	snap, ok := pendingWait.FindByMsgIDSnapshot(msgID)
-	if !ok {
+	if snap.Backend == "agy" || snap.Resolved {
 		return ""
 	}
-	uuid := snap.UUID
-	// Pre-build frozen markup before CAS
-	sugLabel, _ := ParseSuggestionLabel(snap.PermSuggestions)
-	frozenMarkup := BuildFrozenPermMarkup("❌ Cancelled", sugLabel)
+	msgID, uuid := snap.MsgID, snap.UUID
+	won, _, _ := bs.PendingWait.ResolveIfUnresolved(uuid, stores.WaitEvent{Type: "cancel"})
+	if !won {
+		return ""
+	}
 	targetPtr, err := extractTarget(snap.MsgText)
 	if err == nil && targetPtr != nil {
 		injector.SendKeys(*targetPtr, "Escape")
 	}
-	won, _, _ := pendingWait.ResolveIfUnresolved(uuid, stores.WaitEvent{Type: "cancel"})
-	if won && pendingMsgStore != nil {
-		capturedMarkup := frozenMarkup
-		capturedRich := snap.Rich
-		pendingMsgStore.EditOrDefer(uuid, func(eID int, eChatID int64, editMsgText string, topicID int) {
-			editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-			_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
-			if err != nil {
-				logger.Error(fmt.Sprintf("DoCancelPerm: EDIT failed msg_id=%d err=%v", eID, err))
-			} else {
-				logger.Info(fmt.Sprintf("DoCancelPerm: EDIT completed msg_id=%d", eID))
-			}
-		})
-	}
+	FreezePermissionEdit(bs, snap, "❌ Cancelled", false)
 	logger.Info(fmt.Sprintf("Permission cancelled: msg_id=%d uuid=%s", msgID, uuid))
 	return uuid
 }
@@ -378,29 +354,22 @@ func GetPrivateChat() (*tele.Chat, string, int) {
 }
 
 // DoDecidePerm resolves a PermissionRequest: ResolveIfUnresolved + EditOrDefer.
-// Uses FindByMsgIDSnapshot (TG-button path — safe because msgID is real Telegram callback ID).
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
 func DoDecidePerm(
-	bot *tele.Bot,
-	pendingWait *stores.PendingWaitStore,
-	reactionTracker *stores.ReactionTrackerStore,
-	pendingMsgStore *stores.PendingMsgStore,
+	bs *types.BotState,
 	checkAlive func(string) bool,
 	extractTarget func(string) (*injector.TmuxTarget, error),
-	msgID int,
+	snap stores.EntrySnapshot,
 	decision string,
 ) (*PermDecision, error) {
-	snap, ok := pendingWait.FindByMsgIDSnapshot(msgID)
-	if !ok {
+	msgID := snap.MsgID
+	if snap.Backend == "agy" || snap.Resolved {
 		return nil, fmt.Errorf("no pending permission for msg_id %d", msgID)
 	}
 	if snap.TmuxTarget != "" && !checkAlive(snap.TmuxTarget) {
 		return nil, fmt.Errorf("session disconnected")
 	}
 	uuid := snap.UUID
-	// Pre-build frozen markup before CAS
-	sugLabel, _ := ParseSuggestionLabel(snap.PermSuggestions)
-	frozenMarkup := BuildFrozenPermMarkup(decision, sugLabel)
 	d, err := resolvePermissionFromSnap(snap, decision)
 	if err != nil {
 		return nil, err
@@ -412,27 +381,18 @@ func DoDecidePerm(
 		updatedPerms = perms
 	}
 	ccOutput := BuildPermCCOutput(d.Behavior, d.Message, updatedPerms)
-	won, _, _ := pendingWait.ResolveIfUnresolved(uuid, stores.WaitEvent{
+	won, _, _ := bs.PendingWait.ResolveIfUnresolved(uuid, stores.WaitEvent{
 		Type:   "answer",
 		Output: ccOutput,
 	})
-	if won && pendingMsgStore != nil {
-		capturedMarkup := frozenMarkup
-		capturedRich := snap.Rich
-		pendingMsgStore.EditOrDefer(uuid, func(eID int, eChatID int64, editMsgText string, topicID int) {
-			editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-			_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
-			if err != nil {
-				logger.Error(fmt.Sprintf("DoDecidePerm: EDIT failed msg_id=%d decision=%s err=%v", eID, decision, err))
-			} else {
-				logger.Info(fmt.Sprintf("DoDecidePerm: EDIT completed msg_id=%d decision=%s", eID, decision))
-			}
-		})
+	if !won {
+		return nil, fmt.Errorf("no pending permission for msg_id %d", msgID)
 	}
+	FreezePermissionEdit(bs, snap, decision, false)
 	logger.Info(fmt.Sprintf("Permission resolved: msg_id=%d decision=%s uuid=%s", msgID, decision, uuid))
 	targetPtr, err2 := extractTarget(snap.MsgText)
 	if err2 == nil && targetPtr != nil {
-		reactionTracker.RecordPending(bot, injector.FormatTarget(*targetPtr), snap.ChatID, msgID)
+		bs.ReactionTracker.RecordPending(bs.Bot, injector.FormatTarget(*targetPtr), snap.ChatID, msgID)
 	}
 	return &d, nil
 }

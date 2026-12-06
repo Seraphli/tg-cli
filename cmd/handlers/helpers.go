@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
@@ -78,17 +79,17 @@ func recordPending(bs *types.BotState, tmuxTarget string, chatID int64, msgID in
 func handleStalePending(bs *types.BotState, uuid string) bool {
 	// With the wait store, stale = entry not in wait store
 	if _, ok := bs.PendingWait.Get(uuid); !ok {
-		helpers.CleanupPendingState(bs.Bot, bs.PendingWait, bs.PendingMsgStore, 0, uuid, "wait entry missing")
+		helpers.CleanupPendingState(bs, 0, uuid, "wait entry missing")
 		return true
 	}
 	return false
 }
 
 // doCancelPerm cancels a PermissionRequest (TG-button path — real msgID from callback).
-func doCancelPerm(bs *types.BotState, msgID int) string {
-	return helpers.DoCancelPerm(bs.Bot, bs.PendingWait, bs.PendingMsgStore, func(text string) (*injector.TmuxTarget, error) {
+func doCancelPerm(bs *types.BotState, snap stores.EntrySnapshot) string {
+	return helpers.DoCancelPerm(bs, func(text string) (*injector.TmuxTarget, error) {
 		return helpers.ExtractTmuxTargetFromText(text)
-	}, msgID)
+	}, snap)
 }
 
 // doCancelAsk cancels an AskUserQuestion (TG-button path — real msgID from callback).
@@ -99,15 +100,12 @@ func doCancelAsk(bs *types.BotState, msgID int) string {
 }
 
 // doDecidePerm resolves a PermissionRequest (TG-button path — real msgID from callback).
-func doDecidePerm(bs *types.BotState, msgID int, decision string) (*helpers.PermDecision, error) {
+func doDecidePerm(bs *types.BotState, snap stores.EntrySnapshot, decision string) (*helpers.PermDecision, error) {
 	return helpers.DoDecidePerm(
-		bs.Bot,
-		bs.PendingWait,
-		bs.ReactionTracker,
-		bs.PendingMsgStore,
+		bs,
 		func(target string) bool { return checkSessionAlive(bs, target) },
 		func(text string) (*injector.TmuxTarget, error) { return helpers.ExtractTmuxTargetFromText(text) },
-		msgID,
+		snap,
 		decision,
 	)
 }
@@ -131,22 +129,22 @@ func handlePermCommand(c tele.Context, target injector.TmuxTarget) error {
 	if cmd == "status" {
 		mode, _, err := helpers.DetectPermMode(target)
 		if err != nil {
-			return c.Reply(fmt.Sprintf("❌ Detect mode failed: %v", err))
+			return replyCommandResult(c, fmt.Sprintf("❌ Detect mode failed: %v", err))
 		}
-		return c.Reply(fmt.Sprintf("🔐 Current mode: %s", mode))
+		return replyCommandResult(c, fmt.Sprintf("🔐 Current mode: %s", mode))
 	}
 	finalMode, err := helpers.SwitchPermMode(target, cmd)
 	if err != nil {
 		currentMode, _, detectErr := helpers.DetectPermMode(target)
 		if detectErr == nil && currentMode == "question" {
-			return c.Reply(fmt.Sprintf("❌ Switch failed: CC is currently in question state (AskUserQuestion dialog). Answer or cancel the question first.\nError: %v", err))
+			return replyCommandResult(c, fmt.Sprintf("❌ Switch failed: CC is currently in question state (AskUserQuestion dialog). Answer or cancel the question first.\nError: %v", err))
 		}
 		if detectErr == nil {
-			return c.Reply(fmt.Sprintf("❌ Switch failed: current state is '%s'. Error: %v", currentMode, err))
+			return replyCommandResult(c, fmt.Sprintf("❌ Switch failed: current state is '%s'. Error: %v", currentMode, err))
 		}
-		return c.Reply(fmt.Sprintf("❌ Switch failed: %v", err))
+		return replyCommandResult(c, fmt.Sprintf("❌ Switch failed: %v", err))
 	}
-	return c.Reply(fmt.Sprintf("🔐 Switched to %s mode", finalMode))
+	return replyCommandResult(c, fmt.Sprintf("🔐 Switched to %s mode", finalMode))
 }
 
 // topicOf returns the forum topic m was typed in: its ThreadID when Telegram marks it a topic message, else 0. A
@@ -212,7 +210,7 @@ func SendCaptureReply(bot *tele.Bot, chat *tele.Chat, topicID int, pages *stores
 	if err != nil {
 		return nil, err
 	}
-	pages.Store(sent.ID, "", entry)
+	pages.Store(helpers.MessageChatID(sent, chat), sent.ID, "", entry)
 	logger.Info(fmt.Sprintf("Capture reply sent: chat=%s msg_id=%d chunks=%d collapsed=%v", chat.Recipient(), sent.ID, len(chunks), collapsed))
 	return sent, nil
 }
@@ -238,24 +236,41 @@ func handleCaptureCommand(bs *types.BotState, c tele.Context, target injector.Tm
 	return err
 }
 
+func replyCommandResult(c tele.Context, text string) error {
+	for {
+		err := c.Reply(text)
+		wait, flooded := helpers.FloodWait(err)
+		if !flooded {
+			return err
+		}
+		time.Sleep(wait)
+	}
+}
+
 // handleEscapeCommand handles /bot_escape: one raw Escape in every state.
 func handleEscapeCommand(c tele.Context, target injector.TmuxTarget) error {
 	if err := injector.SendKeys(target, "Escape"); err != nil {
 		return c.Reply(fmt.Sprintf("❌ Escape failed: %v", err))
 	}
-	return c.Reply("⏹ Escape sent")
+	return replyCommandResult(c, "⏹ Escape sent")
 }
 
 // handleInterruptCommand handles /t and /stop: Escape only while the agent is busy or a dialog is pending.
 func handleInterruptCommand(bs *types.BotState, c tele.Context, target injector.TmuxTarget) error {
-	sent, err := helpers.InterruptIfBusy(bs.Bot, bs.PendingWait, bs.PendingMsgStore, bs.HookRunning, extractTarget, target)
+	var sent bool
+	var err error
+	if helpers.IsAGYTarget(bs.SessionState, injector.FormatTarget(target)) {
+		sent, err = hooks.InterruptAGY(bs, target)
+	} else {
+		sent, err = helpers.InterruptIfBusy(bs, extractTarget, target)
+	}
 	if err != nil {
 		return c.Reply(fmt.Sprintf("❌ Escape failed: %v", err))
 	}
 	if !sent {
-		return c.Reply("💤 Agent is idle, nothing sent. /bot_escape sends a raw Escape.")
+		return replyCommandResult(c, "💤 Agent is idle, nothing sent. /bot_escape sends a raw Escape.")
 	}
-	return c.Reply("⏹ Escape sent")
+	return replyCommandResult(c, "⏹ Escape sent")
 }
 
 // handleEscapeFamily routes /bot_escape (raw Escape) and /t, /stop (busy-only).
@@ -388,6 +403,8 @@ func backendDisplayName(backend string) string {
 		return "pi"
 	case "codex":
 		return "Codex"
+	case "agy":
+		return "Antigravity"
 	case "cc":
 		return "Claude Code"
 	default:
@@ -479,16 +496,24 @@ func handleRestartCommand(bs *types.BotState, c tele.Context, target injector.Tm
 	if helpers.IsSessionRunning(bs.HookRunning, tmuxTarget) {
 		return c.Reply("⚠️ Session is busy. Wait for idle before restarting.")
 	}
-	name := backendDisplayName(helpers.DetectBackend(tmuxTarget))
+	backend := helpers.DetectBackend(tmuxTarget)
+	name := backendDisplayName(backend)
 	paneLabel := notify.FormatPaneID(tmuxTarget)
 	msg, err := helpers.RetrySend(bs.Bot, c.Chat(), fmt.Sprintf("🔄 Restarting %s session...\n📟 %s", name, paneLabel), inTopic(topicOf(c.Message()), tele.ModeHTML)...)
 	if err != nil {
 		return err
 	}
 	go func() {
-		if err := doUpgradeSession(bs, tmuxTarget); err != nil {
+		var err error
+		if backend == "agy" {
+			id, _ := bs.SessionState.FindByTarget(tmuxTarget)
+			err = helpers.RestartAGY(bs.SessionState, target, id)
+		} else {
+			err = doUpgradeSession(bs, tmuxTarget)
+		}
+		if err != nil {
 			logger.Error(fmt.Sprintf("handleRestartCommand: doUpgradeSession failed: %v", err))
-			helpers.RetryEdit(bs.Bot, msg, fmt.Sprintf("❌ Restart failed: %s\n📟 %s", err.Error(), paneLabel), tele.ModeHTML)
+			helpers.RetryEdit(bs.Bot, msg, fmt.Sprintf("❌ Restart failed: %s\n📟 %s", markdown.EscapeHTML(err.Error()), paneLabel), tele.ModeHTML)
 			return
 		}
 		helpers.RetryEdit(bs.Bot, msg, fmt.Sprintf("✅ %s session restarted\n📟 %s", name, paneLabel), tele.ModeHTML)
@@ -550,21 +575,25 @@ func handleUsageCommandAPI(bs *types.BotState, c tele.Context, existingMsg *tele
 }
 
 // handleUsageCommandTmux fetches CC usage via a temporary tmux session.
-func handleUsageCommandTmux(bs *types.BotState, c tele.Context, existingMsg *tele.Message) error {
+func handleUsageCommandTmux(bs *types.BotState, c tele.Context, existingMsg *tele.Message, fetchUsage func() (string, error)) error {
 	bot := bs.Bot
 	var msg *tele.Message
 	if existingMsg != nil {
 		msg = existingMsg
 	} else {
+		chat := c.Chat()
 		var err error
-		msg, err = helpers.RetrySend(bot, c.Chat(), "⏳ Fetching CC usage...", tele.ModeHTML)
+		msg, err = helpers.RetrySend(bot, chat, "⏳ Fetching CC usage...", tele.ModeHTML)
 		if err != nil {
 			return err
+		}
+		if msg.Chat == nil || msg.Chat.ID == 0 {
+			msg.Chat = chat
 		}
 	}
 	delMk := &tele.ReplyMarkup{}
 	delRow := tele.Row{delMk.Data("🗑 Delete", "del")}
-	formatted, err := helpers.FetchUsageTmux()
+	formatted, err := fetchUsage()
 	if err != nil {
 		logger.Error(fmt.Sprintf("handleUsageCommand: %v", err))
 		errKb := &tele.ReplyMarkup{}
@@ -580,8 +609,9 @@ func handleUsageCommandTmux(bs *types.BotState, c tele.Context, existingMsg *tel
 		helpers.RetryEdit(bot, msg, formatted, okKb, tele.ModeHTML)
 	} else {
 		kb := helpers.BuildPageKeyboardWithExtra(1, len(chunks), []tele.Row{delRow})
-		helpers.RetryEdit(bot, msg, chunks[0]+fmt.Sprintf("\n\n📄 1/%d", len(chunks)), kb, tele.ModeHTML)
-		bs.Pages.Store(msg.ID, "", &stores.PageEntry{Chunks: chunks, PermRows: []tele.Row{delRow}})
+		if _, err := helpers.RetryEdit(bot, msg, chunks[0]+fmt.Sprintf("\n\n📄 1/%d", len(chunks)), kb, tele.ModeHTML); err == nil {
+			bs.Pages.Store(msg.Chat.ID, msg.ID, "", &stores.PageEntry{Chunks: chunks, PermRows: []tele.Row{delRow}})
+		}
 	}
 	logger.Info("handleUsageCommand: done")
 	return nil
@@ -767,7 +797,7 @@ func RenderSettingsSubmenu(bs *types.BotState, msg *tele.Message, data string) b
 	return true
 }
 
-func buildPermSubMenu(currentMode string) *tele.ReplyMarkup {
+func buildPermSubMenu(currentMode string, isAGY ...bool) *tele.ReplyMarkup {
 	menu := &tele.ReplyMarkup{}
 	modes := []struct{ label, data string }{
 		{"Default", "default"},
@@ -775,6 +805,9 @@ func buildPermSubMenu(currentMode string) *tele.ReplyMarkup {
 		{"Accept edits", "acceptEdits"},
 		{"Auto", "auto"},
 		{"Bypass", "bypass"},
+	}
+	if len(isAGY) > 0 && isAGY[0] {
+		modes = []struct{ label, data string }{{"Default", "default"}, {"Accept edits", "acceptEdits"}, {"Plan", "plan"}}
 	}
 	var row1, row2 []tele.Btn
 	for i, m := range modes {
@@ -789,10 +822,11 @@ func buildPermSubMenu(currentMode string) *tele.ReplyMarkup {
 			row2 = append(row2, btn)
 		}
 	}
-	menu.Inline(
-		menu.Row(row1...),
-		menu.Row(row2...),
-	)
+	rows := []tele.Row{menu.Row(row1...)}
+	if len(row2) > 0 {
+		rows = append(rows, menu.Row(row2...))
+	}
+	menu.Inline(rows...)
 	return menu
 }
 
@@ -961,7 +995,7 @@ func showSettingsPerm(bot *tele.Bot, bs *types.BotState, msg *tele.Message) {
 		helpers.RetryEdit(bot, msg, fmt.Sprintf("🔒 <b>Permission Mode</b>\n\n❌ Detect mode failed: %v", err), menu, tele.ModeHTML)
 		return
 	}
-	menu := buildPermSubMenu(mode)
+	menu := buildPermSubMenu(mode, helpers.DetectBackend(tmuxStr) == "agy")
 	bs.SettingsMenuMsgs.Store(msg.ID, tmuxStr)
 	appendBackButton(menu)
 	helpers.RetryEdit(bot, msg, fmt.Sprintf("🔒 <b>Permission Mode</b>\n📟 %s\nCurrent: %s", notify.FormatPaneID(tmuxStr), mode), menu, tele.ModeHTML)

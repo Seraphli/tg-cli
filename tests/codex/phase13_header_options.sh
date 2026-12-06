@@ -76,7 +76,7 @@ wait_for_idle
 # =============================================
 
 # Run install with --skip-tmux and check stdout
-INSTALL_OUTPUT=$(echo "" | ./tg-cli --config-dir "$TEST_CONFIG_DIR" install --port "$TEST_PORT" --settings "$TEST_CLAUDE_CONFIG_DIR/settings.json" --skip-tmux 2>&1) || true
+INSTALL_OUTPUT=$(e2e_install --skip-tmux <<< "" 2>&1) || fail "Install with --skip-tmux failed: $INSTALL_OUTPUT"
 echo "  DEBUG: INSTALL_OUTPUT (${#INSTALL_OUTPUT} chars): $INSTALL_OUTPUT"
 set +eo pipefail
 echo "$INSTALL_OUTPUT" | grep -q "tmux hook registered"

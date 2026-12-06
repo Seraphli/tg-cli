@@ -73,22 +73,25 @@ func (s *PendingMsgStore) EditOrDefer(uuid string, editFunc func(msgID int, chat
 // If uuid is closed → discard.
 // TG I/O (deferred edit) runs OUTSIDE the lock.
 func (s *PendingMsgStore) SetAndDrain(uuid string, msgID int, chatID int64, msgText string, topicID int) {
+	if edit := s.SetAndTakeEdit(uuid, msgID, chatID, msgText, topicID); edit != nil {
+		edit()
+	}
+}
+
+// SetAndTakeEdit publishes the coordinates and returns any deferred edit. A
+// Message FIFO worker can run that edit outside the worker to avoid reentry.
+func (s *PendingMsgStore) SetAndTakeEdit(uuid string, msgID int, chatID int64, msgText string, topicID int) func() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if _, closed := s.closed[uuid]; closed {
-		s.mu.Unlock()
-		return
+		return nil
 	}
-	coords := msgIDCoords{MsgID: msgID, ChatID: chatID, MsgText: msgText, TopicID: topicID}
-	deferred := s.deferred[uuid]
-	if deferred != nil {
-		// Drain: take the deferred edit, drop coords (edit will run immediately)
+	if edit := s.deferred[uuid]; edit != nil {
 		delete(s.deferred, uuid)
-		s.mu.Unlock()
-		deferred(coords.MsgID, coords.ChatID, coords.MsgText, coords.TopicID)
-		return
+		return func() { edit(msgID, chatID, msgText, topicID) }
 	}
-	s.msgIDs[uuid] = coords
-	s.mu.Unlock()
+	s.msgIDs[uuid] = msgIDCoords{MsgID: msgID, ChatID: chatID, MsgText: msgText, TopicID: topicID}
+	return nil
 }
 
 // Get returns the stored coordinates for uuid (used for reconnect path).

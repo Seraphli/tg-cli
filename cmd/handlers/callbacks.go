@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
@@ -17,6 +19,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
+	"github.com/Seraphli/tg-cli/internal/pairing"
 	tele "gopkg.in/telebot.v3"
 )
 
@@ -145,20 +148,37 @@ func audioExt(fileName, mime string) string {
 // RegisterCallbackHandlers registers all Telegram inline button callback handlers.
 func RegisterCallbackHandlers(bs *types.BotState) {
 	bot := bs.Bot
+	registerAGYHistory(bs)
 	bot.Handle(&tele.InlineButton{Unique: "p"}, func(c tele.Context) error {
 		pageNum, err := strconv.Atoi(c.Data())
 		if err != nil {
 			return c.Respond()
 		}
-		entry, ok := bs.Pages.Get(c.Message().ID)
+		msg := c.Message()
+		if msg == nil || msg.Chat == nil {
+			return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
+		}
+		entry, ok := bs.Pages.Get(msg.Chat.ID, msg.ID)
 		if !ok {
 			return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
 		}
 		if pageNum < 1 || pageNum > len(entry.Chunks) {
 			return c.Respond()
 		}
+		if entry.IsPermissionPage() {
+			if !entry.MatchesPermissionPage(msg.Chat.ID, msg.ThreadID, entry.SessionID) {
+				return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
+			}
+			if err := helpers.NavigatePermissionPage(bs, msg.ID, entry, pageNum); err != nil {
+				if errors.Is(err, helpers.ErrPermissionPageExpired) {
+					return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
+				}
+				logger.Debug(fmt.Sprintf("edit page error: %v", err))
+			}
+			return c.Respond()
+		}
 		logger.Info(fmt.Sprintf("p callback: page=%d msgID=%d hasHeader=%v", pageNum, c.Message().ID, entry.Header != ""))
-		var text string
+		var text, legacyText string
 		var kb *tele.ReplyMarkup
 		if entry.Header != "" {
 			// @ forward message or pane capture: show header + chunk with collapse button
@@ -176,6 +196,11 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				CWD:            entry.CWD,
 				Body:           entry.Chunks[pageNum-1],
 				TmuxTarget:     entry.TmuxTarget,
+				ToolName:       entry.ToolName,
+				CLICommand:     entry.CLICommand,
+				AgentName:      entry.AgentName,
+				Backend:        entry.Backend,
+				ContextUsedPct: -1,
 				Page:           pageNum,
 				TotalPages:     len(entry.Chunks),
 				CronJobID:      entry.CronJobID,
@@ -185,31 +210,23 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				SendNoHeader:   entry.SendNoHeader,
 				DeliveryStatus: entry.DeliveryStatus,
 			}
+			if entry.ContextWindowSize > 0 {
+				nd.ContextUsedPct = entry.ContextUsedPct
+				nd.ContextUsedTokens = entry.ContextUsedTokens
+				nd.ContextWindowSize = entry.ContextWindowSize
+			}
 			text = notify.BuildNotificationText(nd)
+			if len(entry.LegacyChunks) == len(entry.Chunks) {
+				nd.Body = entry.LegacyChunks[pageNum-1]
+				legacyText = notify.BuildNotificationText(nd)
+			}
 			if entry.Event == "Cron" || entry.Event == "SessionSend" {
 				text = helpers.InsertRichHr(text)
 			}
 			kb = helpers.BuildPageKeyboardWithExtra(pageNum, len(entry.Chunks), entry.PermRows)
 		}
-		// Legacy chunk paired 1:1 with Chunks; fall back to the rich text when absent (backward compat).
-		legacyText := text
-		if entry.Header == "" && entry.PermRows == nil && len(entry.Chunks) == len(entry.LegacyChunks) && pageNum-1 < len(entry.LegacyChunks) {
-			ndLegacy := notify.NotificationData{
-				Event:          entry.Event,
-				Project:        entry.Project,
-				CWD:            entry.CWD,
-				Body:           entry.LegacyChunks[pageNum-1],
-				TmuxTarget:     entry.TmuxTarget,
-				Page:           pageNum,
-				TotalPages:     len(entry.Chunks),
-				CronJobID:      entry.CronJobID,
-				CronName:       entry.CronName,
-				CronNoHeader:   entry.CronNoHeader,
-				SendFrom:       entry.SendFrom,
-				SendNoHeader:   entry.SendNoHeader,
-				DeliveryStatus: entry.DeliveryStatus,
-			}
-			legacyText = notify.BuildNotificationText(ndLegacy)
+		if legacyText == "" {
+			legacyText = text
 		}
 		if entry.RawMode {
 			_, err = helpers.RetryEdit(bot, c.Message(), text, kb)
@@ -232,9 +249,13 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 
 	// "ce" callback: collapse/expand collapsible messages (@ forward, pane capture, etc.)
 	bot.Handle(&tele.Btn{Unique: "ce"}, func(c tele.Context) error {
-		entry, ok := bs.Pages.Get(c.Message().ID)
-		logger.Info(fmt.Sprintf("ce callback: data=%s msgID=%d hasEntry=%v", c.Data(), c.Message().ID, entry != nil))
-		if !ok {
+		msg := c.Message()
+		if msg == nil || msg.Chat == nil {
+			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+		}
+		entry, ok := bs.Pages.Get(msg.Chat.ID, msg.ID)
+		logger.Info(fmt.Sprintf("ce callback: data=%s msgID=%d hasEntry=%v", c.Data(), msg.ID, entry != nil))
+		if !ok || entry.IsPermissionPage() {
 			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 		}
 		var text string
@@ -288,25 +309,43 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 	})
 
 	bot.Handle(&tele.InlineButton{Unique: "perm"}, func(c tele.Context) error {
-		decision := c.Data()
-		if decision == "cancel" {
-			doCancelPerm(bs, c.Message().ID)
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Cancelled"})
+		msg := c.Message()
+		if msg == nil || msg.Chat == nil || msg.Chat.ID == 0 {
+			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 		}
-		// Use FindByMsgIDSnapshot — safe because msgID comes from real TG callback
-		d, err := doDecidePerm(bs, c.Message().ID, decision)
-		if err != nil {
+		snap, ok := bs.PendingWait.FindByMessageSnapshot(msg.ID, msg.Chat.ID, msg.ThreadID)
+		if !ok || snap.Resolved || snap.ToolName == "AskUserQuestion" {
+			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+		}
+		decision := c.Data()
+		if snap.Backend == "agy" {
+			if c.Sender() == nil ||
+				(!pairing.IsAllowed(strconv.FormatInt(c.Sender().ID, 10)) && !pairing.IsAllowed(strconv.FormatInt(msg.Chat.ID, 10))) {
+				return c.Respond(&tele.CallbackResponse{Text: "Not paired"})
+			}
+			if err := hooks.DecideAGYPermission(bs, snap, decision); err != nil {
+				if errors.Is(err, helpers.ErrAGYApprovalExpired) {
+					return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+				}
+				return c.Respond(&tele.CallbackResponse{Text: err.Error()})
+			}
+		} else if decision == "cancel" {
+			if doCancelPerm(bs, snap) == "" {
+				return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+			}
+		} else if _, err := doDecidePerm(bs, snap, decision); err != nil {
 			if err.Error() == "session disconnected" {
 				return c.Respond(&tele.CallbackResponse{Text: "⚠️ Session disconnected"})
 			}
 			return c.Respond(&tele.CallbackResponse{Text: "Expired or invalid"})
 		}
-		displayText := decision
-		if decision == "sAll" || strings.HasPrefix(decision, "s") {
-			displayText = "Always Allow"
+		if decision == "cancel" {
+			return c.Respond(&tele.CallbackResponse{Text: "❌ Cancelled"})
 		}
-		_ = d
-		return c.Respond(&tele.CallbackResponse{Text: "✅ " + displayText})
+		if strings.HasPrefix(decision, "s") {
+			decision = "Always Allow"
+		}
+		return c.Respond(&tele.CallbackResponse{Text: "✅ " + decision})
 	})
 
 	bot.Handle(&tele.InlineButton{Unique: "tool"}, func(c tele.Context) error {
@@ -449,7 +488,7 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		if source == "api" {
 			return handleUsageCommandAPI(bs, c, c.Message())
 		}
-		return handleUsageCommandTmux(bs, c, c.Message())
+		return handleUsageCommandTmux(bs, c, c.Message(), helpers.FetchUsageTmux)
 	})
 
 	bot.Handle(&tele.InlineButton{Unique: "resume"}, func(c tele.Context) error {
@@ -460,6 +499,13 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		}
 		if !checkSessionAlive(bs, injector.FormatTarget(*targetPtr)) {
 			return c.Respond(&tele.CallbackResponse{Text: "⚠️ Session disconnected"})
+		}
+		if helpers.DetectBackend(injector.FormatTarget(*targetPtr)) == "agy" {
+			c.Respond()
+			if err := helpers.RestartAGY(bs.SessionState, *targetPtr, sessionID); err != nil {
+				return c.Reply("❌ " + err.Error())
+			}
+			return c.Reply("✅ Antigravity conversation resumed.")
 		}
 		if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, *targetPtr, "/resume "+sessionID); err != nil {
 			logger.Error(fmt.Sprintf("resume inject failed: target=%s session=%s err=%v", injector.FormatTarget(*targetPtr), sessionID, err))
@@ -491,6 +537,9 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		}
 		recordPending(bs, injector.FormatTarget(*targetPtr), c.Message().Chat.ID, c.Message().ID)
 		return c.Respond(&tele.CallbackResponse{Text: "✅ Resuming"})
+	})
+	bot.Handle(&tele.InlineButton{Unique: "agy_perm"}, func(c tele.Context) error {
+		return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 	})
 
 	bot.Handle(&tele.InlineButton{Unique: "bind_select"}, func(c tele.Context) error {
@@ -813,6 +862,17 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to load config"})
 		}
 		switch {
+		case data == "session_agy":
+			if state.Step == "session" && state.Command == "" {
+				state.Command = "agy"
+				if err := writeLaunchState(state); err != nil {
+					return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save session choice"})
+				}
+				text, menu := launchNameView(state, cfg.DefaultSessionName)
+				c.Respond()
+				_, err := helpers.RetryEdit(bot, c.Message(), text, menu, tele.ModeHTML)
+				return err
+			}
 		case data == "session_default":
 			state.SessionName = cfg.DefaultSessionName
 			c.Bot().Edit(c.Message(), fmt.Sprintf("📦 Session name\n✅ %s", state.SessionName))
@@ -1073,7 +1133,7 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 			if err != nil {
 				return err
 			}
-			bs.Pages.Store(sent.ID, "", &stores.PageEntry{Chunks: chunks, PermRows: rows, ChatID: c.Chat().ID})
+			bs.Pages.Store(helpers.MessageChatID(sent, c.Chat()), sent.ID, "", &stores.PageEntry{Chunks: chunks, PermRows: rows})
 			return nil
 		}
 		c.Respond(&tele.CallbackResponse{Text: "❌ Job not found"})
@@ -1154,7 +1214,7 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		if err != nil {
 			return c.Respond(&tele.CallbackResponse{Text: fmt.Sprintf("❌ %v", err)})
 		}
-		menu := buildPermSubMenu(finalMode)
+		menu := buildPermSubMenu(finalMode, helpers.DetectBackend(tmuxStr) == "agy")
 		bs.SettingsMenuMsgs.Store(c.Message().ID, tmuxStr)
 		appendBackButton(menu)
 		helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("🔒 <b>Permission Mode</b>\n📟 %s\nCurrent: %s", notify.FormatPaneID(tmuxStr), finalMode), menu, tele.ModeHTML)

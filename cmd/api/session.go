@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -40,32 +38,35 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			if targetFilter != "" && info.TmuxTarget != targetFilter {
 				continue
 			}
-			running := helpers.IsSessionRunning(bs.HookRunning, info.TmuxTarget)
-			if running {
+			var idle bool
+			if info.Backend == "agy" {
+				idle = helpers.AGYInputReady(info.TmuxTarget)
+			} else {
+				idle = !helpers.IsSessionRunning(bs.HookRunning, info.TmuxTarget)
+			}
+			if !idle {
 				allIdle = false
 			}
-			result[sid] = sessionIdleEntry{Target: info.TmuxTarget, Idle: !running}
+			result[sid] = sessionIdleEntry{Target: info.TmuxTarget, Idle: idle}
 		}
 
 		// If a target was specified but no registered session matched, check the
-		// tmux target directly (works before the session is registered, e.g. during
-		// codex startup). This is the one place outside the 1s busy loop that still
-		// classifies a pane: no stored state can exist for an unregistered pane.
-		// "idle" here means a known CLI (cc/codex) is up and not
-		// busy — NOT merely "nothing busy". LiveBusyState returns idle both when
-		// a CLI is idle AND when no CLI is running yet (empty title / unknown
-		// backend), so gate on a detected backend + non-empty title; otherwise a
-		// not-yet-started pane would be falsely reported idle and callers polling for
-		// readiness (start_codex) would proceed too early.
+		// tmux target directly so callers can poll for readiness during startup.
+		// Antigravity needs an empty input box. The other backends need a pane
+		// title before applying their busy checks.
 		if targetFilter != "" && len(result) == 0 {
-			title := helpers.GetPaneTitle(targetFilter)
 			backend := helpers.DetectBackend(targetFilter)
 			var idle bool
-			if title != "" && backend != "" {
-				state, _ := helpers.LiveBusyState(bs.HookRunning, targetFilter)
-				idle = state == stores.BusyIdle
-			} else if title != "" {
-				idle = !helpers.TitleIsBusy("codex", title)
+			if backend == "agy" {
+				idle = helpers.AGYInputReady(targetFilter)
+			} else {
+				title := helpers.GetPaneTitle(targetFilter)
+				if title != "" && backend != "" {
+					state, _ := helpers.LiveBusyState(bs.HookRunning, targetFilter)
+					idle = state == stores.BusyIdle
+				} else if title != "" {
+					idle = !helpers.TitleIsBusy("codex", title)
+				}
 			}
 			allIdle = idle
 			result[targetFilter] = sessionIdleEntry{Target: targetFilter, Idle: idle}
@@ -97,7 +98,7 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		}
 		// Get snapshot before CAS to access TmuxTarget for ESC
 		snap, snapFound := bs.PendingWait.GetSnapshot(uuid)
-		if !snapFound {
+		if !snapFound || snap.Backend == "agy" {
 			w.WriteHeader(200)
 			return
 		}
@@ -113,13 +114,12 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			logger.Info(fmt.Sprintf("Permission cancelled: msg_id=%d uuid=%s tool=%s", snap.MsgID, uuid, snap.ToolName))
 			// Build frozen markup from snapshot and TryEnqueue EDIT
 			capturedLabel := "❌ Cancelled"
-			var frozenMarkup *tele.ReplyMarkup
-			if snap.ToolName == "AskUserQuestion" {
-				frozenMarkup = helpers.BuildFrozenMarkup(snap.Questions, capturedLabel)
-			} else {
-				sugLabel, _ := helpers.ParseSuggestionLabel(snap.PermSuggestions)
-				frozenMarkup = helpers.BuildFrozenPermMarkup(capturedLabel, sugLabel)
+			if snap.ToolName != "AskUserQuestion" {
+				helpers.FreezePermissionEdit(bs, snap, capturedLabel, false)
+				w.WriteHeader(200)
+				return
 			}
+			frozenMarkup := helpers.BuildFrozenMarkup(snap.Questions, capturedLabel)
 			if frozenMarkup != nil {
 				capturedMarkup := frozenMarkup
 				capturedRich := snap.Rich
@@ -137,11 +137,22 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		w.WriteHeader(200)
 	})
 	mux.HandleFunc("/session/list", func(w http.ResponseWriter, r *http.Request) {
+		helpers.DiscoverAGYSessions(bs.SessionState)
 		sessions := bs.SessionState.All()
+		var managedSocket string
+		for _, info := range sessions {
+			if info.Backend == "agy" && info.TmuxTarget != "" && !strings.Contains(info.TmuxTarget, "@") {
+				if out, err := injector.GlobalTmuxCmd("display-message", "-p", "#{socket_path}").Output(); err == nil {
+					managedSocket = strings.TrimSpace(string(out))
+				}
+				break
+			}
+		}
 		type sessionListItem struct {
 			ID             string `json:"id"`
 			Name           string `json:"name"`
 			Target         string `json:"target"`
+			SelfTarget     string `json:"self_target,omitempty"`
 			CWD            string `json:"cwd"`
 			ProjectDir     string `json:"project_dir"`
 			Running        bool   `json:"running"`
@@ -149,10 +160,15 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		}
 		items := make([]sessionListItem, 0, len(sessions))
 		for sid, info := range sessions {
+			var selfTarget string
+			if managedSocket != "" && info.Backend == "agy" && info.TmuxTarget != "" && !strings.Contains(info.TmuxTarget, "@") {
+				selfTarget = injector.FormatTarget(injector.TmuxTarget{PaneID: info.TmuxTarget, Socket: managedSocket})
+			}
 			items = append(items, sessionListItem{
 				ID:             sid,
 				Name:           info.Name,
 				Target:         info.TmuxTarget,
+				SelfTarget:     selfTarget,
 				CWD:            info.CWD,
 				ProjectDir:     info.ProjectDir,
 				Running:        helpers.IsSessionRunning(bs.HookRunning, info.TmuxTarget),
@@ -177,13 +193,6 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		}
 		noTools := r.URL.Query().Get("no_tools") == "true" || r.URL.Query().Get("no_tools") == "1"
 
-		// Tools that are filtered out when no_tools=true (AskUserQuestion is NOT in this list)
-		filteredTools := map[string]bool{
-			"Bash": true, "Read": true, "Write": true, "Edit": true,
-			"Glob": true, "Grep": true, "Agent": true, "WebFetch": true,
-			"WebSearch": true, "NotebookEdit": true,
-		}
-
 		// Find session by name and get session ID for context lookup
 		var info *stores.SessionInfo
 		var sessionID string
@@ -199,124 +208,10 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
 		}
-
-		// Use stored transcript path directly (works for both CC and Codex)
-		jsonlPath := info.TranscriptPath
-		if jsonlPath == "" {
-			home, _ := os.UserHomeDir()
-			jsonlPath = filepath.Join(home, ".claude", "projects", helpers.ProjectSlug(info.CWD), sessionID+".jsonl")
-		}
-		if _, err := os.Stat(jsonlPath); err != nil {
+		result, err := helpers.ReadSessionLog(info, sessionID, maxLines, noTools)
+		if err != nil {
 			http.Error(w, "transcript not found", http.StatusNotFound)
 			return
-		}
-		type fileEntry struct {
-			path    string
-			modTime time.Time
-		}
-		jsonlFiles := []fileEntry{{path: jsonlPath, modTime: time.Now()}}
-
-		// formatToolDetail formats human-readable tool details based on tool name and input
-		formatToolDetail := func(toolName string, input map[string]interface{}) string {
-			truncate := func(s string, n int) string {
-				if len(s) > n {
-					return s[:n] + "..."
-				}
-				return s
-			}
-			switch toolName {
-			case "AskUserQuestion":
-				// AskUserQuestion input has a "questions" array
-				if questions, ok := input["questions"].([]interface{}); ok && len(questions) > 0 {
-					var parts []string
-					for qi, q := range questions {
-						qMap, _ := q.(map[string]interface{})
-						if qMap == nil {
-							continue
-						}
-						header, _ := qMap["header"].(string)
-						question, _ := qMap["question"].(string)
-						line := fmt.Sprintf("Q%d %q: %s", qi+1, header, question)
-						if opts, ok := qMap["options"].([]interface{}); ok {
-							for i, o := range opts {
-								oMap, _ := o.(map[string]interface{})
-								if oMap != nil {
-									label, _ := oMap["label"].(string)
-									line += fmt.Sprintf("\n  %d. %s", i+1, label)
-								} else {
-									line += fmt.Sprintf("\n  %d. %v", i+1, o)
-								}
-							}
-						}
-						parts = append(parts, line)
-					}
-					return strings.Join(parts, "\n")
-				}
-				return "AskUserQuestion"
-			case "Bash":
-				cmd, _ := input["command"].(string)
-				desc, _ := input["description"].(string)
-				if desc != "" {
-					return truncate(cmd, 200) + "\nℹ️ " + desc
-				}
-				return truncate(cmd, 200)
-			case "Edit":
-				fp, _ := input["file_path"].(string)
-				oldStr, _ := input["old_string"].(string)
-				newStr, _ := input["new_string"].(string)
-				detail := fp
-				if oldStr != "" {
-					detail += "\nOld: " + truncate(oldStr, 80)
-				}
-				if newStr != "" {
-					detail += "\nNew: " + truncate(newStr, 80)
-				}
-				return detail
-			case "Write", "Read":
-				fp, _ := input["file_path"].(string)
-				if fp == "" {
-					fp, _ = input["path"].(string) // pi's field is `path`
-				}
-				return fp
-			case "ls": // pi (lowercase, no CC analogue): the listed directory path
-				p, _ := input["path"].(string)
-				return p
-			case "Glob", "Grep":
-				pat, _ := input["pattern"].(string)
-				return pat
-			case "Agent":
-				desc, _ := input["description"].(string)
-				return truncate(desc, 200)
-			default:
-				return toolName
-			}
-		}
-
-		var result []helpers.TranscriptLogEntry
-
-		for _, jf := range jsonlFiles {
-			if len(result) >= maxLines {
-				break
-			}
-			f, err := os.Open(jf.path)
-			if err != nil {
-				continue
-			}
-			var fileEntries []helpers.TranscriptLogEntry
-			if info.Backend == "codex" {
-				fileEntries = helpers.ParseCodexTranscript(f, noTools, filteredTools, formatToolDetail)
-			} else if info.Backend == "pi" {
-				fileEntries = helpers.ParsePiTranscript(f, noTools, filteredTools, formatToolDetail)
-			} else {
-				fileEntries = helpers.ParseCCTranscript(f, noTools, filteredTools, formatToolDetail)
-			}
-			f.Close()
-			result = append(result, fileEntries...)
-		}
-
-		// Trim to maxLines (keep the most recent entries)
-		if len(result) > maxLines {
-			result = result[len(result)-maxLines:]
 		}
 
 		// Build context usage strings
@@ -423,7 +318,7 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 				}
 				sent, serr := helpers.RetrySendRich(bot, chat, richText, opts)
 				if serr == nil && len(chunks) > 1 {
-					bs.Pages.Store(sent.ID, "", &stores.PageEntry{
+					bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, "", &stores.PageEntry{
 						Chunks:         chunks,
 						LegacyChunks:   legacyChunks,
 						Event:          "SessionSend",
@@ -432,7 +327,6 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 						SendFrom:       req.From,
 						SendNoHeader:   req.NoHeader,
 						DeliveryStatus: deliveryStatus,
-						ChatID:         chat.ID,
 						Rich:           true,
 					})
 				}
@@ -465,7 +359,7 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			switch pwSnap.ToolName {
 			default:
 				// CancelPermBySnapshot: send ESC + ResolveIfUnresolved + EditOrDefer (any non-AskQ tool is a PermReq)
-				helpers.CancelPermBySnapshot(bot, bs.PendingWait, bs.PendingMsgStore, notify.FormatPaneID, *pwSnap)
+				helpers.CancelPermBySnapshot(bs, notify.FormatPaneID, *pwSnap)
 				if t, err := injector.ParseTarget(target); err == nil {
 					injector.SendKeys(t, "Escape")
 				}

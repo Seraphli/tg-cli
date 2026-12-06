@@ -1,9 +1,16 @@
 package helpers
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -238,6 +245,122 @@ func TestFloodLogMsg(t *testing.T) {
 	}
 	if !strings.Contains(editMsg, "attempt") {
 		t.Errorf("edit form missing attempt: %q", editMsg)
+	}
+}
+
+func TestRetryTelegramFloodHTTP(t *testing.T) {
+	chat := &tele.Chat{ID: 999}
+	msg := &tele.Message{ID: 531, Chat: chat}
+	send := func(b *tele.Bot) (*tele.Message, error) {
+		return RetrySend(b, chat, "hello")
+	}
+	sendRich := func(b *tele.Bot) (*tele.Message, error) {
+		return RetrySendRich(b, chat, "<b>hello</b>", RichSendOpts{})
+	}
+	edit := func(b *tele.Bot) (*tele.Message, error) {
+		return RetryEdit(b, msg, "hello")
+	}
+	editRich := func(b *tele.Bot) (*tele.Message, error) {
+		return RetryEditRich(b, msg, "<b>hello</b>", RichSendOpts{})
+	}
+	editRichNoRetry := func(b *tele.Bot) (*tele.Message, error) {
+		return RetryEditRich(b, msg, "<b>hello</b>", RichSendOpts{NoFloodRetry: true})
+	}
+	for _, tc := range []struct {
+		name         string
+		method       string
+		floods       int
+		noFloodRetry bool
+		rich         bool
+		call         func(*tele.Bot) (*tele.Message, error)
+	}{
+		{"send", "sendMessage", 1, false, false, send},
+		{"send_rich", "sendRichMessage", 1, false, true, sendRich},
+		{"edit", "editMessageText", 1, false, false, edit},
+		{"edit_rich", "editMessageText", 1, false, true, editRich},
+		{"consecutive_floods", "sendRichMessage", 2, false, true, sendRich},
+		{"no_flood_retry", "editMessageText", 1, true, true, editRichNoRetry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type request struct {
+				path, method string
+				body         []byte
+				when         time.Time
+			}
+			wantCalls := tc.floods + 1
+			if tc.noFloodRetry {
+				wantCalls = tc.floods
+			}
+			var mu sync.Mutex
+			var calls []request
+			var successes int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				when := time.Now()
+				body, err := io.ReadAll(r.Body)
+				mu.Lock()
+				defer mu.Unlock()
+				calls = append(calls, request{r.URL.Path, r.Method, body, when})
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case err != nil || len(calls) > wantCalls:
+					w.WriteHeader(http.StatusForbidden)
+					fmt.Fprint(w, `{"ok":false,"error_code":403,"description":"Forbidden"}`)
+				case len(calls) <= tc.floods:
+					w.WriteHeader(http.StatusTooManyRequests)
+					fmt.Fprint(w, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 1","parameters":{"retry_after":1}}`)
+				default:
+					successes++
+					fmt.Fprint(w, okResponse(4242))
+				}
+			}))
+			defer srv.Close()
+
+			sent, err := tc.call(makeFakeBot(t, srv))
+			wantSuccesses := 1
+			if tc.noFloodRetry {
+				wantSuccesses = 0
+				var flood tele.FloodError
+				if sent != nil || !errors.As(err, &flood) || flood.RetryAfter != 1 {
+					t.Fatalf("NoFloodRetry returned message=%v, err=%v", sent, err)
+				}
+			} else if err != nil || sent == nil || sent.ID != 4242 {
+				t.Fatalf("retry returned message=%v, err=%v, want ID 4242", sent, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) != wantCalls || successes != wantSuccesses {
+				t.Fatalf("HTTP calls=%d successes=%d, want %d and %d", len(calls), successes, wantCalls, wantSuccesses)
+			}
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(calls[0].body, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Trim(string(payload["chat_id"]), "\"") != "999" {
+				t.Errorf("chat_id = %s, want 999", payload["chat_id"])
+			}
+			if tc.method == "editMessageText" && strings.Trim(string(payload["message_id"]), "\"") != "531" {
+				t.Errorf("message_id = %s, want 531", payload["message_id"])
+			}
+			if tc.rich {
+				var rich struct{ HTML string }
+				if err := json.Unmarshal(payload["rich_message"], &rich); err != nil || rich.HTML != "<b>hello</b>" {
+					t.Errorf("rich_message = %s, want HTML <b>hello</b>", payload["rich_message"])
+				}
+			} else if string(payload["text"]) != `"hello"` {
+				t.Errorf("text = %s, want hello", payload["text"])
+			}
+			for i, call := range calls {
+				if call.path != "/bottest/"+tc.method || call.method != http.MethodPost {
+					t.Errorf("call %d = %s %s, want POST /bottest/%s", i+1, call.method, call.path, tc.method)
+				}
+				if !bytes.Equal(call.body, calls[0].body) {
+					t.Errorf("retry %d changed JSON: got %s, first %s", i+1, call.body, calls[0].body)
+				}
+				if i > 0 && call.when.Sub(calls[i-1].when) < time.Second {
+					t.Errorf("retry %d waited %s, want at least 1s", i+1, call.when.Sub(calls[i-1].when))
+				}
+			}
+		})
 	}
 }
 

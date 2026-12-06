@@ -1,0 +1,376 @@
+package cmd
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Seraphli/tg-cli/cmd/handlers"
+	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/notify"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
+	tele "gopkg.in/telebot.v3"
+)
+
+func incidentPane(t *testing.T, argumentSize int) string {
+	t.Helper()
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "tmux.sock")
+	argument := filepath.Join(dir, "argument.txt")
+	script := filepath.Join(dir, "pane.sh")
+	if err := os.WriteFile(argument, []byte(strings.Repeat("x", argumentSize)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	body := `#!/bin/sh
+/usr/bin/python3 -c 'import time; time.sleep(90)' "$(cat "$1")" &
+child=$!
+trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit' HUP INT TERM
+wait "$child"
+`
+	if err := os.WriteFile(script, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("tmux", "-S", sock, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}",
+		"-s", "paging-incident", "/bin/sh", script, argument).CombinedOutput()
+	if err != nil {
+		t.Fatalf("private tmux: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("tmux", "-S", sock, "kill-server").Run() })
+	target := strings.TrimSpace(string(out)) + "@" + sock
+	for i := 0; i < 100; i++ {
+		command := helpers.GetPaneCLICommand(target)
+		if strings.Contains(command, "python3 -c import time") && len(command) == argumentSize+48 {
+			return target
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	capture, _ := exec.Command("tmux", "-S", sock, "capture-pane", "-p", "-t", strings.Split(target, "@")[0]).CombinedOutput()
+	pid, _ := exec.Command("tmux", "-S", sock, "display-message", "-p", "-t", strings.Split(target, "@")[0], "#{pane_pid}").CombinedOutput()
+	command := helpers.GetPaneCLICommand(target)
+	t.Fatalf("private pane has pid %q, command length=%d and capture %q", strings.TrimSpace(string(pid)), len(command), strings.TrimSpace(string(capture)))
+	return ""
+}
+
+func pagingConfig(t *testing.T, content string) {
+	t.Helper()
+	if err := os.WriteFile(config.GetConfigPath(), []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.ReloadAppConfig(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pagingPayload(t *testing.T, call tgfake.Call, rich bool, limit int) string {
+	t.Helper()
+	text, _ := call.Params["text"].(string)
+	if rich {
+		rm, _ := call.Params["rich_message"].(map[string]interface{})
+		text, _ = rm["html"].(string)
+	} else if mode := call.Params["parse_mode"]; mode != nil && mode != "" {
+		t.Fatalf("raw request has parse_mode %v", mode)
+	}
+	if n := utf8.RuneCountInString(text); n == 0 || n > limit {
+		t.Fatalf("%s payload has %d runes, want 1..%d", call.Method, n, limit)
+	}
+	return text
+}
+
+func pagingClick(t *testing.T, bs *BotState, call tgfake.Call, rich bool, messageID, page int) {
+	t.Helper()
+	value := call.Params["reply_markup"]
+	var wire []byte
+	if rich {
+		object, ok := value.(map[string]interface{})
+		if !ok {
+			t.Fatalf("rich reply_markup has type %T, want a JSON object", value)
+		}
+		var err error
+		wire, err = json.Marshal(object)
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		encoded, ok := value.(string)
+		if !ok {
+			t.Fatalf("plain reply_markup has type %T, want a JSON string", value)
+		}
+		wire = []byte(encoded)
+	}
+	var markup tele.ReplyMarkup
+	if err := json.Unmarshal(wire, &markup); err != nil {
+		t.Fatalf("decode reply_markup: %v", err)
+	}
+	want := fmt.Sprintf("\fp|%d", page)
+	for _, row := range markup.InlineKeyboard {
+		for _, button := range row {
+			if button.Data == want {
+				bs.Bot.ProcessUpdate(tele.Update{Callback: &tele.Callback{
+					ID: "paging-click", Sender: &tele.User{ID: 1}, Data: want,
+					Message: &tele.Message{ID: messageID, Chat: &tele.Chat{ID: 1}},
+				}})
+				return
+			}
+		}
+	}
+	t.Fatalf("missing next-page button %q: %v", want, markup)
+}
+
+// The hook rig allocates IDs for each send and edit, starting just above this base.
+// Callback acknowledgements do not consume IDs.
+const pagingRecorderIDBase = 9000
+
+// Acknowledgements, body conservation, bounded headers, callback IDs, and send order
+// are checked against the same fake Bot API for each isolated tmux incident.
+func TestPagingIncident(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  bool
+		size int
+	}{
+		{name: "normal", size: 20},
+		{name: "rich_39348", size: 39300},
+		{name: "raw_4248", raw: true, size: 4200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := incidentPane(t, tc.size)
+			rig := newHookRigAt(t, "cc", target)
+			bs, tg := rig.bs, rig.tg
+			handlers.RegisterCallbackHandlers(bs)
+			format, send, limit := "", "sendRichMessage", 30000
+			if tc.raw {
+				format, send, limit = "raw", "sendMessage", 4000
+			}
+			configure := func(max int) {
+				pagingConfig(t, fmt.Sprintf(`{"notifyFormat":%q,"paginationMaxRunes":%d,"richMaxRunes":%d}`, format, max, max))
+			}
+			notifyEvent := func(pane, project, body string) int {
+				t.Helper()
+				return sendEventNotification(bs, &tele.Chat{ID: 1}, "1", rigSession, "PreToolUse", project, "", pane, body, "", "Agent", 0)
+			}
+			command := helpers.GetPaneCLICommand(target)
+			if n := utf8.RuneCountInString(command); n != tc.size+48 {
+				t.Fatalf("full tmux argv has %d runes, want %d", n, tc.size+48)
+			}
+			configure(0)
+			id := notifyEvent(target, "probe", "A short update.")
+			calls := tg.Calls()
+			if id != pagingRecorderIDBase+1 || len(calls) != 1 || calls[0].Method != send {
+				t.Fatalf("first acknowledgement id=%d, methods=%v", id, tg.Methods())
+			}
+			text := pagingPayload(t, calls[0], !tc.raw, limit)
+			preview := command
+			if tc.size > 20 {
+				preview = command[:255] + "…"
+			}
+			if !strings.Contains(text, "🖥 "+preview) || !strings.Contains(text, target) || !strings.Contains(text, "A short update.") {
+				t.Fatalf("incident payload does not preserve the preview, route, and body: %q", text)
+			}
+			t.Logf("full argv=%d, preview=%d, acknowledged message=%d", len(command), utf8.RuneCountInString(preview), id)
+			if tc.size == 20 {
+				return
+			}
+
+			configure(650)
+			body := strings.Repeat("甲乙丙", 450)
+			id = notifyEvent(target, "probe", body)
+			const pagedID = pagingRecorderIDBase + 2
+			entry, ok := bs.Pages.Get(1, id)
+			calls = tg.Calls()
+			if id != pagedID || len(calls) != 2 || calls[1].Method != send ||
+				!ok || len(entry.Chunks) < 2 || len(entry.Chunks) > 12 {
+				t.Fatalf("paged acknowledgement id=%d entry=%v", id, ok)
+			}
+			current := calls[1]
+			for i, chunk := range entry.Chunks {
+				out := pagingPayload(t, current, !tc.raw, 650)
+				if !strings.Contains(out, preview) || !strings.Contains(out, target) {
+					t.Fatalf("page %d lost its snapshot metadata: %q", i+1, out)
+				}
+				nd := notify.NotificationData{Event: "PreToolUse", Project: "probe", AgentName: "Agent",
+					TmuxTarget: target, CLICommand: command, Body: chunk, Page: i + 1, TotalPages: len(entry.Chunks), ContextUsedPct: -1}
+				want := notify.BuildNotificationText(nd)
+				if !tc.raw {
+					want = helpers.FinalizeRichHTML(want)
+				}
+				if out != want {
+					t.Fatalf("page %d differs from the frozen render", i+1)
+				}
+				if i+1 < len(entry.Chunks) {
+					start := len(tg.Calls())
+					pagingClick(t, bs, current, !tc.raw, id, i+2)
+					callback := tg.Calls()[start:]
+					if len(callback) != 2 || callback[0].Method != "editMessageText" || fmt.Sprint(callback[0].Params["message_id"]) != fmt.Sprint(id) || callback[1].Method != "answerCallbackQuery" {
+						t.Fatalf("page %d callback did not edit and acknowledge message %d", i+2, id)
+					}
+					current = callback[0]
+				}
+			}
+			tags := regexp.MustCompile(`<[^>]+>`)
+			if got := tags.ReplaceAllString(strings.Join(entry.Chunks, ""), ""); got != body {
+				t.Fatalf("page bodies changed: got %d runes, want %d", utf8.RuneCountInString(got), utf8.RuneCountInString(body))
+			}
+
+			configure(1)
+			fallbackID := pagedID + (len(entry.Chunks) - 1) + 1
+			start := len(tg.Calls())
+			if got := notifyEvent(target, "probe", body); got != fallbackID {
+				t.Fatalf("invalid configuration fallback acknowledgement = %d, want %d", got, fallbackID)
+			}
+			call := tg.Calls()[start:]
+			if len(call) != 1 || call[0].Method != send || !strings.Contains(pagingPayload(t, call[0], !tc.raw, limit), body) || call[0].Params["reply_markup"] != nil {
+				t.Fatal("invalid configuration did not send the full body as a single message")
+			}
+			laterID := fallbackID + 1
+			if tc.raw {
+				pane := "%1@/" + strings.Repeat("x", 3700)
+				start = len(tg.Calls())
+				id = notifyEvent(pane, strings.Repeat("目", 320), strings.Repeat("文", 400))
+				const rawPageEdits = 1
+				rawFallbackID := fallbackID + 1
+				laterID = rawFallbackID + rawPageEdits + 1
+				entry, ok = bs.Pages.Get(1, id)
+				if id != rawFallbackID || !ok || entry.Project != "" || entry.AgentName != "" || entry.TmuxTarget != pane {
+					t.Fatalf("raw fallback lost its routing or retained optional data: id=%d entry=%v", id, ok)
+				}
+				call = tg.Calls()[start:]
+				if len(call) != 1 || call[0].Method != send {
+					t.Fatalf("raw fallback did not send a first page: %v", tg.Methods())
+				}
+				start++
+				pagingClick(t, bs, call[0], false, id, 2)
+				callback := tg.Calls()[start:]
+				if len(callback) != 2 || callback[0].Method != "editMessageText" || fmt.Sprint(callback[0].Params["message_id"]) != fmt.Sprint(id) || callback[1].Method != "answerCallbackQuery" {
+					t.Fatalf("raw fallback did not edit and acknowledge message %d", id)
+				}
+				edited := pagingPayload(t, callback[0], false, limit)
+				if !strings.Contains(edited, pane) || strings.Contains(edited, "📂") || strings.Contains(edited, "[Agent]") {
+					t.Fatal("raw second page restored optional metadata or lost the route")
+				}
+				start = len(tg.Calls())
+				if got := notifyEvent("%1@/"+strings.Repeat("x", 4100), "probe", body); got != 0 || len(tg.Calls()) != start {
+					t.Fatalf("oversized route should fail before transport, got acknowledgement=%d", got)
+				}
+			}
+
+			start = len(tg.Calls())
+			if got := notifyEvent(target, "probe", "A later update."); got != laterID {
+				t.Fatalf("later acknowledgement = %d, want %d", got, laterID)
+			}
+			call = tg.Calls()[start:]
+			if len(call) != 1 || call[0].Method != send || !strings.Contains(pagingPayload(t, call[0], !tc.raw, limit), "A later update.") {
+				t.Fatal("same Bot did not deliver the later message")
+			}
+		})
+	}
+}
+
+func TestPagingIncidentStreamAndTool(t *testing.T) {
+	target := incidentPane(t, 39300)
+	rig := newHookRigAt(t, "cc", target)
+	rig.bs.ReactionTracker = stores.NewReactionTrackerStore()
+	handlers.RegisterCallbackHandlers(rig.bs)
+	pagingConfig(t, `{"richMaxRunes":1,"toolNotifyEnabled":true,"toolNotifyList":["Read"]}`)
+	const toolUseID = "paging-tool"
+	const promptID = "paging-prompt"
+	input := map[string]string{"file_path": "/tmp/paging-probe.txt"}
+	line, err := json.Marshal(map[string]interface{}{"type": "assistant", "message": map[string]interface{}{"id": "paging-assistant",
+		"content": []map[string]interface{}{{"type": "tool_use", "id": toolUseID, "name": "Read", "input": input}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(path, append(line, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rig.post("PreToolUse", map[string]interface{}{"prompt_id": promptID, "tool_name": "Read", "tool_use_id": toolUseID,
+		"transcript_path": path, "tool_input": input})
+	drain := func() {
+		rig.bs.SessionEvents.Dispatch(rigSession, "test:hooks-drained", func() error { return nil })
+		rig.bs.MessageQueue.Dispatch(rigSession, "test:messages-drained", func() error { return nil })
+	}
+	drain()
+	calls := rig.tg.Calls()
+	if len(calls) != 1 || calls[0].Method != "sendRichMessage" || !strings.Contains(pagingPayload(t, calls[0], true, 30000), "paging-probe.txt") {
+		t.Fatalf("tool notification was not delivered: %v", rig.tg.Methods())
+	}
+	const toolMessageID = pagingRecorderIDBase + 1
+	result := strings.Repeat("甲乙丙", 500)
+	pagingConfig(t, `{"richMaxRunes":650,"toolNotifyEnabled":true,"toolNotifyList":["Read"]}`)
+	rig.post("PostToolUse", map[string]interface{}{"prompt_id": promptID, "tool_name": "Read", "tool_use_id": toolUseID,
+		"transcript_path": path, "tool_response": result})
+	drain()
+	calls = rig.tg.Calls()
+	entry, ok := rig.bs.Pages.Get(1, toolMessageID)
+	if len(calls) != 2 || calls[1].Method != "editMessageText" || fmt.Sprint(calls[1].Params["message_id"]) != fmt.Sprint(toolMessageID) ||
+		!ok || len(entry.Chunks) < 2 || len(entry.Chunks) > 16 {
+		t.Fatalf("tool result did not replace the original acknowledged message: %v", rig.tg.Methods())
+	}
+	combined := strings.Join(entry.Chunks, "")
+	for _, part := range []string{"paging-probe.txt", "✅ Result:"} {
+		if strings.Count(combined, part) != 1 {
+			t.Fatalf("tool chunks lost or duplicated %q", part)
+		}
+	}
+	kept := strings.Map(func(r rune) rune {
+		if strings.ContainsRune("甲乙丙", r) {
+			return r
+		}
+		return -1
+	}, combined)
+	if kept != result {
+		t.Fatal("paged tool result changed")
+	}
+	pagingPayload(t, calls[1], true, 650)
+	pagingClick(t, rig.bs, calls[1], true, toolMessageID, 2)
+	callback := rig.tg.Calls()[len(calls):]
+	if len(callback) != 2 || callback[0].Method != "editMessageText" || callback[1].Method != "answerCallbackQuery" ||
+		fmt.Sprint(callback[0].Params["message_id"]) != fmt.Sprint(toolMessageID) || !strings.Contains(pagingPayload(t, callback[0], true, 650), "Read (2/") {
+		t.Fatal("tool second page did not use the original message ID and title")
+	}
+
+	pagingConfig(t, `{"richMaxRunes":1}`)
+	largeBody := strings.Repeat("甲乙丙", 10100)
+	meta := stores.StreamMeta{MessageID: "paging-stream", TmuxTarget: target, ChatID: 1, Project: "probe"}
+	rig.bs.Streams.AppendDelta(rigSession, meta, 0, largeBody, true)
+	start := len(rig.tg.Calls())
+	if !flushSession(rig.bs, rigSession, true, false, flushSync) {
+		t.Fatal("stream did not flush")
+	}
+	gotCalls := rig.tg.Calls()[start:]
+	if len(gotCalls) != 2 {
+		t.Fatalf("stream delivered %d requests, want 2", len(gotCalls))
+	}
+	entryStream := rig.bs.Streams.Session(rigSession).Msgs[meta.MessageID]
+	const firstStreamID = toolMessageID + 1 + 1 + 1 // Result edit, page edit, first stream send.
+	wantStreamIDs := []int{firstStreamID, firstStreamID + 1}
+	if !reflect.DeepEqual(entryStream.Msgs, wantStreamIDs) {
+		t.Fatalf("stream acknowledgements = %v, want %v", entryStream.Msgs, wantStreamIDs)
+	}
+	var delivered strings.Builder
+	for i, call := range gotCalls {
+		out := pagingPayload(t, call, true, 30000)
+		if call.Method != "sendRichMessage" || !strings.Contains(out, target) || !strings.Contains(out, fmt.Sprintf("(%d/2)", i+1)) {
+			t.Fatalf("stream chunk %d has incorrect route, order or method", i+1)
+		}
+		delivered.WriteString(strings.Map(func(r rune) rune {
+			if strings.ContainsRune("甲乙丙", r) {
+				return r
+			}
+			return -1
+		}, out))
+	}
+	if delivered.String() != largeBody {
+		t.Fatal("stream payloads changed or reordered the body")
+	}
+}

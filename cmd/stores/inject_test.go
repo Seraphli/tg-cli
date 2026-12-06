@@ -112,3 +112,25 @@ func TestPurgeMatching_EmptyMarkerIgnored(t *testing.T) {
 		t.Fatalf("expected item retained, got %d", iq.ItemCount(pane))
 	}
 }
+
+func TestInjectQueueRetainsMediaReceiptAcrossReload(t *testing.T) {
+	dir := t.TempDir()
+	target := "%1"
+	receipt := ReactionEntry{ChatID: -100123, MsgID: 42}
+	queue := NewInjectQueueStore(dir)
+	queue.Enqueue(target, InjectItem{Text: "with receipt", Paths: []string{"pair.jpg"}, Receipt: &receipt})
+	queue.Enqueue(target, InjectItem{Text: "older media", Paths: []string{"older.jpg"}})
+
+	restored := NewInjectQueueStore(dir)
+	restored.Load()
+	items := restored.Flush(target)
+	if len(items) != 2 {
+		t.Fatalf("expected two queued items, got %d", len(items))
+	}
+	if items[0].Receipt == nil || *items[0].Receipt != receipt {
+		t.Fatalf("original Telegram receipt was lost: %+v", items[0])
+	}
+	if items[1].Receipt != nil || items[1].Text != "older media" || items[1].Display() != "📎 older.jpg\nolder media" {
+		t.Fatalf("unexpected legacy media item: %+v", items[1])
+	}
+}

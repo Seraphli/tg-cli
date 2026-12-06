@@ -266,6 +266,18 @@ func NewIncomingLogPoller(inner tele.Poller) tele.Poller {
 	})
 }
 
+func injectAGYCompact(bs *types.BotState, c tele.Context, tmuxTarget, text string) error {
+	msg := c.Message()
+	receipt := stores.ReactionEntry{ChatID: msg.Chat.ID, MsgID: msg.ID}
+	receipt.Acknowledge(bs.Bot)
+	p := injectParams(bs)
+	p.Receipt = &receipt
+	if err := helpers.SafeInjectText(p, tmuxTarget, text); err != nil {
+		return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
+	}
+	return nil
+}
+
 // Register registers all Telegram bot handlers.
 func Register(bs *types.BotState) {
 	bot := bs.Bot
@@ -335,21 +347,24 @@ func Register(bs *types.BotState) {
 	for tgName, ccName := range ccCommandMap {
 		tg, cc := tgName, ccName
 		bot.Handle("/"+tg, func(c tele.Context) error {
+			text := "/" + cc
+			if payload := strings.TrimSpace(c.Message().Payload); payload != "" {
+				text += " " + payload
+			}
 			// Try reply path first when ReplyTo exists and contains target info
 			if c.Message().ReplyTo != nil {
 				target, err := resolveReplyTargetFromReply(bs, c.Message().ReplyTo)
 				if err == nil {
-					text := "/" + cc
-					if payload := strings.TrimSpace(c.Message().Payload); payload != "" {
-						text += " " + payload
-					}
 					tmuxStr := injector.FormatTarget(target)
+					if helpers.IsAGYCompactCommand(text) && helpers.IsAGYTarget(bs.SessionState, tmuxStr) {
+						return injectAGYCompact(bs, c, tmuxStr, text)
+					}
 					// Check for pending tool wait via PendingWait (target-based, snap.UUID path)
 					if pwSnap, hasPW := bs.PendingWait.FindByTmuxTarget(tmuxStr); hasPW {
 						switch pwSnap.ToolName {
 						default:
 							// Cancel perm via snapshot then delayed inject (any non-AskQ tool is a PermReq)
-							helpers.CancelPermBySnapshot(bot, bs.PendingWait, bs.PendingMsgStore, extractTarget, *pwSnap)
+							helpers.CancelPermBySnapshot(bs, extractTarget, *pwSnap)
 							go func() {
 								time.Sleep(3 * time.Second)
 								helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, text)
@@ -412,16 +427,15 @@ func Register(bs *types.BotState) {
 					}
 					return c.Reply("❌ tmux session not found.")
 				}
-				text := "/" + cc
-				if payload := strings.TrimSpace(c.Message().Payload); payload != "" {
-					text += " " + payload
+				if helpers.IsAGYCompactCommand(text) && helpers.IsAGYTarget(bs.SessionState, tmuxStr) {
+					return injectAGYCompact(bs, c, tmuxStr, text)
 				}
 				// Check for pending tool wait via PendingWait (target-based, snap.UUID path)
 				if pwSnap, hasPW := bs.PendingWait.FindByTmuxTarget(tmuxStr); hasPW {
 					switch pwSnap.ToolName {
 					default:
 						// Cancel perm via snapshot then delayed inject (any non-AskQ tool is a PermReq)
-						helpers.CancelPermBySnapshot(bot, bs.PendingWait, bs.PendingMsgStore, extractTarget, *pwSnap)
+						helpers.CancelPermBySnapshot(bs, extractTarget, *pwSnap)
 						go func() {
 							time.Sleep(3 * time.Second)
 							helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, text)
@@ -482,7 +496,14 @@ func Register(bs *types.BotState) {
 			return c.Reply(msg)
 		}
 		// With payload: inject /resume <payload> directly
+		agy := helpers.DetectBackend(tmuxStr) == "agy"
 		if payload != "" {
+			if agy {
+				if err := helpers.RestartAGY(bs.SessionState, target, payload); err != nil {
+					return c.Reply("❌ " + err.Error())
+				}
+				return c.Reply("✅ Antigravity conversation resumed.")
+			}
 			if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, "/resume "+payload); err != nil {
 				return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
 			}
@@ -511,7 +532,9 @@ func Register(bs *types.BotState) {
 		currentSID, _ := bs.SessionState.FindByTarget(tmuxStr)
 		var sessions []helpers.SessionListEntry
 		var err error
-		if info != nil && info.ProjectDir != "" {
+		if agy {
+			sessions, err = helpers.ListAGYConversations(8, currentSID)
+		} else if info != nil && info.ProjectDir != "" {
 			sessions, err = helpers.ListProjectSessionsByDir(info.ProjectDir, 8, currentSID)
 		} else {
 			sessions, err = helpers.ListProjectSessions(cwd, 8, currentSID)
@@ -542,6 +565,7 @@ func Register(bs *types.BotState) {
 	})
 
 	bot.Handle("/rewind", func(c tele.Context) error { return handleRewindCommand(bs, c) })
+	bot.Handle("/bot_history", func(c tele.Context) error { return handleAGYHistoryCommand(bs, c) })
 
 	bot.Handle("/start", func(c tele.Context) error {
 		kb := &tele.ReplyMarkup{}
@@ -567,6 +591,7 @@ func Register(bs *types.BotState) {
 		}
 		chatID := c.Chat().ID
 		topicID := c.Message().ThreadID
+		helpers.DiscoverAGYSessions(bs.SessionState)
 
 		// Mode 1: /bot_bind <name> — bind by name
 		name := strings.TrimSpace(c.Message().Payload)
@@ -582,7 +607,7 @@ func Register(bs *types.BotState) {
 				topicStr = fmt.Sprintf(", topic=%d", topicID)
 			}
 			logger.Info(fmt.Sprintf("Route bound: name=%s → chat=%d topic=%d by user=%s", name, chatID, topicID, userID))
-			return c.Reply(fmt.Sprintf("✅ Bound to this chat.\n🏷 %s → %d%s", name, chatID, topicStr))
+			return replyCommandResult(c, fmt.Sprintf("✅ Bound to this chat.\n🏷 %s → %d%s", name, chatID, topicStr))
 		}
 
 		// Mode 2: reply to notification — bind session from replied message
@@ -615,7 +640,7 @@ func Register(bs *types.BotState) {
 				topicStr = fmt.Sprintf(", topic=%d", topicID)
 			}
 			logger.Info(fmt.Sprintf("Route bound: key=%s → chat=%d topic=%d by user=%s", key, chatID, topicID, userID))
-			return c.Reply(fmt.Sprintf("✅ Bound to this chat.\n🏷 %s → %d%s", keyLabel, chatID, topicStr))
+			return replyCommandResult(c, fmt.Sprintf("✅ Bound to this chat.\n🏷 %s → %d%s", keyLabel, chatID, topicStr))
 		}
 
 		// Mode 3: no args, no reply — show session list buttons
@@ -767,6 +792,7 @@ func Register(bs *types.BotState) {
 		if name == "" {
 			return c.Reply("❌ Usage: /bot_name <name>")
 		}
+		helpers.DiscoverAGYSessions(bs.SessionState)
 		// Resolve session: from replied message or single active session
 		var sessionID string
 		if c.Message().ReplyTo != nil && !isTopicRootReply(c.Message()) {

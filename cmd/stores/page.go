@@ -3,6 +3,7 @@ package stores
 import (
 	"sync"
 
+	"github.com/Seraphli/tg-cli/internal/notify"
 	tele "gopkg.in/telebot.v3"
 )
 
@@ -54,10 +55,13 @@ type PageEntry struct {
 	Project           string
 	CWD               string
 	TmuxTarget        string
-	PermRows          []tele.Row // non-nil for permission messages
+	PermRows          []tele.Row // extra keyboard rows, including permission controls
 	RawMode           bool       // true = plain text, no HTML parse mode
 	Rich              bool       // true = message was sent as rich (Bot API 10.1), false = legacy HTML
 	ChatID            int64
+	TopicID           int
+	SessionID         string
+	ToolName          string
 	CLICommand        string
 	AgentName         string
 	Backend           string
@@ -77,45 +81,115 @@ type PageEntry struct {
 	CollapsedText  string // pane capture: the text shown while collapsed (header and last lines, HTML-escaped); "" = the first line of Header
 }
 
-// PageCacheStore stores paginated message entries indexed by Telegram message ID.
+// IsPermissionPage identifies the shared approval card among paginated messages.
+func (e *PageEntry) IsPermissionPage() bool {
+	return e.Event == "PermissionRequest"
+}
+
+// MatchesPermissionPage checks the coordinates that own an approval card.
+func (e *PageEntry) MatchesPermissionPage(chatID int64, topicID int, sessionID string) bool {
+	return e.IsPermissionPage() && e.ChatID == chatID && e.TopicID == topicID && e.SessionID == sessionID
+}
+
+// NewNotificationPageEntry preserves the metadata selected for the initial render.
+func NewNotificationPageEntry(data notify.NotificationData, chunks []string, rich bool) *PageEntry {
+	return &PageEntry{
+		Chunks: chunks, Event: data.Event, Project: data.Project, CWD: data.CWD,
+		TmuxTarget: data.TmuxTarget, Rich: rich, RawMode: !rich,
+		ToolName: data.ToolName, CLICommand: data.CLICommand, AgentName: data.AgentName, Backend: data.Backend,
+		ContextUsedPct: data.ContextUsedPct, ContextUsedTokens: data.ContextUsedTokens,
+		ContextWindowSize: data.ContextWindowSize,
+	}
+}
+
+type pageKey struct {
+	chatID int64
+	msgID  int
+}
+
+// PageCacheStore stores paginated message entries indexed by Telegram chat and message ID.
 type PageCacheStore struct {
 	mu       sync.RWMutex
-	entries  map[int]*PageEntry
-	sessions map[string][]int // sessionID → []messageID
+	entries  map[pageKey]*PageEntry
+	sessions map[string][]pageKey
 }
 
 // NewPageCacheStore creates an empty PageCacheStore.
 func NewPageCacheStore() *PageCacheStore {
 	return &PageCacheStore{
-		entries:  make(map[int]*PageEntry),
-		sessions: make(map[string][]int),
+		entries:  make(map[pageKey]*PageEntry),
+		sessions: make(map[string][]pageKey),
 	}
 }
 
-// Store saves an entry for the given message ID and optional session ID.
-func (pc *PageCacheStore) Store(msgID int, sessionID string, entry *PageEntry) {
+// Store publishes a snapshot for the given chat and message ID and optional session ID.
+// Callers must leave rows and chunks immutable.
+func (pc *PageCacheStore) Store(chatID int64, msgID int, sessionID string, entry *PageEntry) {
+	if chatID == 0 || msgID == 0 {
+		return
+	}
+	key := pageKey{chatID: chatID, msgID: msgID}
+	snapshot := *entry
+	snapshot.ChatID = chatID
+	if sessionID != "" {
+		snapshot.SessionID = sessionID
+	}
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	pc.entries[msgID] = entry
+	pc.entries[key] = &snapshot
 	if sessionID != "" {
-		pc.sessions[sessionID] = append(pc.sessions[sessionID], msgID)
+		pc.sessions[sessionID] = append(pc.sessions[sessionID], key)
 	}
 }
 
-// Get retrieves the entry for a message ID.
-func (pc *PageCacheStore) Get(msgID int) (*PageEntry, bool) {
+// Get retrieves the entry for a chat and message ID.
+func (pc *PageCacheStore) Get(chatID int64, msgID int) (*PageEntry, bool) {
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
-	e, ok := pc.entries[msgID]
+	e, ok := pc.entries[pageKey{chatID: chatID, msgID: msgID}]
 	return e, ok
+}
+
+// FindUniqueMessage returns an entry for a legacy message-only lookup, or reports ambiguity.
+func (pc *PageCacheStore) FindUniqueMessage(msgID int) (entry *PageEntry, ambiguous bool) {
+	pc.mu.RLock()
+	defer pc.mu.RUnlock()
+	for key, candidate := range pc.entries {
+		if key.msgID != msgID {
+			continue
+		}
+		if entry != nil {
+			return nil, true
+		}
+		entry = candidate
+	}
+	return entry, false
+}
+
+// UpdatePermissionPage publishes a copy when the approval page still occupies the cache slot.
+// Callers must leave existing rows and chunks immutable.
+func (pc *PageCacheStore) UpdatePermissionPage(chatID int64, msgID int, previous *PageEntry, page int, rows []tele.Row) bool {
+	key := pageKey{chatID: chatID, msgID: msgID}
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if previous == nil || pc.entries[key] != previous {
+		return false
+	}
+	next := *previous
+	next.CurrentPage = page
+	next.PermRows = rows
+	pc.entries[key] = &next
+	return true
 }
 
 // CleanupSession removes all entries associated with a session ID.
 func (pc *PageCacheStore) CleanupSession(sessionID string) {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	for _, msgID := range pc.sessions[sessionID] {
-		delete(pc.entries, msgID)
+	for _, key := range pc.sessions[sessionID] {
+		if entry := pc.entries[key]; entry != nil && entry.SessionID == sessionID {
+			delete(pc.entries, key)
+		}
 	}
 	delete(pc.sessions, sessionID)
 }

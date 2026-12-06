@@ -239,3 +239,13 @@ func TestBuildMailboxChunks_StatusInLastChunk(t *testing.T) {
 		t.Errorf("first chunk header contains status — should only appear in last chunk body tail")
 	}
 }
+
+func TestPagingMailboxBudget(t *testing.T) {
+	t.Cleanup(setTestConfigDir(t, t.TempDir()))
+	body := strings.Repeat("邮", 1200)
+	pagingConfig(t, `{"richMaxRunes":500}`)
+	chunks := buildMailboxChunks("📥 Mail Received", "sender", "recipient", "now", "1", "subject", body, "")
+	if len(chunks) != 1 || !strings.Contains(chunks[0], body) || !strings.Contains(chunks[0], "subject") {
+		t.Fatal("mailbox did not fall back to the default body budget")
+	}
+}

@@ -3,7 +3,47 @@ package helpers
 import (
 	"strings"
 	"testing"
+
+	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
+	tele "gopkg.in/telebot.v3"
 )
+
+func TestSendPagedForwardStoresRecipient(t *testing.T) {
+	const msgID = 42
+	useTempConfig(t)
+	if err := config.SaveAppConfig(config.AppConfig{PaginationMaxRunes: 4000}); err != nil {
+		t.Fatal(err)
+	}
+	server := tgfake.New(t)
+	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
+		return tgfake.Reply{Result: map[string]interface{}{"message_id": msgID}}
+	})
+	bot := server.Bot(t)
+	pages := stores.NewPageCacheStore()
+	singleChat := &tele.Chat{ID: -1001234567890}
+	multiChat := &tele.Chat{ID: -1009876543210}
+	for _, tc := range []struct {
+		chat      *tele.Chat
+		body      string
+		multiPage bool
+	}{
+		{singleChat, "one page", false},
+		{multiChat, strings.Repeat("many pages\n", 2000), true},
+	} {
+		if err := SendPagedForward(bot, tc.chat, "header\n", tc.body, pages, "forward-session"); err != nil {
+			t.Fatal(err)
+		}
+		entry, ok := pages.Get(tc.chat.ID, msgID)
+		if !ok || entry.ChatID != tc.chat.ID || (len(entry.Chunks) > 1) != tc.multiPage {
+			t.Fatalf("unexpected forward snapshot for chat %d: %+v", tc.chat.ID, entry)
+		}
+	}
+	if entry, _ := pages.Get(singleChat.ID, msgID); entry.Chunks[0] != "one page" {
+		t.Fatalf("second chat replaced the single-page forward: %+v", entry)
+	}
+}
 
 // linesInBlock returns the physical lines that sit strictly between the begin and end delimiters.
 func linesInBlock(out, begin, end string) []string {

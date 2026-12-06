@@ -1250,18 +1250,44 @@ type HeaderInfo struct {
 	SendKind          string // f29 G: SessionSend type ("normal"/"no-header") → the 🏷 details line; "" omits it
 }
 
+// escapeHeaderField renders a single line and truncates only between escaped characters.
+func escapeHeaderField(value string, limit int) string {
+	var out strings.Builder
+	remaining := limit
+	lastBoundary := 0
+	for _, char := range value {
+		escaped := string(char)
+		switch char {
+		case '\r', '\n':
+			escaped = " "
+		case '&', '<', '>':
+			escaped = markdown.EscapeHTML(escaped)
+		}
+		width := utf8.RuneCountInString(escaped)
+		if width > remaining {
+			return out.String()[:lastBoundary] + "…"
+		}
+		out.WriteString(escaped)
+		remaining -= width
+		if remaining > 0 {
+			lastBoundary = out.Len()
+		}
+	}
+	return out.String()
+}
+
 // buildHeader generates the common header lines for notifications.
 func buildHeader(firstLine string, h HeaderInfo) []string {
 	lines := []string{firstLine}
 	// f29: the 📂 folder line is now conditional (was unconditional) — an event with no project/CWD
 	// (SessionSend, a CWD-less Cron) no longer renders an empty "📂 " line.
 	if pd := projectDisplay(h.Project, h.CWD); pd != "" {
-		lines = append(lines, "📂 "+markdown.EscapeHTML(pd))
+		lines = append(lines, "📂 "+escapeHeaderField(pd, 320))
 	}
 	// f29: the sender identity renders as a 👤 line inside the metadata/details block (boss: sender in the
 	// collapsible block, not appended to the visible status line).
 	if h.SendFrom != "" {
-		lines = append(lines, "👤 "+markdown.EscapeHTML(h.SendFrom))
+		lines = append(lines, "👤 "+escapeHeaderField(h.SendFrom, 128))
 	}
 	// f29 G: the SessionSend type (normal / no-header) renders as a 🏷 line, after the 👤 sender and before
 	// the 📟 pane line. Only SessionSend populates SendKind, so no other event emits this line.
@@ -1272,7 +1298,7 @@ func buildHeader(firstLine string, h HeaderInfo) []string {
 		lines = append(lines, "📟 "+markdown.EscapeHTML(FormatPaneID(h.TmuxTarget)))
 	}
 	if h.CLICommand != "" {
-		lines = append(lines, "🖥 "+markdown.EscapeHTML(h.CLICommand))
+		lines = append(lines, "🖥 "+escapeHeaderField(h.CLICommand, 256))
 	}
 	if h.ContextUsedPct >= 0 {
 		used := float64(h.ContextUsedTokens)
@@ -1320,7 +1346,7 @@ func BuildNotificationText(data NotificationData) string {
 		status = "Tool Done"
 	case data.Event == "ToolUse":
 		emoji = "🔧"
-		status = data.ToolName
+		status = escapeHeaderField(data.ToolName, 128)
 		if status == "" {
 			status = "Tool Call"
 		}
@@ -1401,7 +1427,7 @@ func BuildNotificationText(data NotificationData) string {
 	}
 	var statusLine string
 	if data.AgentName != "" {
-		statusLine = emoji + " [" + markdown.EscapeHTML(data.AgentName) + "] " + status
+		statusLine = emoji + " [" + escapeHeaderField(data.AgentName, 128) + "] " + status
 	} else {
 		statusLine = emoji + " " + status
 	}
@@ -1423,21 +1449,50 @@ func BuildNotificationText(data NotificationData) string {
 func HeaderLen(data NotificationData) int {
 	d := data
 	d.Body = ""
-	return len([]rune(BuildNotificationText(d)))
+	return utf8.RuneCountInString(BuildNotificationText(d))
+}
+
+// NotificationBodyBudget reserves room for pagination and transport formatting.
+// It removes optional metadata from the caller's render snapshot only if the transport default is still too small.
+func NotificationBodyBudget(data *NotificationData, configured int, rich bool) int {
+	const margin = 100
+	const minBody = 64
+	defaultLimit, transportLimit := 4000, 4096
+	if rich {
+		defaultLimit, transportLimit = 30000, 32768
+	}
+	limit := min(configured, transportLimit)
+	budget := limit - HeaderLen(*data) - margin
+	if limit > 0 && budget >= minBody {
+		return budget
+	}
+	budget = defaultLimit - HeaderLen(*data) - margin
+	if budget >= minBody {
+		return budget
+	}
+	data.Project, data.CWD, data.CLICommand = "", "", ""
+	data.AgentName, data.ToolName, data.SendFrom = "", "", ""
+	data.ContextUsedPct = -1
+	data.ContextUsedTokens, data.ContextWindowSize = 0, 0
+	budget = defaultLimit - HeaderLen(*data) - margin
+	if budget < minBody {
+		return 0
+	}
+	return budget
 }
 
 func BuildPermissionText(data PermissionData) string {
 	firstLine := "🔐 Permission Request"
 	if data.AgentName != "" {
-		firstLine = "🔐 [" + markdown.EscapeHTML(data.AgentName) + "] Permission Request"
+		firstLine = "🔐 [" + escapeHeaderField(data.AgentName, 128) + "] Permission Request"
 	}
 	lines := buildHeader(firstLine, HeaderInfo{
 		Project: data.Project, CWD: data.CWD, TmuxTarget: data.TmuxTarget,
 		CLICommand: data.CLICommand, ContextUsedPct: -1,
 	})
-	lines = append(lines, "", "🔧 Tool: "+markdown.EscapeHTML(data.ToolName))
+	lines = append(lines, "", "🔧 Tool: "+escapeHeaderField(data.ToolName, 128))
 	// Show key fields from tool_input
-	for _, key := range []string{"command", "description", "file_path", "old_string", "new_string", "replace_all", "url", "query", "pattern", "prompt"} {
+	for _, key := range []string{"command", "description", "file_path", "old_string", "new_string", "replace_all", "url", "query", "pattern", "prompt", "BypassSandbox"} {
 		if v, ok := data.ToolInput[key]; ok {
 			s := fmt.Sprintf("%v", v)
 			if key == "old_string" || key == "new_string" {
@@ -1888,7 +1943,7 @@ func BuildToolResultText(toolName string, toolResponse json.RawMessage) string {
 func BuildQuestionText(data QuestionData) string {
 	firstLine := "❓ Question"
 	if data.AgentName != "" {
-		firstLine = "❓ [" + markdown.EscapeHTML(data.AgentName) + "] Question"
+		firstLine = "❓ [" + escapeHeaderField(data.AgentName, 128) + "] Question"
 	}
 	lines := buildHeader(firstLine, HeaderInfo{
 		Project: data.Project, CWD: data.CWD, TmuxTarget: data.TmuxTarget,

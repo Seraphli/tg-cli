@@ -22,6 +22,14 @@ func parseChatID(s string) int64 {
 	return id
 }
 
+// MessageChatID prefers the message's chat over the original recipient.
+func MessageChatID(msg *tele.Message, recipient tele.Recipient) int64 {
+	if msg != nil && msg.Chat != nil && msg.Chat.ID != 0 {
+		return msg.Chat.ID
+	}
+	return parseChatID(recipient.Recipient())
+}
+
 // Archive is the process-wide SQLite message archive, set at bot startup (nil when disabled or on a
 // load error). All Archive methods are nil-safe, so the send paths need only this single indirection.
 var Archive *archive.Archive
@@ -88,6 +96,16 @@ func encodeInlineButtons(markup *tele.ReplyMarkup) {
 			}
 		}
 	}
+}
+
+func encodedInlineMarkup(markup *tele.ReplyMarkup) *tele.ReplyMarkup {
+	copyMarkup := *markup
+	copyMarkup.InlineKeyboard = make([][]tele.InlineButton, len(markup.InlineKeyboard))
+	for i, row := range markup.InlineKeyboard {
+		copyMarkup.InlineKeyboard[i] = append([]tele.InlineButton(nil), row...)
+	}
+	encodeInlineButtons(&copyMarkup)
+	return &copyMarkup
 }
 
 // decodeRichResponse decodes a bot.Raw response into a *tele.Message.
@@ -305,8 +323,7 @@ func RetrySendRich(b *tele.Bot, chat tele.Recipient, html string, o RichSendOpts
 		payload["message_thread_id"] = o.TopicID
 	}
 	if o.Markup != nil {
-		encodeInlineButtons(o.Markup)
-		payload["reply_markup"] = o.Markup
+		payload["reply_markup"] = encodedInlineMarkup(o.Markup)
 	}
 	attempt := 0
 	for {
@@ -368,12 +385,9 @@ func RetrySendRich(b *tele.Bot, chat tele.Recipient, html string, o RichSendOpts
 			}
 			logger.Warn(fmt.Sprintf("RICH_FALLBACK method=sendRichMessage chat=%s err=%v", chat.Recipient(), err))
 			// Thread the reserved id (M1): the legacy fallback completes ID A, not a new ID B.
-			legacyOpts := []interface{}{tele.ModeHTML}
-			if o.TopicID > 0 {
-				// telebot's *SendOptions REPLACES the options built so far (options.go:106-107), so the parse mode travels inside it.
-				legacyOpts = []interface{}{&tele.SendOptions{ParseMode: tele.ModeHTML, ThreadID: o.TopicID}}
-			}
-			return sendReserved(b, chat, legacyHTML, reservedID, false, legacyOpts...)
+			return sendReserved(b, chat, legacyHTML, reservedID, false, &tele.SendOptions{
+				ParseMode: tele.ModeHTML, ThreadID: o.TopicID, ReplyMarkup: o.Markup,
+			})
 		}
 		// Fix 21: business errors (4xx) fail immediately; network/transient errors retry indefinitely.
 		if IsNonRetryable(err) {
@@ -412,8 +426,7 @@ func RetryEditRich(b *tele.Bot, msg tele.Editable, html string, o RichSendOpts) 
 		"rich_message": buildRichMessage(html, o.SkipEntityDetection),
 	}
 	if o.Markup != nil {
-		encodeInlineButtons(o.Markup)
-		payload["reply_markup"] = o.Markup
+		payload["reply_markup"] = encodedInlineMarkup(o.Markup)
 	}
 	attempt := 0
 	for {
@@ -455,6 +468,9 @@ func RetryEditRich(b *tele.Bot, msg tele.Editable, html string, o RichSendOpts) 
 				legacyHTML = originalHTML // E1b: pre-transform html (no <details>/<br>), not the rich-mutated html
 			}
 			logger.Warn(fmt.Sprintf("RICH_FALLBACK method=editMessageText chat=%v err=%v", chatID, err))
+			if o.Markup != nil {
+				return RetryEdit(b, msg, legacyHTML, o.Markup, tele.ModeHTML)
+			}
 			return RetryEdit(b, msg, legacyHTML, tele.ModeHTML)
 		}
 		// Fix 21: business errors (4xx) fail immediately; network/transient errors retry indefinitely.
@@ -480,7 +496,7 @@ func RetryFreezeEditRich(b *tele.Bot, msg tele.Editable, html string, markup *te
 	if html == "" {
 		return RetryEdit(b, msg, markup)
 	}
-	return RetryEditRich(b, msg, html, RichSendOpts{Markup: markup})
+	return RetryEditRich(b, msg, html, RichSendOpts{Markup: markup, SkipEntityDetection: true, LegacyHTML: html})
 }
 
 // RetrySend sends a Telegram message with retries.

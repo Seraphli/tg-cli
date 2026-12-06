@@ -1,18 +1,63 @@
 package cmd
 
 import (
+	"bytes"
+	"context"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/spf13/cobra"
 )
 
-var StatuslineCmd = &cobra.Command{
-	Use:   "statusline",
-	Short: "Claude Code statusline script — saves context window data",
-	RunE:  runStatusline,
+const (
+	agyTitleGroupPattern = `tg-cli-[a-f0-9]{16}`
+	agyTitleHexPattern   = `(?:[a-f0-9]{2})*`
+)
+
+var (
+	agyTitleGroup = regexp.MustCompile(`^` + agyTitleGroupPattern + `$`)
+	agyTitleHex   = regexp.MustCompile(`^` + agyTitleHexPattern + `$`)
+	agyTitleState = regexp.MustCompile(`^[a-z_]+$`)
+)
+
+var StatuslineCmd = newStatuslineCommand()
+
+func newStatuslineCommand() *cobra.Command {
+	var backend string
+	command := &cobra.Command{
+		Use:   "statusline",
+		Short: "Process a Claude Code or Antigravity statusline",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			switch backend {
+			case "cc":
+				return runStatusline(cmd, args)
+			case "agy":
+				return runAGYStatusline(cmd, args)
+			default:
+				return fmt.Errorf("unknown statusline backend %q (expected cc or agy)", backend)
+			}
+		},
+	}
+	command.Flags().StringVar(&backend, "backend", "cc", "Statusline backend (cc or agy)")
+	return command
+}
+
+// NormalizeStatuslineArgs accepts the exact callback cached by older AGY processes.
+func NormalizeStatuslineArgs(args []string) []string {
+	if len(args) == 4 && args[0] == "agy-title" && args[1] == "--" &&
+		agyTitleGroup.MatchString(args[2]) && agyTitleHex.MatchString(args[3]) {
+		return []string{"statusline", "--backend", "agy", "--", args[2], args[3]}
+	}
+	return args
 }
 
 func runStatusline(cmd *cobra.Command, args []string) error {
@@ -55,4 +100,43 @@ func runStatusline(cmd *cobra.Command, args []string) error {
 	}
 	out, _ := json.Marshal(saveData)
 	return os.WriteFile(filepath.Join(dir, payload.SessionID+".json"), out, 0644)
+}
+
+func runAGYStatusline(cmd *cobra.Command, args []string) error {
+	if err := cobra.ExactArgs(2)(cmd, args); err != nil {
+		return err
+	}
+	if !agyTitleGroup.MatchString(args[0]) || !agyTitleHex.MatchString(args[1]) {
+		return fmt.Errorf("invalid AGY statusline installation or original command")
+	}
+	data, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 1<<20))
+	if err != nil {
+		return err
+	}
+	var state struct {
+		State string `json:"agent_state"`
+		ID    string `json:"conversation_id"`
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return err
+	}
+	prior, _ := hex.DecodeString(args[1])
+	title := "Antigravity"
+	if len(prior) != 0 {
+		ctx, cancel := context.WithTimeout(cmd.Context(), time.Second)
+		defer cancel()
+		process := exec.CommandContext(ctx, "sh", "-c", string(prior))
+		process.Stdin = bytes.NewReader(data)
+		if out, err := process.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
+			title = strings.Join(strings.Fields(string(out)), " ")
+		}
+	}
+	if !helpers.ValidAGYID(state.ID) {
+		state.ID = ""
+	}
+	if !agyTitleState.MatchString(state.State) {
+		state.State = "unknown"
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "%s [tg-cli-agy:%s:%s]\n", title, state.State, state.ID)
+	return nil
 }
