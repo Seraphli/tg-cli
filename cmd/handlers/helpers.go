@@ -255,15 +255,17 @@ func handleEscapeCommand(c tele.Context, target injector.TmuxTarget) error {
 	return replyCommandResult(c, "⏹ Escape sent")
 }
 
+// interruptSession is shared by /t, /stop and the Working message's button.
+func interruptSession(bs *types.BotState, target injector.TmuxTarget, owner ...helpers.InterruptOwner) (bool, error) {
+	if helpers.IsAGYTarget(bs.SessionState, injector.FormatTarget(target)) {
+		return hooks.InterruptAGY(bs, target, owner...)
+	}
+	return helpers.InterruptIfBusy(bs, extractTarget, target, owner...)
+}
+
 // handleInterruptCommand handles /t and /stop: Escape only while the agent is busy or a dialog is pending.
 func handleInterruptCommand(bs *types.BotState, c tele.Context, target injector.TmuxTarget) error {
-	var sent bool
-	var err error
-	if helpers.IsAGYTarget(bs.SessionState, injector.FormatTarget(target)) {
-		sent, err = hooks.InterruptAGY(bs, target)
-	} else {
-		sent, err = helpers.InterruptIfBusy(bs, extractTarget, target)
-	}
+	sent, err := interruptSession(bs, target)
 	if err != nil {
 		return c.Reply(fmt.Sprintf("❌ Escape failed: %v", err))
 	}

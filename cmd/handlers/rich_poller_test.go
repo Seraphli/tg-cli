@@ -69,6 +69,7 @@ func nextUpdate(t *testing.T, dest chan tele.Update) tele.Update {
 // update after it with the next getUpdates (offset = the update id + 1).
 func TestRichReply_GroupReachesSession(t *testing.T) {
 	e := newTopicRootEnv(t)
+	e.bs.SessionState.SetBackend("sess-troot", "cc")
 	const text = "richreply-1"
 	const quote = "> R-c probe: please reply to this message"
 	raw, err := os.ReadFile("testdata/rich_reply_update.json")

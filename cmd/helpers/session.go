@@ -276,12 +276,15 @@ func CancelAskBySnapshot(bot *tele.Bot, pendingWait *stores.PendingWaitStore, pe
 // longer exists is an error. An unresolved permission or AskUserQuestion dialog on the target counts as busy and is
 // dismissed through CancelPermBySnapshot or CancelAskBySnapshot (Escape, entry resolved, buttons frozen); otherwise
 // the live pane decides (LiveBusyState) and an idle pane gets nothing.
-func InterruptIfBusy(bs *types.BotState, extractTarget func(string) string, target injector.TmuxTarget) (bool, error) {
+func InterruptIfBusy(bs *types.BotState, extractTarget func(string) string, target injector.TmuxTarget, owner ...InterruptOwner) (bool, error) {
 	if !injector.SessionExists(target) {
 		return false, fmt.Errorf("tmux pane %s no longer exists", target.PaneID)
 	}
 	tmuxTarget := injector.FormatTarget(target)
 	if snap, ok := bs.PendingWait.FindByTmuxTarget(tmuxTarget); ok {
+		if len(owner) > 0 && (!owner[0].StillOwner() || (snap.SessionID != "" && snap.SessionID != owner[0].SessionID)) {
+			return false, ErrInterruptOwnerExpired
+		}
 		if snap.ToolName == "AskUserQuestion" {
 			CancelAskBySnapshot(bs.Bot, bs.PendingWait, bs.PendingMsgStore, extractTarget, *snap)
 		} else {
@@ -289,10 +292,23 @@ func InterruptIfBusy(bs *types.BotState, extractTarget func(string) string, targ
 		}
 		return true, nil
 	}
-	if state, _ := LiveBusyState(bs.HookRunning, tmuxTarget); state == stores.BusyIdle {
-		return false, nil
+	sent := false
+	escapeIfBusy := func() error {
+		if len(owner) > 0 && !owner[0].StillOwner() {
+			return ErrInterruptOwnerExpired
+		}
+		if state, _ := LiveBusyState(bs.HookRunning, tmuxTarget); state == stores.BusyIdle {
+			return nil
+		}
+		sent = true
+		return injector.SendKeys(target, "Escape")
 	}
-	return true, injector.SendKeys(target, "Escape")
+	if len(owner) == 0 {
+		err := escapeIfBusy()
+		return sent, err
+	}
+	err := injector.WithInjectLock(target, escapeIfBusy)
+	return sent, err
 }
 
 // DoCancelPerm cancels a CC PermissionRequest selected by its Telegram coordinates.

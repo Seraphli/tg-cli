@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,7 +15,191 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
+	tele "gopkg.in/telebot.v3"
 )
+
+// newBusyButtonRig isolates the route and state reader; Telegram requests are recorded by tgfake.
+func newBusyButtonRig(t *testing.T) (*BotState, *tgfake.Server, *stores.BusyState) {
+	t.Helper()
+	t.Cleanup(setTestConfigDir(t, t.TempDir()))
+	if err := config.SaveAppConfig(config.AppConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{"owner": {ChatID: -1002, TopicID: 7}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveCredentials(config.Credentials{PairingAllow: config.PairingAllow{DefaultChatID: "5001"}}); err != nil {
+		t.Fatal(err)
+	}
+	state := stores.BusyWorking
+	origLive, origFloat, origFlood := liveBusyState, helpers.FloatMarker, helpers.FloodBackoff
+	liveBusyState = func(*stores.HookRunningStateStore, string) (stores.BusyState, string) { return state, "20s" }
+	helpers.FloatMarker, helpers.FloodBackoff = helpers.NewFloatMarkerStore(), nil
+	t.Cleanup(func() { liveBusyState, helpers.FloatMarker, helpers.FloodBackoff = origLive, origFloat, origFlood })
+	s := tgfake.New(t)
+	scriptBusyMessageIDs(s, -1002)
+	bs := &BotState{Bot: s.Bot(t), SessionState: stores.NewSessionStateStore(t.TempDir()),
+		HookRunning: stores.NewHookRunningStateStore(), BusyStatus: stores.NewBusyStatusStore(t.TempDir())}
+	bs.SessionState.Add("owner-session", "%1@/tmp/tg-cli-test-none", "/work", "")
+	bs.SessionState.SetName("owner-session", "owner")
+	return bs, s, &state
+}
+
+func scriptBusyMessageIDs(s *tgfake.Server, chatID int64) {
+	var ids atomic.Int64
+	ids.Store(9000)
+	s.On("sendMessage", func(map[string]interface{}) tgfake.Reply {
+		return tgfake.Reply{Result: map[string]interface{}{"message_id": ids.Add(1), "chat": map[string]interface{}{"id": chatID}}}
+	})
+}
+
+func waitBusyButtonAction(t *testing.T, bs *BotState, chatID int64, topicID int, ready func() bool) {
+	t.Helper()
+	key := routeKey(chatID, topicID)
+	waitUntil(t, 2*time.Second, func() bool {
+		if !ready() || !bs.BusyStatus.TryBeginAction(key) {
+			return false
+		}
+		bs.BusyStatus.EndAction(key)
+		return true
+	})
+}
+
+func assertBusyButton(t *testing.T, call tgfake.Call) {
+	t.Helper()
+	raw, _ := call.Params["reply_markup"].(string)
+	var kb tele.ReplyMarkup
+	if err := json.Unmarshal([]byte(raw), &kb); err != nil {
+		t.Fatalf("%s reply_markup %q: %v", call.Method, raw, err)
+	}
+	if len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 1 {
+		t.Fatalf("%s keyboard = %+v, want one interrupt button", call.Method, kb)
+	}
+	button := kb.InlineKeyboard[0][0]
+	if button.Text != "⏹ Interrupt" || button.Data != "\fbusy_interrupt" {
+		t.Errorf("%s button = %+v", call.Method, button)
+	}
+}
+
+func assertBusyButtonRequests(t *testing.T, s *tgfake.Server) {
+	t.Helper()
+	for _, call := range s.Calls() {
+		if call.Method != "sendMessage" && call.Method != "editMessageText" {
+			continue
+		}
+		assertBusyButton(t, call)
+		if fmt.Sprint(call.Params["chat_id"]) != "-1002" {
+			t.Errorf("%s chat = %v, want -1002", call.Method, call.Params["chat_id"])
+		}
+		if call.Method == "sendMessage" && fmt.Sprint(call.Params["message_thread_id"]) != "7" {
+			t.Errorf("send topic = %v, want 7", call.Params["message_thread_id"])
+		}
+	}
+}
+
+func assertBusyButtonRefloat(t *testing.T, bs *BotState, s *tgfake.Server, entry stores.BusyStatusEntry, textPrefix string) int {
+	t.Helper()
+	priorCalls := len(s.Calls())
+	entry.LastFloatAt = time.Now().Add(-3 * time.Second)
+	bs.BusyStatus.Update(entry)
+	helpers.FloatMarker.Mark(entry.ChatID, entry.TopicID, time.Now())
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, entry.ChatID, entry.TopicID, func() bool {
+		current, _ := bs.BusyStatus.Get(entry.ChatID, entry.TopicID)
+		return current.MsgID != 0 && current.MsgID != entry.MsgID
+	})
+	current, _ := bs.BusyStatus.Get(entry.ChatID, entry.TopicID)
+	if current.SessionID != entry.SessionID || current.State != entry.State || !current.StartedAt.Equal(entry.StartedAt) {
+		t.Fatalf("refloat changed owner, state or elapsed anchor: before=%+v after=%+v", entry, current)
+	}
+	calls := s.Calls()[priorCalls:]
+	if len(calls) != 2 || calls[0].Method != "deleteMessage" || calls[1].Method != "sendMessage" ||
+		fmt.Sprint(calls[0].Params["message_id"]) != fmt.Sprint(entry.MsgID) ||
+		fmt.Sprint(calls[1].Params["chat_id"]) != fmt.Sprint(entry.ChatID) ||
+		(entry.TopicID != 0 && fmt.Sprint(calls[1].Params["message_thread_id"]) != fmt.Sprint(entry.TopicID)) {
+		t.Fatalf("refloat did not replace status message %d: %+v", entry.MsgID, calls)
+	}
+	if text := fmt.Sprint(calls[1].Params["text"]); !strings.HasPrefix(text, textPrefix) {
+		t.Errorf("replacement did not retain status %v: %q", entry.State, text)
+	}
+	assertBusyButton(t, calls[1])
+	return current.MsgID
+}
+
+func TestBusyTick_InterruptButtonLifecycle(t *testing.T) {
+	bs, s, state := newBusyButtonRig(t)
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, -1002, 7, func() bool { e, _ := bs.BusyStatus.Get(-1002, 7); return e.MsgID == 9001 })
+	entry, _ := bs.BusyStatus.Get(-1002, 7)
+	if entry.SessionID != "owner-session" {
+		t.Fatalf("created owner = %q", entry.SessionID)
+	}
+	for i, next := range []stores.BusyState{stores.BusyWaiting, stores.BusyCompacting} {
+		*state = next
+		runBusyTick(bs)
+		waitBusyButtonAction(t, bs, -1002, 7, func() bool { return s.Count("editMessageText") == i+1 })
+	}
+	entry, _ = bs.BusyStatus.Get(-1002, 7)
+	entry.LastEditAt = time.Now().Add(-16 * time.Second)
+	bs.BusyStatus.Update(entry)
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, -1002, 7, func() bool { return s.Count("editMessageText") == 3 })
+	entry, _ = bs.BusyStatus.Get(-1002, 7)
+	started := entry.StartedAt
+	entry.LastFloatAt = time.Now().Add(-3 * time.Second)
+	bs.BusyStatus.Update(entry)
+	helpers.FloatMarker.Mark(-1002, 7, time.Now())
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, -1002, 7, func() bool { e, _ := bs.BusyStatus.Get(-1002, 7); return e.MsgID == 9002 })
+	entry, _ = bs.BusyStatus.Get(-1002, 7)
+	if entry.SessionID != "owner-session" || !entry.StartedAt.Equal(started) {
+		t.Errorf("refloat changed ownership or elapsed anchor: %+v", entry)
+	}
+	assertBusyButtonRequests(t, s)
+	*state = stores.BusyIdle
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, -1002, 7, func() bool { _, ok := bs.BusyStatus.Get(-1002, 7); return !ok })
+	if s.Count("sendMessage") != 2 || s.Count("deleteMessage") != 2 {
+		t.Errorf("lifecycle methods = %v, want two sends and deletes", s.Methods())
+	}
+}
+
+func TestBusyTick_InterruptOwnerDeletedBeforeReplacement(t *testing.T) {
+	for _, owner := range []string{"previous-session", ""} {
+		t.Run("owner="+owner, func(t *testing.T) {
+			bs, s, _ := newBusyButtonRig(t)
+			now := time.Now()
+			entry := newEntry(-1002, 7, 42, now, now, now, now)
+			entry.SessionID = owner
+			bs.BusyStatus.Update(*entry)
+			var deletes atomic.Int32
+			s.On("deleteMessage", func(map[string]interface{}) tgfake.Reply {
+				if deletes.Add(1) == 1 {
+					return tgfake.Reply{Err: "delete failed"}
+				}
+				return tgfake.Reply{Result: true}
+			})
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, -1002, 7, func() bool { return s.Count("deleteMessage") == 1 })
+			retained, ok := bs.BusyStatus.Get(-1002, 7)
+			if !ok || retained.MsgID != 42 || retained.SessionID != owner || s.Count("sendMessage") != 0 {
+				t.Fatalf("failed deletion must retain old message for retry, got %+v present=%v", retained, ok)
+			}
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, -1002, 7, func() bool { _, ok := bs.BusyStatus.Get(-1002, 7); return !ok })
+			if s.Count("sendMessage") != 0 {
+				t.Fatal("replacement was sent in the deletion tick")
+			}
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, -1002, 7, func() bool { e, _ := bs.BusyStatus.Get(-1002, 7); return e.MsgID == 9001 })
+			replacement, _ := bs.BusyStatus.Get(-1002, 7)
+			if replacement.SessionID != "owner-session" {
+				t.Fatalf("replacement owner = %q", replacement.SessionID)
+			}
+			assertBusyButtonRequests(t, s)
+		})
+	}
+}
 
 // newEntry is a test helper that builds a BusyStatusEntry with a live MsgID.
 func newEntry(chatID int64, topicID, msgID int, startedAt, sentAt, lastEditAt, lastFloatAt time.Time) *stores.BusyStatusEntry {
@@ -254,18 +440,24 @@ func TestDecideBusyAction_StateChange(t *testing.T) {
 
 func TestBusyTick_AGYApprovalPreservesWaitingUntilResolved(t *testing.T) {
 	t.Cleanup(setTestConfigDir(t, t.TempDir()))
+	const chatID, topicID = -1001, 0
+	const sessionID = "native-session"
 	if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{
-		"approval": {ChatID: -1001},
+		"approval": {ChatID: chatID},
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	original := liveBusyState
+	original, originalFloat, originalFlood := liveBusyState, helpers.FloatMarker, helpers.FloodBackoff
+	helpers.FloatMarker, helpers.FloodBackoff = helpers.NewFloatMarkerStore(), nil
 	live := stores.BusyIdle
 	liveBusyState = func(_ *stores.HookRunningStateStore, _ string) (stores.BusyState, string) {
 		return live, ""
 	}
-	t.Cleanup(func() { liveBusyState = original })
+	t.Cleanup(func() {
+		liveBusyState, helpers.FloatMarker, helpers.FloodBackoff = original, originalFloat, originalFlood
+	})
 	server := tgfake.New(t)
+	scriptBusyMessageIDs(server, chatID)
 	bs := &BotState{
 		Bot:          server.Bot(t),
 		SessionState: stores.NewSessionStateStore(t.TempDir()),
@@ -275,11 +467,11 @@ func TestBusyTick_AGYApprovalPreservesWaitingUntilResolved(t *testing.T) {
 		InjectQueue:  stores.NewInjectQueueStore(t.TempDir()),
 	}
 	const target = "%91@/tmp/tg-cli-busy-approval-test.sock"
-	bs.SessionState.Add("native-session", target, "/work", "")
-	bs.SessionState.SetBackend("native-session", "agy")
-	bs.SessionState.SetName("native-session", "approval")
+	bs.SessionState.Add(sessionID, target, "/work", "")
+	bs.SessionState.SetBackend(sessionID, "agy")
+	bs.SessionState.SetName(sessionID, "approval")
 	bs.PendingWait.Register(&stores.PendingWaitEntry{
-		UUID: "native-approval", SessionID: "native-session", TmuxTarget: target, ToolName: "Bash",
+		UUID: "native-approval", SessionID: sessionID, TmuxTarget: target, ToolName: "Bash",
 	})
 	bs.InjectQueue.Enqueue(target, stores.InjectItem{Text: "a later message"})
 	bs.HookRunning.SetBusyState(target, stores.BusyWorking, "")
@@ -287,13 +479,37 @@ func TestBusyTick_AGYApprovalPreservesWaitingUntilResolved(t *testing.T) {
 	if state, _ := bs.HookRunning.GetBusyState(target); state != stores.BusyApproval {
 		t.Fatalf("pending native approval became state %v", state)
 	}
-	waitUntil(t, 2*time.Second, func() bool {
-		entry, ok := bs.BusyStatus.Get(-1001, 0)
+	waitBusyButtonAction(t, bs, chatID, topicID, func() bool {
+		entry, ok := bs.BusyStatus.Get(chatID, topicID)
 		return ok && entry.MsgID != 0
 	})
-	if text := fmt.Sprint(server.Calls()[0].Params["text"]); !strings.Contains(text, "Waiting for approval") || strings.Contains(text, "API response") {
+	entry, _ := bs.BusyStatus.Get(chatID, topicID)
+	if entry.SessionID != sessionID || entry.State != stores.BusyApproval {
+		t.Fatalf("new approval button bound to wrong status: %+v", entry)
+	}
+	const approvalText = "🔐 [approval] Waiting for approval ("
+	send := server.Calls()[0]
+	if text := fmt.Sprint(send.Params["text"]); !strings.HasPrefix(text, approvalText) || strings.Contains(text, "API response") {
 		t.Fatalf("incorrect approval status message: %q", text)
 	}
+	assertBusyButton(t, send)
+
+	entry.LastEditAt = time.Now().Add(-16 * time.Second)
+	bs.BusyStatus.Update(entry)
+	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, chatID, topicID, func() bool { return server.Count("editMessageText") == 1 })
+	edited, _ := bs.BusyStatus.Get(chatID, topicID)
+	if edited.SessionID != sessionID || edited.State != stores.BusyApproval || edited.MsgID != entry.MsgID {
+		t.Fatalf("approval edit changed status or owner: before=%+v after=%+v", entry, edited)
+	}
+	edit := server.Calls()[1]
+	if text := fmt.Sprint(edit.Params["text"]); !strings.HasPrefix(text, approvalText) ||
+		fmt.Sprint(edit.Params["message_id"]) != fmt.Sprint(entry.MsgID) {
+		t.Fatalf("incorrect approval edit: %+v", edit)
+	}
+	assertBusyButton(t, edit)
+	assertBusyButtonRefloat(t, bs, server, edited, approvalText)
+
 	if !bs.InjectQueue.HasItems(target) {
 		t.Fatal("approval wait released queued input")
 	}
@@ -303,15 +519,19 @@ func TestBusyTick_AGYApprovalPreservesWaitingUntilResolved(t *testing.T) {
 	if state, _ := bs.HookRunning.GetBusyState(target); state != stores.BusyWorking {
 		t.Fatalf("resolved approval kept state %v", state)
 	}
-	waitUntil(t, 2*time.Second, func() bool {
-		entry, ok := bs.BusyStatus.Get(-1001, 0)
+	waitBusyButtonAction(t, bs, chatID, topicID, func() bool {
+		entry, ok := bs.BusyStatus.Get(chatID, topicID)
 		return ok && entry.State == stores.BusyWorking
 	})
 	// An unresolved entry belonging to the replaced session cannot keep this one waiting.
 	bs.PendingWait.Register(&stores.PendingWaitEntry{
 		UUID: "old-approval", SessionID: "old-session", TmuxTarget: target, ToolName: "Bash",
 	})
+	entry, _ = bs.BusyStatus.Get(chatID, topicID)
+	entry.LastEditAt = time.Now().Add(-16 * time.Second)
+	bs.BusyStatus.Update(entry)
 	runBusyTick(bs)
+	waitBusyButtonAction(t, bs, chatID, topicID, func() bool { return server.Count("editMessageText") == 3 })
 	if state, _ := bs.HookRunning.GetBusyState(target); state != stores.BusyWorking {
 		t.Fatalf("old session's approval changed current state to %v", state)
 	}
@@ -326,8 +546,12 @@ func TestBusyTick_AGYCompactingFromPane(t *testing.T) {
 	working := "⣷  Generating...\n" + strings.Replace(idle, "? for shortcuts", "esc to cancel", 1)
 	rig, tmux, _, _ := newAGYQueueReceiptRig(t, compact, helpers.AGYCompacting)
 	bs := rig.bs
+	originalFloat, originalFlood := helpers.FloatMarker, helpers.FloodBackoff
+	helpers.FloatMarker, helpers.FloodBackoff = helpers.NewFloatMarkerStore(), nil
+	t.Cleanup(func() { helpers.FloatMarker, helpers.FloodBackoff = originalFloat, originalFlood })
 	bs.BusyStatus = stores.NewBusyStatusStore(t.TempDir())
 	const chatID, topicID = -1001, 17
+	scriptBusyMessageIDs(rig.tg, chatID)
 	if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{
 		"agy-receipts": {ChatID: chatID, TopicID: topicID},
 	}}); err != nil {
@@ -373,25 +597,20 @@ func TestBusyTick_AGYCompactingFromPane(t *testing.T) {
 		if state, _ := bs.HookRunning.GetBusyState(tmux); state != step.state {
 			t.Fatalf("live busy state = %v, want %v", state, step.state)
 		}
-		key := routeKey(chatID, topicID)
-		waitUntil(t, 2*time.Second, func() bool {
+		waitBusyButtonAction(t, bs, chatID, topicID, func() bool {
 			entry, exists := bs.BusyStatus.Get(chatID, topicID)
 			if step.state == stores.BusyIdle {
-				if exists {
-					return false
-				}
-			} else if !exists || entry.MsgID == 0 || entry.State != step.state {
-				return false
+				return !exists
 			}
-			if !bs.BusyStatus.TryBeginAction(key) {
-				return false
-			}
-			bs.BusyStatus.EndAction(key)
-			if step.method == "sendMessage" {
-				messageID = entry.MsgID
-			}
-			return true
+			return exists && entry.MsgID != 0 && entry.State == step.state
 		})
+		entry, _ := bs.BusyStatus.Get(chatID, topicID)
+		if step.state != stores.BusyIdle && entry.SessionID != "agy-receipts" {
+			t.Fatalf("wrong owner after %s: %+v", step.method, entry)
+		}
+		if step.method == "sendMessage" {
+			messageID = entry.MsgID
+		}
 		calls := rig.tg.Calls()[priorCalls:]
 		if len(calls) != 1 || calls[0].Method != step.method || fmt.Sprint(calls[0].Params["chat_id"]) != fmt.Sprint(chatID) {
 			t.Fatalf("expected one %s in chat %d, got %+v", step.method, chatID, calls)
@@ -400,12 +619,18 @@ func TestBusyTick_AGYCompactingFromPane(t *testing.T) {
 		if step.text != "" && !strings.HasPrefix(fmt.Sprint(params["text"]), step.text) {
 			t.Fatalf("%s text = %q, want prefix %q", step.method, params["text"], step.text)
 		}
+		if step.state != stores.BusyIdle {
+			assertBusyButton(t, calls[0])
+		}
 		if step.method == "sendMessage" {
 			if fmt.Sprint(params["message_thread_id"]) != fmt.Sprint(topicID) {
 				t.Fatalf("status was sent in the wrong topic: %+v", params)
 			}
 		} else if fmt.Sprint(params["message_id"]) != fmt.Sprint(messageID) {
 			t.Fatalf("%s changed status message %d: %+v", step.method, messageID, params)
+		}
+		if step.method == "editMessageText" && step.state == stores.BusyCompacting {
+			messageID = assertBusyButtonRefloat(t, bs, rig.tg, entry, step.text)
 		}
 	}
 }
@@ -512,10 +737,20 @@ func TestBusyTick_CodexErrorTurnNotifies(t *testing.T) {
 		bs.SessionState.SetBackend("sid-"+name, "codex")
 		bs.HookRunning.SetBusyState(target, stores.BusyWorking, "")
 	}
-	runBusyTick(bs)
-	waitUntil(t, 2*time.Second, func() bool { return s.Count("sendRichMessage") > 0 })
-	runBusyTick(bs)
-	time.Sleep(300 * time.Millisecond)
+	tickAndDrain := func() {
+		runBusyTick(bs)
+		// Wait for both notifications to finish, including the warning from the missing rollout.
+		for _, sid := range []string{"sid-cx-err", "sid-cx-gone"} {
+			if err := bs.MessageQueue.Dispatch(sid, "test:drain-codex-notification", func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tickAndDrain()
+	if s.Count("sendRichMessage") == 0 {
+		t.Fatal("first busy tick did not send the Codex error")
+	}
+	tickAndDrain()
 	var sent []string
 	for _, c := range s.Calls() {
 		if c.Method == "sendRichMessage" || c.Method == "sendMessage" {

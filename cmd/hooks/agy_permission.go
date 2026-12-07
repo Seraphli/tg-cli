@@ -266,7 +266,7 @@ func finishAGYPermission(bs *types.BotState, session, toolID string) {
 	}
 }
 
-func DecideAGYPermission(bs *types.BotState, snap stores.EntrySnapshot, decision string) error {
+func DecideAGYPermission(bs *types.BotState, snap stores.EntrySnapshot, decision string, owner ...helpers.InterruptOwner) error {
 	if snap.Backend != "agy" || snap.Resolved {
 		return helpers.ErrAGYApprovalExpired
 	}
@@ -277,7 +277,7 @@ func DecideAGYPermission(bs *types.BotState, snap stores.EntrySnapshot, decision
 	if err != nil {
 		return helpers.ErrAGYApprovalExpired
 	}
-	err = resolveAGYPermission(bs, snap.UUID, target, nil, "", decision)
+	err = resolveAGYPermission(bs, snap.UUID, target, nil, "", decision, owner...)
 	if err == nil {
 		logger.Info(fmt.Sprintf("Antigravity approval decided: session=%s tool_use_id=%s decision=%s", snap.SessionID, snap.ToolUseID, decision))
 	}
@@ -286,7 +286,7 @@ func DecideAGYPermission(bs *types.BotState, snap stores.EntrySnapshot, decision
 
 // A Telegram decision holds the pane lock through the native call and the CAS.
 // Observations query outside the lock so a slow API read cannot block pane input.
-func resolveAGYPermission(bs *types.BotState, id string, target injector.TmuxTarget, client agyPermissionAPI, pid, decision string) error {
+func resolveAGYPermission(bs *types.BotState, id string, target injector.TmuxTarget, client agyPermissionAPI, pid, decision string, owner ...helpers.InterruptOwner) error {
 	getPending := func() (stores.EntrySnapshot, bool) {
 		snap, ok := bs.PendingWait.GetSnapshot(id)
 		return snap, ok && !snap.Resolved && snap.Backend == "agy" && snap.TmuxTarget == injector.FormatTarget(target)
@@ -306,9 +306,15 @@ func resolveAGYPermission(bs *types.BotState, id string, target injector.TmuxTar
 	var snap stores.EntrySnapshot
 	var won bool
 	err := injector.WithInjectLock(target, func() error {
+		if err := validateAGYInterruptOwner(target, owner); err != nil {
+			return err
+		}
 		current, ok := getPending()
 		if !ok {
 			return helpers.ErrAGYApprovalExpired
+		}
+		if len(owner) > 0 && current.SessionID != owner[0].SessionID {
+			return helpers.ErrInterruptOwnerExpired
 		}
 		snap = current
 		if decision != "" {
@@ -382,13 +388,31 @@ func agyPermissionOutcome(bs *types.BotState, snap stores.EntrySnapshot, target 
 	return label, nil
 }
 
-func InterruptAGY(bs *types.BotState, target injector.TmuxTarget) (bool, error) {
+func validateAGYInterruptOwner(target injector.TmuxTarget, owner []helpers.InterruptOwner) error {
+	if len(owner) == 0 {
+		return nil
+	}
+	// The title supplies the native session identity before its registration hook arrives.
+	_, liveID := helpers.AGYTitleState(helpers.GetPaneTitle(injector.FormatTarget(target)))
+	if (liveID != "" && liveID != owner[0].SessionID) || !owner[0].StillOwner() {
+		return helpers.ErrInterruptOwnerExpired
+	}
+	return nil
+}
+
+func InterruptAGY(bs *types.BotState, target injector.TmuxTarget, owner ...helpers.InterruptOwner) (bool, error) {
 	if snap, ok := bs.PendingWait.FindByTmuxTarget(injector.FormatTarget(target)); ok && snap.Backend == "agy" {
-		err := DecideAGYPermission(bs, *snap, "cancel")
+		if len(owner) > 0 && (snap.SessionID != owner[0].SessionID || !owner[0].StillOwner()) {
+			return false, helpers.ErrInterruptOwnerExpired
+		}
+		err := DecideAGYPermission(bs, *snap, "cancel", owner...)
 		return err == nil, err
 	}
 	sent := false
 	err := injector.WithInjectLock(target, func() error {
+		if err := validateAGYInterruptOwner(target, owner); err != nil {
+			return err
+		}
 		view, err := helpers.ReadAGYView(target)
 		if err != nil || (view.State != helpers.AGYWorking && view.State != helpers.AGYCompacting) {
 			return err

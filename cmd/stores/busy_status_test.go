@@ -98,6 +98,7 @@ func TestBusyStatusStore_PersistenceReload(t *testing.T) {
 	s.Reserve(7, 3)
 	e, _ := s.Get(7, 3)
 	e.MsgID = 99
+	e.SessionID = "session-owner"
 	s.Update(e)
 
 	// Create a new store pointing at the same dir and load.
@@ -110,6 +111,9 @@ func TestBusyStatusStore_PersistenceReload(t *testing.T) {
 	}
 	if e2.MsgID != 99 {
 		t.Errorf("persistence: MsgID = %d, want 99", e2.MsgID)
+	}
+	if e2.SessionID != "session-owner" {
+		t.Errorf("persistence: SessionID = %q, want session-owner", e2.SessionID)
 	}
 }
 

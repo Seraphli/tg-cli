@@ -3,21 +3,7 @@ set -euo pipefail
 source "$(dirname "$0")/../e2e_common.sh"
 source "$(dirname "$0")/agy_common.sh"
 
-agy_working_deleted() {
-  agy_tg_window |
-    jq -es --arg chat "$AGY_CHAT" --arg topic "$AGY_TOPIC" '
-      map(select(.ok == true)) as $receipts
-      | [$receipts[]
-        | select(.method == "sendMessage"
-            and ((.result.chat.id // .request.chat_id) | tostring) == $chat
-            and ((.result.message_thread_id // .request.message_thread_id) | tostring) == $topic
-            and ((.result.text // .request.text // "") | contains("[queue] Working")))
-        | .result.message_id] as $working
-      | ($working | length) > 0 and all($working[]; . as $id
-          | $id != null and any($receipts[]; .method == "deleteMessage" and .result == true
-              and (.request.chat_id | tostring) == $chat
-              and (.request.message_id | tostring) == ($id | tostring)))' >/dev/null
-}
+bash "$(dirname "$0")/../common/phase7_working_helpers.sh"
 
 agy_working_present() {
   local working id
@@ -49,11 +35,18 @@ agy_next_timed_foreground() {
 
 agy_assert_no_idle_working_delete() {
   if awk -v offset="$AGY_BEGIN" -v route="busy status deleted chat=$AGY_CHAT topic=$AGY_TOPIC " '
-    NR > offset && index($0, route) && index($0, "(session idle)") { found=1 }
+    NR > offset && index($0, route) && /\(session idle\)/ { found=1 }
     END { exit !found }
   ' "$LOG_FILE"; then
     fail "TC5: Telegram cleared Working as idle before the interrupt"
   fi
+}
+
+agy_working_route_drained() {
+  # A Working send awaiting a Telegram retry still has a reserved or active entry.
+  jq -es --arg route "$AGY_CHAT:$AGY_TOPIC" '
+    length == 1 and (.[0] | type == "object" and (has($route) | not))
+  ' "$TEST_CONFIG_DIR/busy_status.json" >/dev/null 2>&1
 }
 
 # Do not release the foreground fixture before its next real tool event can exercise queue receipts.
@@ -113,6 +106,9 @@ agy_mark
 agy_start_foreground "$AGY_EVIDENCE/queue/foreground" AGY_QUEUE_INTERRUPTED
 agy_expect_tg "$working_pattern"
 agy_wait 20 "first live Working sample" agy_working_sample first-working 0
+old_working="$(cat "$AGY_FOREGROUND_DIR/first-working-working.jsonl")"
+agy_working_keyboard "$old_working" || fail "TC5: first Working message has no Interrupt button"
+printf '%s\n' "$old_working" > "$AGY_EVIDENCE/tc5-working-original.json"
 first_waits="$(agy_foreground_wait_count "$AGY_FOREGROUND_DIR/first-working.jsonl")"
 agy_wait 25 "next live command with a timer" agy_next_timed_foreground "$((first_waits + 1))"
 agy_assert_no_idle_working_delete
@@ -124,6 +120,17 @@ agy_update 'AGY_QUEUE_SECOND: the previous waiting task is cancelled. Do not res
 agy_expect_tg 'Collecting \(2 messages\)'
 agy_click "$(agy_tg 'Collecting \(2 messages\)')" Submit
 agy_expect_tg 'Queued.*AGY_QUEUE_FIRST'
+old_working_id="$(jq -er '.result.message_id' <<< "$old_working")"
+agy_wait 25 "Working re-float retains button" agy_working_replaced queue "$old_working_id" ||
+  fail "TC5: Working did not re-float with its Interrupt button"
+agy_working_message queue > "$AGY_EVIDENCE/tc5-working-refloated.json"
+callback_begin="$(wc -l < "$LOG_FILE")"
+agy_click "$old_working" Interrupt
+agy_wait 10 "expired Working feedback" agy_callback_responded "$callback_begin" "$AGY_CALLBACK_ID"
+[ "$(agy_callback_feedback "$callback_begin" "$AGY_CALLBACK_ID")" = 'This Working message has expired.' ] ||
+  fail "TC5: re-floated Working message did not expire"
+agy_wait 10 "foreground still working after expired click" agy_foreground_busy stale-working-did-not-interrupt ||
+  fail "TC5: stale Working button interrupted the native session"
 id="$(agy_conversation)"
 stops="$(agy_hook_count "$id" Stop)"
 [ ! -e "$AGY_FOREGROUND_DIR/prince-arrived" ] && [ "$stops" = 0 ] && ! agy_tg_seen 'Task Completed' ||
@@ -132,15 +139,15 @@ agy_wait 20 "live foreground command before interrupt" agy_working_sample before
 agy_assert_no_idle_working_delete
 [ "$(agy_text_count USER_INPUT AGY_QUEUE_FIRST)" = 0 ] ||
   fail "TC5: the merged message reached Antigravity before the interrupt"
-agy_update "/t"
-agy_expect_tg 'Escape sent'
+agy_interrupt_working queue > "$AGY_EVIDENCE/tc5-working-interrupted.json" ||
+  fail "TC5: current Working button did not interrupt"
 agy_expect_tg 'Task Completed.*AGY_QUEUE_RESUMED'
 agy_idle
 [ "$(agy_conversation)" = "$id" ] || fail "TC5: queue resumed in a different native conversation"
 transcript="$(agy_transcript)"
 [ "$(agy_text_count USER_INPUT AGY_QUEUE_INTERRUPTED "$transcript")" -eq 1 ] ||
   fail "TC5: interrupted prompt was not submitted exactly once"
-agy_wait 15 "delete all Telegram Working messages" agy_working_deleted ||
+agy_wait 15 "delete all Telegram Working messages" agy_working_deleted queue ||
   fail "TC5: Telegram did not send and delete all Working messages"
 agy_tg_window > "$AGY_EVIDENCE/tc5-working.jsonl"
 jq -se '([.[]|select(.type=="USER_INPUT" and (.content|test("AGY_QUEUE_FIRST[\\s\\S]*AGY_QUEUE_SECOND")))]|length)==1' "$transcript" >/dev/null ||
@@ -161,6 +168,8 @@ agy_mark
 agy_update "/bot_escape"
 agy_expect_tg 'Escape sent'
 agy_idle
+agy_wait 15 "registered idle before native draft" agy_registered_idle "$id"
+agy_wait 60 "previous Working status settled before native draft" agy_working_route_drained
 
 $TMUX_TEST send-keys -t "$AGY_PANE" -l 'AGY_DRAFT_STAYS'
 agy_wait 5 "native draft" agy_view_has '^[[:space:]]*>[[:space:]]+AGY_DRAFT_STAYS[[:space:]]*$'
@@ -185,7 +194,7 @@ agy_idle
 [ "$(agy_text_count USER_INPUT AGY_DRAFT_RELEASED "$transcript")" -eq 1 ] ||
   fail "TC5: queued Telegram message was not submitted exactly once after clearing the native draft"
 agy_tg_window > "$AGY_EVIDENCE/tc5-draft.jsonl"
-pass "TC5: quiet idle binding, native spinner and deleted Working messages, ordered merge, interrupt and queue recovery without Stop, idle versus raw Escape, and draft-blocked queue recovery"
+pass "TC5: quiet idle binding, native spinner, Working button re-float and stale rejection, button interrupt and queue recovery without Stop, deleted Working messages, idle versus raw Escape, and draft-blocked queue recovery"
 
 agy_turn 'A later user message consisting only of 1 is an ordinary chat message. Reply to it exactly AGY_BUSY_SINGLE_ONE_DONE without tools. For this message, reply exactly AGY_BUSY_SINGLE_ONE_READY.' AGY_BUSY_SINGLE_ONE_READY
 single_pid="$(agy_pid)"

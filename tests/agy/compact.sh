@@ -169,6 +169,7 @@ sleep 3
 agy_compact_snapshot interrupt
 
 python3 - "$compact_work" "$AGY_CHAT" "$AGY_TOPIC" "$compact_id" "$AGY_PANE" <<'PY' > "$compact_work/proof.json"
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -310,13 +311,15 @@ for case in ("bare", "parameter", "interrupt"):
     assert pre < stop and stop_hook["prompt"] == command and stop_hook["final"] and not stop_hook["error"]
     assert stop_hook["stop_reason"] not in ("", "ERROR", "USER_CANCELED"), stop_hook
     checkpoint = only(checkpoints, f"{case}: new successful checkpoint in the compact turn")
-    active_statuses = {msg for line, msg in compact_status if pre < line < stop}
+    active_compacting = [(line, msg) for line, msg in compact_status if pre < line < stop]
+    active_statuses = {msg for _, msg in active_compacting}
     assert active_statuses, (case, "no Telegram compact status while the native turn was active")
-    assert all(not re.match(r"⏳ \[compact\] Working", body(row)) for line, row in messages
-               if pre < line < stop), (case, "published Working during compact")
+    working = [(line, row) for line, row in messages
+               if pre < line < stop and body(row).startswith("⏳ [compact] Working")]
     result.update(stop_line=stop, stop_reason=stop_hook["stop_reason"], checkpoint=identity(checkpoint))
 
     if case == "bare":
+        assert not working, (case, "published Working during compact")
         line, final = only(finals, "bare compact Telegram final")
         assert not responses and len(fallback) == 1 and planner_text(final).strip() == "Conversation compacted."
         assert stop < line
@@ -328,6 +331,20 @@ for case in ("bare", "parameter", "interrupt"):
         continue
 
     assert responses and not fallback and len(finals) == 3
+    # Telegram stores edit_date in whole seconds, so compare both clocks at that precision.
+    first_response_second = min(
+        int(datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp())
+        for row in responses
+    )
+    for line, row in working:
+        msg = row["result"]["message_id"]
+        edit_date = row["result"].get("edit_date")
+        assert row["method"] == "editMessageText", (case, "sent a separate Working message", line)
+        assert any(compact_line < line and compact_msg == msg for compact_line, compact_msg in active_compacting), (
+            case, "edited Working without an earlier Compacting status on the same message", msg, line)
+        assert isinstance(edit_date, int) and edit_date >= first_response_second, (
+            case, "edited Working before planner response", msg, edit_date, first_response_second)
+
     planner_line, planner = finals[0]
     assert stop < planner_line and words(planner_text(planner)) == words("\n".join(row["content"] for row in responses))
     snapshot = records("parameter-queued.jsonl")
