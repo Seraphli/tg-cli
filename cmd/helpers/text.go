@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -315,6 +316,16 @@ func InsertRichHr(text string) string {
 	return text[:idx] + "\n\n<hr/>" + text[idx+len("\n\n"):]
 }
 
+func richLegacyPageFits(nd notify.NotificationData, richMax int, richBody, legacyBody string) bool {
+	nd.Body = richBody
+	richHTML := FinalizeRichHTMLWithID(InsertRichHr(notify.BuildNotificationText(nd)), splitWorstCaseArchiveID)
+	if utf8.RuneCountInString(richHTML) > richMax || countBlocks(richHTML) > richBlockLimit {
+		return false
+	}
+	nd.Body = legacyBody
+	return utf8.RuneCountInString(notify.BuildNotificationText(nd)) <= legacyMaxRunes
+}
+
 // SplitRichLegacyBodyPages is the paired raw-Markdown page builder for Cron/SessionSend rich
 // notifications. Unlike SplitBody (which operates on already-rendered HTML), it splits the RAW Markdown
 // body into pages such that EACH page, when wrapped in the neutral BuildNotificationText header and
@@ -341,19 +352,7 @@ func SplitRichLegacyBodyPages(rawBody string, nd notify.NotificationData, richMa
 	ndMaxMarker.TotalPages = upper
 	// fits reports whether a single page carrying rawPage as its RAW Markdown body fits both dialects.
 	fits := func(rawPage string) bool {
-		nr := ndMaxMarker
-		nr.Body = markdown.RenderRichHTML(rawPage)
-		richHTML := FinalizeRichHTMLWithID(InsertRichHr(notify.BuildNotificationText(nr)), splitWorstCaseArchiveID)
-		if utf8.RuneCountInString(richHTML) > richMax {
-			return false
-		}
-		if countBlocks(richHTML) > richBlockLimit {
-			return false
-		}
-		nl := ndMaxMarker
-		nl.Body = markdown.RenderTelegramHTML(rawPage)
-		legacyHTML := notify.BuildNotificationText(nl)
-		return utf8.RuneCountInString(legacyHTML) <= legacyMaxRunes
+		return richLegacyPageFits(ndMaxMarker, richMax, markdown.RenderRichHTML(rawPage), markdown.RenderTelegramHTML(rawPage))
 	}
 	// PRE-CHECK: the header alone (empty body) must fit — else no body can ever be placed.
 	if !fits("") {
@@ -389,6 +388,116 @@ func SplitRichLegacyBodyPages(rawBody string, nd notify.NotificationData, richMa
 		chunks = append(chunks, markdown.RenderRichHTML(p))
 		legacyChunks = append(legacyChunks, markdown.RenderTelegramHTML(p))
 	}
+	return chunks, legacyChunks, nil
+}
+
+// SplitRichLegacyLiteralBodyPages renders Markdown around a literal code block and packs the result
+// into paired rich and legacy body chunks without losing whitespace inside the code block.
+func SplitRichLegacyLiteralBodyPages(before, literal, after string, nd notify.NotificationData, richMax int) (chunks, legacyChunks []string, err error) {
+	runes := []rune(literal)
+	upper := utf8.RuneCountInString(before) + len(runes) + utf8.RuneCountInString(after) + 1
+	nd.Page = upper
+	nd.TotalPages = upper
+	if !richLegacyPageFits(nd, richMax, "", "") {
+		return nil, nil, fmt.Errorf("notification header too large to fit an empty body")
+	}
+
+	type bodyPair struct{ rich, legacy string }
+	join := func(page, block bodyPair) bodyPair {
+		if page.legacy != "" && block.legacy != "" {
+			page.legacy += "\n\n"
+		}
+		return bodyPair{page.rich + block.rich, page.legacy + block.legacy}
+	}
+	render := func(raw string) bodyPair {
+		return bodyPair{markdown.RenderRichHTML(raw), markdown.RenderTelegramHTML(raw)}
+	}
+	fits := func(page bodyPair) bool {
+		return richLegacyPageFits(nd, richMax, page.rich, page.legacy)
+	}
+	var current bodyPair
+	flush := func() {
+		chunks = append(chunks, current.rich)
+		legacyChunks = append(legacyChunks, current.legacy)
+		current = bodyPair{}
+	}
+	appendMarkdown := func(raw string) error {
+		if candidate := join(current, render(raw)); fits(candidate) {
+			current = candidate
+			return nil
+		}
+		units, err := splitBodyUnits(raw, func(unit string) bool { return fits(render(unit)) })
+		if err != nil {
+			return err
+		}
+		rawOnPage := ""
+		joined := current
+		for _, unit := range units {
+			pageRaw := unit
+			if rawOnPage != "" {
+				pageRaw = rawOnPage + "\n\n" + unit
+			}
+			candidate := join(current, render(pageRaw))
+			if fits(candidate) {
+				rawOnPage = pageRaw
+				joined = candidate
+				continue
+			}
+
+			block := render(unit)
+			if !fits(block) {
+				return fmt.Errorf("notification header too large to fit even a one-rune body")
+			}
+			if block == (bodyPair{}) {
+				continue
+			}
+			current = joined
+			if current != (bodyPair{}) {
+				flush()
+			}
+			rawOnPage = unit
+			joined = block
+		}
+		current = joined
+		return nil
+	}
+
+	if err := appendMarkdown(before); err != nil {
+		return nil, nil, err
+	}
+	// Escape the first byte of the sentinel so rich finalization cannot treat code as archive metadata.
+	escapedArchiveID := fmt.Sprintf("&#%d;%s", ArchiveIDPlaceholder[0], ArchiveIDPlaceholder[1:])
+	for {
+		withLiteral := func(n int) bodyPair {
+			escaped := markdown.EscapeHTML(string(runes[:n]))
+			code := "<pre><code>" + strings.ReplaceAll(escaped, ArchiveIDPlaceholder, escapedArchiveID) + "</code></pre>"
+			return join(current, bodyPair{code, code})
+		}
+		n := min(len(runes), richMax, legacyMaxRunes)
+		candidate := withLiteral(n)
+		if !fits(candidate) {
+			// Escaping adds runes inside a fixed block, so fitting prefixes are monotone.
+			n = sort.Search(n, func(i int) bool { return !fits(withLiteral(i + 1)) })
+			if n == 0 {
+				if current == (bodyPair{}) {
+					return nil, nil, fmt.Errorf("notification header too large to fit a literal code block")
+				}
+				flush()
+				continue
+			}
+			candidate = withLiteral(n)
+		}
+		current = candidate
+		runes = runes[n:]
+		if len(runes) == 0 {
+			break
+		}
+		flush()
+	}
+	if err := appendMarkdown(after); err != nil {
+		return nil, nil, err
+	}
+	flush()
 	return chunks, legacyChunks, nil
 }
 

@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"fmt"
+	"html"
 	"strings"
 	"testing"
 	"time"
@@ -177,6 +178,81 @@ func TestSplitRichLegacyBodyPages_PairedEqualLength(t *testing.T) {
 	}
 	for i := range chunks {
 		assertPageValid(t, nd, chunks[i], legacy[i], richMax, i+1, len(chunks))
+	}
+}
+
+func TestSplitRichLegacyLiteralBodyPages_PagedNotice(t *testing.T) {
+	const (
+		before              = "❌ **Inject failed**\nAgent: codexjournal\n\nPrompt:"
+		label               = "Error:"
+		first               = "first detail"
+		second              = "second detail"
+		after               = label + "\n" + first + "\n\n" + second
+		openCode, closeCode = "<pre><code>", "</code></pre>"
+	)
+	paragraph := "Review <ticket> & **notes**. 你好🙂\n\n\n\t- Keep `code` literal.\n"
+	prompt := "\n\n\t" + ArchiveIDPlaceholder + "\n" + strings.Repeat(paragraph, 4) + "\n\tPreserve indentation."
+	nd := notify.NotificationData{Event: "Cron", CronJobID: "ac65777c", CronName: "review-probe", ContextUsedPct: -1}
+	for _, tc := range []struct {
+		name   string
+		budget int
+		split  bool
+	}{
+		{"split-paragraphs", 148, true},
+		{"same-page-paragraphs", 156, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rich, legacy, err := SplitRichLegacyLiteralBodyPages(before, prompt, after, nd, tc.budget)
+			if err != nil || len(rich) < 2 || len(rich) != len(legacy) {
+				t.Fatalf("expected paired multi-page result, got rich=%d legacy=%d, err=%v", len(rich), len(legacy), err)
+			}
+			richPages, legacyPages := make([]string, len(rich)), make([]string, len(legacy))
+			page := nd
+			page.TotalPages = len(rich)
+			for i := range rich {
+				assertPageValid(t, nd, rich[i], legacy[i], tc.budget, i+1, len(rich))
+				page.Page, page.Body = i+1, legacy[i]
+				richPages[i] = finalizedRich(page, rich[i])
+				legacyPages[i] = notify.BuildNotificationText(page)
+			}
+			for _, dialect := range []struct {
+				name, separator string
+				pages           []string
+			}{
+				{"rich", "</p><p>", richPages},
+				{"legacy", "\n\n", legacyPages},
+			} {
+				var decoded strings.Builder
+				for i, page := range dialect.pages {
+					if _, tail, hasCode := strings.Cut(page, openCode); hasCode {
+						fragment, suffix, closed := strings.Cut(tail, closeCode)
+						if !closed || strings.Contains(suffix, openCode) {
+							t.Fatalf("%s page %d has unexpected prompt code block boundaries: %q", dialect.name, i+1, page)
+						}
+						decoded.WriteString(html.UnescapeString(fragment))
+					}
+				}
+				if got := decoded.String(); got != prompt {
+					t.Errorf("%s prompt = %q, want %q", dialect.name, got, prompt)
+				}
+				joined := strings.Join(dialect.pages, "\n")
+				titlePos, agentPos := strings.Index(joined, "Inject failed"), strings.Index(joined, "Agent: codexjournal")
+				promptPos, errorPos := strings.Index(joined, "Prompt:"), strings.Index(joined, label)
+				firstPos, secondPos := strings.Index(joined, first), strings.Index(joined, second)
+				if titlePos < 0 || agentPos <= titlePos || promptPos <= agentPos || strings.Index(joined, openCode) <= promptPos ||
+					errorPos <= strings.LastIndex(joined, closeCode) || firstPos <= errorPos || secondPos <= firstPos ||
+					strings.Count(joined, first) != 1 || strings.Count(joined, second) != 1 {
+					t.Errorf("%s notice must contain each section in order and each detail exactly once: %q", dialect.name, joined)
+				}
+				last, previous := dialect.pages[len(dialect.pages)-1], dialect.pages[len(dialect.pages)-2]
+				if tc.split && (!strings.Contains(previous, first) || !strings.Contains(last, second)) {
+					t.Errorf("%s error details must span the last two pages, got %q and %q", dialect.name, previous, last)
+				}
+				if !tc.split && !strings.Contains(last, first+dialect.separator+second) {
+					t.Errorf("%s error details must be separate paragraphs on the last page, got %q", dialect.name, last)
+				}
+			}
+		})
 	}
 }
 

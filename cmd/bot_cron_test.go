@@ -2,13 +2,17 @@ package cmd
 
 import (
 	"encoding/json"
+	"html"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
 
 // TestCheckAndRunCronJobs_OnceJobInjectedOnceWhileFIFOBlocked: the 2026-11-20 incident. A once job (schedule 1m,
@@ -35,6 +39,64 @@ func TestCheckAndRunCronJobs_OnceJobInjectedOnceWhileFIFOBlocked(t *testing.T) {
 	}
 	close(release)
 	waitUntil(t, 3*time.Second, func() bool { return len(bs.CronJobs.All()) == 0 })
+}
+
+func TestExecuteInjectJob_FailureShowsOriginalPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name, prompt         string
+		noHeader, rejectRich bool
+	}{
+		{name: "slash", prompt: "/new", noHeader: true},
+		{name: "multiline-fallback", prompt: "Review " + helpers.ArchiveIDPlaceholder + " <ticket> & **notes**\n\n\n\t- Keep `code` literal.", rejectRich: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const agent = "cron-agent"
+			target := "%1@" + filepath.Join(t.TempDir(), "missing.sock")
+			rig := newHookRigAt(t, "cc", target)
+			rig.bs.SessionState.SetName(rigSession, agent)
+			if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{agent: {ChatID: 1}}}); err != nil {
+				t.Fatal(err)
+			}
+
+			wantCalls := 1
+			if tc.rejectRich {
+				rig.tg.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
+					return tgfake.Reply{Err: "Bad Request: chat does not support rich messages"}
+				})
+				wantCalls = 2
+			}
+			job := &stores.CronJob{ID: "ac65777c-job", Name: "scheduled prompt", AgentName: agent, Prompt: tc.prompt, NoHeader: tc.noHeader}
+			executeInjectJob(job, rig.bs)
+
+			calls := rig.tg.Calls()
+			if len(calls) != wantCalls || calls[0].Method != "sendRichMessage" || (tc.rejectRich && calls[1].Method != "sendMessage") {
+				t.Fatalf("unexpected Telegram requests: %+v", calls)
+			}
+			assertPrompt := func(method, body string) {
+				t.Helper()
+				before, block, opened := strings.Cut(body, "<pre><code>")
+				encoded, after, closed := strings.Cut(block, "</code></pre>")
+				if !opened || !closed || !strings.Contains(before, "Agent: "+agent) || !strings.Contains(before, "Prompt:") {
+					t.Errorf("%s missing Agent or Prompt block: %q", method, body)
+					return
+				}
+				if decoded := html.UnescapeString(encoded); decoded != tc.prompt {
+					t.Errorf("%s Prompt = %q, want %q", method, decoded, tc.prompt)
+				}
+				_, errorText, _ := strings.Cut(after, "Error:")
+				if !strings.Contains(errorText, "clear input failed:") {
+					t.Errorf("%s missing tmux error after Prompt: %q", method, body)
+				}
+			}
+			rich, _ := calls[0].Params["rich_message"].(map[string]interface{})
+			richBody, _ := rich["html"].(string)
+			assertPrompt(calls[0].Method, richBody)
+			if tc.rejectRich {
+				fallbackBody, _ := calls[1].Params["text"].(string)
+				assertPrompt(calls[1].Method, fallbackBody)
+			}
+		})
+	}
 }
 
 func TestExecuteInjectJob_AGYCompactQueuesWithoutHeaderOrInjectedNotice(t *testing.T) {

@@ -208,8 +208,12 @@ func executeInjectJob(job *stores.CronJob, bs *BotState) {
 	}
 	if err := helpers.SafeInjectText(p, info.TmuxTarget, injectText); err != nil {
 		logger.Error(fmt.Sprintf("Cron inject job: inject failed: %v", err))
-		// Per-call status prefix + RAW body (Markdown).
-		sendCronNotification(bs, job, fmt.Sprintf("❌ **Inject failed**\nAgent: %s\n\nError:\n%s", agentLabel, err.Error()), info.TmuxTarget)
+		sendCronNotificationPages(bs, job, info.TmuxTarget, func(nd notify.NotificationData, richMax int) ([]string, []string, error) {
+			return helpers.SplitRichLegacyLiteralBodyPages(
+				fmt.Sprintf("❌ **Inject failed**\nAgent: %s\n\nPrompt:", agentLabel),
+				job.Prompt, "Error:\n"+err.Error(), nd, richMax,
+			)
+		})
 		return
 	}
 	if requeued {
@@ -220,13 +224,16 @@ func executeInjectJob(job *stores.CronJob, bs *BotState) {
 	sendCronNotification(bs, job, fmt.Sprintf("✅ Injected → %s\n\n%s", agentLabel, job.Prompt), info.TmuxTarget)
 }
 
-// sendCronNotification builds a rich Cron notification from the RAW Markdown body and the structured
-// Cron metadata on job, paginating via SplitRichLegacyBodyPages (paired rich/legacy BODY chunks). Each
-// page is wrapped in the neutral BuildNotificationText header: the rich payload gets the <hr/> boundary
-// (InsertRichHr) while the legacy payload does not. On a split error, a single minimal, independently
-// bounded plain-text fallback is sent (a short fixed message + the job id prefix; the oversized
-// CronName/body is NOT reused) — no pagination, no loop.
+// sendCronNotification sends a Cron notification rendered from raw Markdown.
 func sendCronNotification(bs *BotState, job *stores.CronJob, rawBody, tmuxTarget string) {
+	sendCronNotificationPages(bs, job, tmuxTarget, func(nd notify.NotificationData, richMax int) ([]string, []string, error) {
+		return helpers.SplitRichLegacyBodyPages(rawBody, nd, richMax)
+	})
+}
+
+// sendCronNotificationPages wraps paired rich and legacy body chunks with the Cron header. A page
+// builder error falls back to a single bounded plain-text notification.
+func sendCronNotificationPages(bs *BotState, job *stores.CronJob, tmuxTarget string, build func(notify.NotificationData, int) ([]string, []string, error)) {
 	chat, chatIDStr, topicID := helpers.ResolveChat(bs.SessionState, tmuxTarget)
 	if chat == nil {
 		return
@@ -246,7 +253,7 @@ func sendCronNotification(bs *BotState, job *stores.CronJob, rawBody, tmuxTarget
 		AgentName:      job.AgentName,
 		ContextUsedPct: -1,
 	}
-	chunks, legacyChunks, err := helpers.SplitRichLegacyBodyPages(rawBody, baseND, richMax)
+	chunks, legacyChunks, err := build(baseND, richMax)
 	if err != nil {
 		// Minimal, independently bounded fallback: fixed message + job id[:8]; do NOT reuse the oversized
 		// CronName/body. No pagination, never loop.
