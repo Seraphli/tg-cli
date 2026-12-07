@@ -3,6 +3,8 @@ package helpers
 import (
 	"fmt"
 	"html"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -99,17 +101,13 @@ func TestBuildNotificationText_CronSessionSendNeutralHeader(t *testing.T) {
 	}
 }
 
-// finalizedRichRuneLen mirrors the exact send-time rich payload validation used by the splitter's fits():
-// FinalizeRichHTMLWithID(InsertRichHr(header), worstCaseID) then RichifyNewlines expands <br> — measure
-// the runes of the finalized string (which already includes the RichifyNewlines <br> expansion inside
-// FinalizeRichHTMLWithID). The worst-case archive id is the widest realistic 12-digit id.
+// finalizedRich assembles the full rich payload with the widest possible archive ID.
 func finalizedRich(nd notify.NotificationData, richBody string) string {
 	nd.Body = richBody
-	return FinalizeRichHTMLWithID(InsertRichHr(notify.BuildNotificationText(nd)), int64(999999999999))
+	return FinalizeRichHTMLWithID(InsertRichHr(notify.BuildNotificationText(nd)), splitWorstCaseArchiveID)
 }
 
-// assertPageValid checks every send-time invariant for one wrapped page: the finalized rich payload is
-// ≤ richMax runes AND ≤ 500 blocks, and the legacy payload is ≤ 4096 runes.
+// assertPageValid checks the rich rune, byte, and block budgets and the legacy rune budget.
 func assertPageValid(t *testing.T, nd notify.NotificationData, richBody, legacyBody string, richMax int, page, total int) {
 	t.Helper()
 	ndPage := nd
@@ -120,6 +118,9 @@ func assertPageValid(t *testing.T, nd notify.NotificationData, richBody, legacyB
 	richFinal := finalizedRich(ndPage, richBody)
 	if n := utf8.RuneCountInString(richFinal); n > richMax {
 		t.Errorf("page %d/%d finalized rich runes %d > richMax %d", page, total, n, richMax)
+	}
+	if n := len(richFinal); n > richMaxBytes {
+		t.Errorf("page %d/%d finalized rich bytes %d > limit %d", page, total, n, richMaxBytes)
 	}
 	if b := countBlocks(richFinal); b > richBlockLimit {
 		t.Errorf("page %d/%d finalized rich blocks %d > limit %d", page, total, b, richBlockLimit)
@@ -137,6 +138,31 @@ func assertPageValid(t *testing.T, nd notify.NotificationData, richBody, legacyB
 	// Legacy must NEVER carry the rich-only boundary/collapse tags.
 	if strings.Contains(legacyText, "<hr/>") || strings.Contains(legacyText, "<details>") || strings.Contains(legacyText, "<summary>") {
 		t.Errorf("page %d/%d legacy payload must not contain <hr/>/<details>/<summary>; got %q", page, total, legacyText)
+	}
+}
+
+func TestRichLegacyPageFits_FinalPayloadBoundaries(t *testing.T) {
+	nd := notify.NotificationData{
+		Event: "SessionSend", SendFrom: "notes<&>", TmuxTarget: "%8", ContextUsedPct: -1,
+		Page: 10, TotalPages: 12, DeliveryStatus: "unconfirmed",
+	}
+	const richShell = "<p>x</p>"
+	richSpace := 32000 - len(finalizedRich(nd, richShell))
+	richBody := "<p>x" + strings.Repeat("🙂", richSpace/4) + strings.Repeat("x", richSpace%4) + "</p>"
+	overRich := strings.Replace(richBody, "</p>", "x</p>", 1)
+	if final := finalizedRich(nd, richBody); len(final) != 32000 || utf8.RuneCountInString(final) >= splitRichMax ||
+		countBlocks(final) >= richBlockLimit || !strings.Contains(final, "#9223372036854775807") {
+		t.Fatal("fixture must reach only the finalized rich byte limit, including the reserved archive ID")
+	}
+	if !richLegacyPageFits(nd, splitRichMax, richBody, "fallback") || richLegacyPageFits(nd, splitRichMax, overRich, "fallback") {
+		t.Fatal("expected the rich byte limit to accept 32000 bytes and reject 32001 bytes")
+	}
+
+	legacy := nd
+	legacy.Body = "x"
+	legacyBody := strings.Repeat("甲", 4096-utf8.RuneCountInString(notify.BuildNotificationText(legacy))+1)
+	if !richLegacyPageFits(nd, splitRichMax, richBody, legacyBody) || richLegacyPageFits(nd, splitRichMax, richBody, legacyBody+"甲") {
+		t.Fatal("expected the complete legacy page to fit at 4096 runes and overflow at 4097 runes")
 	}
 }
 
@@ -163,21 +189,23 @@ func TestSplitRichLegacyBodyPages_PairedEqualLength(t *testing.T) {
 	if len(chunks) < 2 {
 		t.Fatalf("expected the body to split into >=2 pages, got %d", len(chunks))
 	}
-	// Content preservation: every "Paragraph number N" marker must appear exactly once across the pages,
-	// in both dialects.
-	richJoined := strings.Join(chunks, "\n")
-	legacyJoined := strings.Join(legacy, "\n")
-	for i := 0; i < 200; i++ {
-		marker := fmt.Sprintf("Paragraph number %d ", i)
-		if c := strings.Count(richJoined, marker); c != 1 {
-			t.Errorf("rich pages: marker %q appears %d times, want 1", marker, c)
-		}
-		if c := strings.Count(legacyJoined, marker); c != 1 {
-			t.Errorf("legacy pages: marker %q appears %d times, want 1", marker, c)
-		}
-	}
+	markers := regexp.MustCompile(`Paragraph number [0-9]+ `)
+	next := 0
 	for i := range chunks {
 		assertPageValid(t, nd, chunks[i], legacy[i], richMax, i+1, len(chunks))
+		richMarkers, legacyMarkers := markers.FindAllString(chunks[i], -1), markers.FindAllString(legacy[i], -1)
+		if !slices.Equal(richMarkers, legacyMarkers) {
+			t.Errorf("page %d covers different paragraphs: rich=%v legacy=%v", i+1, richMarkers, legacyMarkers)
+		}
+		for _, marker := range richMarkers {
+			if want := fmt.Sprintf("Paragraph number %d ", next); marker != want {
+				t.Errorf("page %d marker = %q, want %q", i+1, marker, want)
+			}
+			next++
+		}
+	}
+	if next != 200 {
+		t.Errorf("pages contained %d paragraphs, want 200", next)
 	}
 }
 
@@ -191,7 +219,7 @@ func TestSplitRichLegacyLiteralBodyPages_PagedNotice(t *testing.T) {
 		openCode, closeCode = "<pre><code>", "</code></pre>"
 	)
 	paragraph := "Review <ticket> & **notes**. 你好🙂\n\n\n\t- Keep `code` literal.\n"
-	prompt := "\n\n\t" + ArchiveIDPlaceholder + "\n" + strings.Repeat(paragraph, 4) + "\n\tPreserve indentation."
+	prompt := "\n\n\ttgcli-archive-id\n" + strings.Repeat(paragraph, 4) + "\n\tPreserve indentation."
 	nd := notify.NotificationData{Event: "Cron", CronJobID: "ac65777c", CronName: "review-probe", ContextUsedPct: -1}
 	for _, tc := range []struct {
 		name   string
@@ -214,6 +242,13 @@ func TestSplitRichLegacyLiteralBodyPages_PagedNotice(t *testing.T) {
 				page.Page, page.Body = i+1, legacy[i]
 				richPages[i] = finalizedRich(page, rich[i])
 				legacyPages[i] = notify.BuildNotificationText(page)
+				_, richCode, richHasCode := strings.Cut(richPages[i], openCode)
+				_, legacyCode, legacyHasCode := strings.Cut(legacyPages[i], openCode)
+				richFragment, _, _ := strings.Cut(richCode, closeCode)
+				legacyFragment, _, _ := strings.Cut(legacyCode, closeCode)
+				if richHasCode != legacyHasCode || richFragment != legacyFragment {
+					t.Errorf("page %d has different literal prompt fragments in its rich and legacy bodies", i+1)
+				}
 			}
 			for _, dialect := range []struct {
 				name, separator string

@@ -8,7 +8,7 @@ type ToolUseMsgEntry struct {
 	// resolves to the delivered TG message id via MsgIDMap on the Message FIFO. Replaces the old
 	// cross-op TG MsgID field (INV4).
 	InternalID int64
-	ChatID     int64
+	ChatID     int64 // actual destination, initialized by the send on the Message FIFO
 	TopicID    int
 	Body       string // Original tool notification body from PreToolUse
 	Rich       bool   // true = message was sent as rich (Bot API 10.1), edits must match

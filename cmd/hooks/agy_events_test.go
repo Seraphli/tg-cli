@@ -46,9 +46,9 @@ func newAGYEventTest(t *testing.T) *agyEventTest {
 	h := &agyEventTest{bs: bs, server: server, payload: p}
 	h.cb = Callbacks{
 		TypingLog: func(string, ...interface{}) {},
-		SendEventNotification: func(_ *types.BotState, _ *tele.Chat, _, _, event, _, _, _, body, _, _ string, _ int) int {
+		SendEventNotification: func(_ *types.BotState, _ *tele.Chat, _, _, event, _, _, _, body, _, _ string, _ int) *tele.Message {
 			h.notices = append(h.notices, agyEventNotice{event, body})
-			return len(h.notices)
+			return &tele.Message{ID: len(h.notices)}
 		},
 	}
 	return h

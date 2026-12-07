@@ -87,7 +87,17 @@ func newAGYInputTest(t *testing.T, screen string, state AGYInputState) (SafeInje
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	const chatID, topicID = 42, 17
 	server := tgfake.New(t)
+	messageReply := func(map[string]interface{}) tgfake.Reply {
+		return tgfake.Reply{Result: map[string]interface{}{
+			"message_id":        9001,
+			"chat":              map[string]interface{}{"id": chatID},
+			"message_thread_id": topicID,
+		}}
+	}
+	server.On("sendRichMessage", messageReply)
+	server.On("editMessageText", messageReply)
 	p := SafeInjectTextParams{
 		Bot:             server.Bot(t),
 		SessionState:    stores.NewSessionStateStore(t.TempDir()),
@@ -97,7 +107,7 @@ func newAGYInputTest(t *testing.T, screen string, state AGYInputState) (SafeInje
 		StopCooldown:    stores.NewStopCooldownStore(),
 		ReactionTracker: stores.NewReactionTrackerStore(),
 		HookRunning:     stores.NewHookRunningStateStore(),
-		ResolveChat:     func(string) (*tele.Chat, string, int) { return &tele.Chat{ID: 42}, "42", 17 },
+		ResolveChat:     func(string) (*tele.Chat, string, int) { return &tele.Chat{ID: chatID}, fmt.Sprint(chatID), topicID },
 		FormatPaneID:    func(string) string { return target.PaneID },
 	}
 	p.SessionState.Add("native-session", tmux, dir, "")
@@ -735,6 +745,16 @@ func TestAGYCompactAndMediaQueueInOrder(t *testing.T) {
 			}
 			if server.Count("setMessageReaction") != 0 || server.Count("sendRichMessage") != 1 || server.Count("editMessageText") != 1 {
 				t.Fatalf("unexpected Telegram calls while queueing: %v", server.Methods())
+			}
+			calls := server.Calls()
+			if len(calls) != 2 || calls[0].Method != "sendRichMessage" || calls[1].Method != "editMessageText" {
+				t.Fatalf("unexpected Telegram call order while queueing: %v", server.Methods())
+			}
+			if fmt.Sprint(calls[0].Params["chat_id"]) != "42" || fmt.Sprint(calls[0].Params["message_thread_id"]) != "17" {
+				t.Fatalf("preview sent to chat %v, topic %v, want chat 42, topic 17", calls[0].Params["chat_id"], calls[0].Params["message_thread_id"])
+			}
+			if fmt.Sprint(calls[1].Params["chat_id"]) != "42" || fmt.Sprint(calls[1].Params["message_id"]) != "9001" {
+				t.Fatalf("preview edited in chat %v, message %v, want chat 42, message 9001", calls[1].Params["chat_id"], calls[1].Params["message_id"])
 			}
 			assertNoAGYInput(t, keys)
 		})

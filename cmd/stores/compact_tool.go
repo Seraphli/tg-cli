@@ -1,8 +1,11 @@
 package stores
 
 import (
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/Seraphli/tg-cli/internal/notify"
 )
 
 // CompactToolEntry tracks the current compact tool notification message for a session.
@@ -14,24 +17,23 @@ type CompactToolEntry struct {
 	ChatID     int64
 	TopicID    int
 	Lines      []string
-	Rich       bool // true = message was first sent as rich (Bot API 10.1); all edits must match
+	Rich       bool // format of the last successful send or edit
 	// The edit state below is shared by the Hook FIFO (a new line), the stream ticker and the Message FIFO (the
 	// edit): every access goes through the store methods, under the store lock.
-	Text       string    // latest full text of the message (all lines so far)
-	Tool       string    // tool of the last line (log only)
-	LineCount  int       // number of lines in Text (log only)
-	Dirty      bool      // Text is newer than the message on Telegram
-	LastEdit   time.Time // last send or edit of the message: the edit window starts here
-	FloodUntil time.Time // after a FloodError: no edit before this time
-	Seq        int64     // number of edits taken so far
-	Applied    int64     // Seq of the newest edit that ran (Claim)
+	Data       notify.NotificationData // latest notification, with all lines in Body
+	Tool       string                  // tool of the last line (log only)
+	Dirty      bool                    // Data is newer than the message on Telegram
+	LastEdit   time.Time               // last send or edit of the message: the edit window starts here
+	FloodUntil time.Time               // after a FloodError: no edit before this time
+	Seq        int64                   // number of edits taken so far
+	Applied    int64                   // Seq of the newest edit that ran (Claim)
 }
 
 // CompactEdit is one edit of a compact tool message.
 type CompactEdit struct {
 	InternalID int64
-	ChatID     int64
-	Text       string
+	TopicID    int
+	Data       notify.NotificationData
 	Tool       string
 	Lines      int
 	Wait       time.Duration // flood wait still running when the edit was taken
@@ -43,7 +45,7 @@ type CompactEdit struct {
 func (e *CompactToolEntry) take(now time.Time) CompactEdit {
 	e.Dirty, e.LastEdit = false, now
 	e.Seq++
-	return CompactEdit{InternalID: e.InternalID, ChatID: e.ChatID, Text: e.Text, Tool: e.Tool, Lines: e.LineCount, Wait: max(e.FloodUntil.Sub(now), 0), Seq: e.Seq, entry: e}
+	return CompactEdit{InternalID: e.InternalID, TopicID: e.TopicID, Data: e.Data, Tool: e.Tool, Lines: len(e.Lines), Wait: max(e.FloodUntil.Sub(now), 0), Seq: e.Seq, entry: e}
 }
 
 // Claim reports whether the edit may run: false when a newer edit of the same message already ran, because the
@@ -73,7 +75,12 @@ func (s *CompactToolStore) Get(sessionID string) (*CompactToolEntry, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	e, ok := s.entries[sessionID]
-	return e, ok
+	if !ok {
+		return nil, false
+	}
+	snapshot := *e
+	snapshot.Lines = slices.Clone(e.Lines)
+	return &snapshot, true
 }
 
 func (s *CompactToolStore) Store(sessionID string, entry *CompactToolEntry) {
@@ -88,13 +95,39 @@ func (s *CompactToolStore) Reset(sessionID string) {
 	delete(s.entries, sessionID)
 }
 
-// SetText stores the latest full text of the session's compact message and marks it dirty (a new tool line).
-func (s *CompactToolStore) SetText(sessionID, text, tool string, lines int) {
+// Append stores the newest line and complete notification data, marking the group dirty.
+func (s *CompactToolStore) Append(sessionID string, data notify.NotificationData, tool, line string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e, ok := s.entries[sessionID]; ok {
-		e.Text, e.Tool, e.LineCount, e.Dirty = text, tool, lines, true
+		e.Lines = append(e.Lines, line)
+		e.Data, e.Tool, e.Dirty = data, tool, true
 	}
+}
+
+// MarkDelivered records the actual destination and format for this message,
+// including when an ordered edit still holds the entry after the group closed.
+func (s *CompactToolStore) MarkDelivered(entry *CompactToolEntry, internalID, chatID int64, rich bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry.InternalID == internalID {
+		entry.ChatID, entry.Rich = chatID, rich
+	}
+}
+
+// Delivery reads the current delivery state when this edit reaches the Message FIFO.
+func (s *CompactToolStore) Delivery(edit CompactEdit) (chatID int64, rich bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if edit.entry.InternalID == edit.InternalID {
+		return edit.entry.ChatID, edit.entry.Rich
+	}
+	return 0, false
+}
+
+// MarkEditDelivered records a successful edit on the group that owns this snapshot.
+func (s *CompactToolStore) MarkEditDelivered(edit CompactEdit, chatID int64, rich bool) {
+	s.MarkDelivered(edit.entry, edit.InternalID, chatID, rich)
 }
 
 // TakeDue returns the edit of every dirty message whose window (since its last send or edit) and flood wait are
@@ -120,6 +153,17 @@ func (s *CompactToolStore) TakePending(sessionID string) *CompactEdit {
 	return s.takePendingLocked(sessionID)
 }
 
+// TakePendingFor takes an edit only if the group captured by the caller is
+// still current. A stream render can discover an additional send on the FIFO.
+func (s *CompactToolStore) TakePendingFor(sessionID string, internalID int64) *CompactEdit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.entries[sessionID]; internalID == 0 || e == nil || e.InternalID != internalID {
+		return nil
+	}
+	return s.takePendingLocked(sessionID)
+}
+
 func (s *CompactToolStore) takePendingLocked(sessionID string) *CompactEdit {
 	e, ok := s.entries[sessionID]
 	if !ok || !e.Dirty {
@@ -130,9 +174,9 @@ func (s *CompactToolStore) takePendingLocked(sessionID string) *CompactEdit {
 }
 
 // ResetAndTake atomically discards the session's compact entry and returns the discarded entry's InternalID (0
-// if none) and its pending edit (nil when clean). The caller (Hook FIFO, INV5) enqueues ONE Message-FIFO op that
-// runs the pending edit and then the msg:id-delete for the returned id, so both are ordered after any prior ops
-// on that id and before anything enqueued later.
+// if none) and its pending edit. A snapshot taken but not yet claimed also counts as pending. The caller (Hook
+// FIFO, INV5) enqueues ONE Message-FIFO op that runs the pending edit and then the msg:id-delete for the returned
+// id, so both are ordered after any prior ops on that id and before anything enqueued later.
 func (s *CompactToolStore) ResetAndTake(sessionID string) (int64, *CompactEdit) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -140,7 +184,11 @@ func (s *CompactToolStore) ResetAndTake(sessionID string) (int64, *CompactEdit) 
 	if !ok {
 		return 0, nil
 	}
-	pending := s.takePendingLocked(sessionID)
+	var pending *CompactEdit
+	if e.Dirty || e.Seq > e.Applied {
+		edit := e.take(time.Now())
+		pending = &edit
+	}
 	delete(s.entries, sessionID)
 	return e.InternalID, pending
 }

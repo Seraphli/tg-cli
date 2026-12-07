@@ -4,9 +4,11 @@ package handlers
 // These bridge cmd/helpers functions with BotState fields.
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +26,7 @@ import (
 )
 
 // CaptureHeader is the standard header prefix for pane capture messages.
-const CaptureHeader = "📺 Pane Capture\n"
+const CaptureHeader = helpers.CaptureHeader
 
 // captureTailLines is the number of pane lines the collapsed view of a pane capture shows; CaptureCollapsedHeader is the header of that view (the expanded view has CaptureHeader).
 const captureTailLines = 12
@@ -92,13 +94,6 @@ func doCancelPerm(bs *types.BotState, snap stores.EntrySnapshot) string {
 	}, snap)
 }
 
-// doCancelAsk cancels an AskUserQuestion (TG-button path — real msgID from callback).
-func doCancelAsk(bs *types.BotState, msgID int) string {
-	return helpers.DoCancelAsk(bs.Bot, bs.PendingWait, bs.PendingMsgStore, func(text string) (*injector.TmuxTarget, error) {
-		return helpers.ExtractTmuxTargetFromText(text)
-	}, msgID)
-}
-
 // doDecidePerm resolves a PermissionRequest (TG-button path — real msgID from callback).
 func doDecidePerm(bs *types.BotState, snap stores.EntrySnapshot, decision string) (*helpers.PermDecision, error) {
 	return helpers.DoDecidePerm(
@@ -108,16 +103,6 @@ func doDecidePerm(bs *types.BotState, snap stores.EntrySnapshot, decision string
 		snap,
 		decision,
 	)
-}
-
-// doRespondAsk responds to AskUserQuestion (TG-button path — real msgID from callback).
-func doRespondAsk(bs *types.BotState, msgID int, answers map[string]string, frozenLabel string) error {
-	return helpers.DoRespondAsk(bs.Bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, msgID, answers, frozenLabel)
-}
-
-// doChatAsk handles chat mode for AskUserQuestion (TG-button path — real msgID from callback).
-func doChatAsk(bs *types.BotState, msgID int) error {
-	return helpers.DoChatAsk(bs.Bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, msgID)
 }
 
 // handlePermCommand handles /bot_perm_<cmd>.
@@ -166,53 +151,63 @@ func inTopic(topicID int, opts ...interface{}) []interface{} {
 	return append([]interface{}{&tele.SendOptions{ThreadID: topicID}}, opts...)
 }
 
-// SendCaptureReply builds a pane-capture message (header + chunks + collapse button,
-// with pagination when multi-page), sends it to topicID (0 = no topic), stores the PageEntry, and returns the
-// sent message. Shared by handleCaptureCommand (the /p TG path) and the /test/capture_message endpoint
-// so tests exercise the exact production message-building code.
-//
-// Capture is sent as a RICH message (Bot API 10.1, RetrySendRich) WITHOUT a <pre> code block: the raw
-// terminal content is HTML-escaped and streamed as rich text, so the body may be up to RichMaxRunes
-// (~30000, headroom under the 32768 API limit) rather than the 4096-char plain cap. Escaping BEFORE
-// SplitBody is also load-bearing: raw terminal output contains tag-like sequences (e.g. <b>, <td>)
-// that made SplitBody loop forever on large captures (the /p hang); escaping strips the raw '<'/'>'
-// so SplitBody sees no tags. The stored chunks are already escaped; collapsibleBody renders capture
-// (Rich) entries as-is (no <pre>).
-//
-// collapsed true sends the collapsed view (CaptureCollapsedHeader and the last captureTailLines lines of the capture, HTML-escaped, with the buttons "📖 Expand" and "🗑 Delete"), false the expanded view (CaptureHeader, the last page and its page keyboard). The rewind sends collapsed; /p, /bot_capture and /test/capture_message send expanded. The collapsed text is stored in the PageEntry (CollapsedText), so that Collapse shows the same lines.
+// SendCaptureReply sends a pane capture on its last page, or collapsed for rewind.
 func SendCaptureReply(bot *tele.Bot, chat *tele.Chat, topicID int, pages *stores.PageCacheStore, content string, collapsed bool) (*tele.Message, error) {
-	content = helpers.ShortenSeparators(content)
-	header := CaptureHeader
 	cfg, _ := config.LoadAppConfig()
-	richMax := 30000
-	if cfg.RichMaxRunes > 0 {
-		richMax = cfg.RichMaxRunes
+	entry := &stores.PageEntry{
+		Source: &stores.PageSource{Raw: content}, Header: CaptureHeader,
+		Rich: true, TopicID: topicID, Collapsed: collapsed,
 	}
-	maxBody := richMax - len([]rune(header)) - 100
-	if maxBody < 500 {
-		maxBody = 500
+	if err := rebuildCapturePages(entry, helpers.PageRich, cfg.RichMaxRunes); err != nil {
+		return nil, err
 	}
-	chunks := helpers.SplitBody(markdown.EscapeHTML(content), maxBody)
-	lastPage := len(chunks)
-	entry := &stores.PageEntry{Chunks: chunks, Header: header, Rich: true, CurrentPage: lastPage, Collapsed: collapsed,
-		CollapsedText: CaptureCollapsedHeader + markdown.EscapeHTML(captureTail(content))}
-	text, kb := header+chunks[lastPage-1], &tele.ReplyMarkup{}
-	switch {
-	case collapsed:
-		text = entry.CollapsedText
-		kb.Inline(CaptureExtraRow(true, false))
-	case lastPage == 1:
-		kb.Inline(CaptureExtraRow(true, true))
-	default:
-		kb = helpers.BuildPageKeyboardWithExtra(lastPage, len(chunks), []tele.Row{CaptureExtraRow(true, true)})
+	entry.CurrentPage = len(entry.Chunks)
+	text, _, markup := buildPageView(entry)
+	var delivery helpers.RichDelivery
+	sent, err := helpers.RetrySendRich(bot, chat, text, helpers.RichSendOpts{
+		TopicID: topicID, Markup: markup, SkipEntityDetection: true, LegacyHTML: text, Delivery: &delivery,
+	})
+	if errors.Is(err, helpers.ErrLegacyPageLimit) {
+		if err := rebuildCapturePages(entry, helpers.PageLegacy, 0); err != nil {
+			return nil, err
+		}
+		entry.CurrentPage = len(entry.Chunks)
+		text, _, markup = buildPageView(entry)
+		sent, err = helpers.RetrySend(bot, chat, text, &tele.SendOptions{
+			ThreadID: topicID, ParseMode: tele.ModeHTML, ReplyMarkup: markup,
+		})
+		delivery.Legacy = true
 	}
-	sent, err := helpers.RetrySendRich(bot, chat, text, helpers.RichSendOpts{TopicID: topicID, Markup: kb, SkipEntityDetection: true, LegacyHTML: text})
 	if err != nil {
 		return nil, err
 	}
+	if sent == nil || sent.ID == 0 {
+		return nil, errors.New("capture send returned no message ID")
+	}
+	entry.Rich = !delivery.Legacy
 	pages.Store(helpers.MessageChatID(sent, chat), sent.ID, "", entry)
-	logger.Info(fmt.Sprintf("Capture reply sent: chat=%s msg_id=%d chunks=%d collapsed=%v", chat.Recipient(), sent.ID, len(chunks), collapsed))
+	logger.Info(fmt.Sprintf("Capture reply sent: chat=%s msg_id=%d chunks=%d collapsed=%v", chat.Recipient(), sent.ID, len(entry.Chunks), collapsed))
 	return sent, nil
+}
+
+func rebuildCapturePages(entry *stores.PageEntry, format helpers.PageFormat, maxRunes int) error {
+	if err := helpers.BuildCollapsiblePages(entry, format, maxRunes); err != nil {
+		return err
+	}
+	tail := []rune(helpers.ShortenSeparators(captureTail(entry.Source.Raw)))
+	render := func(start int) string {
+		return CaptureCollapsedHeader + markdown.EscapeHTML(string(tail[start:]))
+	}
+	check := helpers.CheckLegacyPageHTML
+	if format == helpers.PageRich {
+		check = func(text string) error { return helpers.CheckRichPageHTML(text, maxRunes) }
+	}
+	if err := check(CaptureCollapsedHeader); err != nil {
+		return err
+	}
+	start := sort.Search(len(tail), func(i int) bool { return check(render(i)) == nil })
+	entry.CollapsedText = render(start)
+	return nil
 }
 
 // captureTail is the last captureTailLines lines of a pane capture with the trailing blank lines dropped: the body of the collapsed view.
@@ -729,24 +724,6 @@ func appendBackButton(menu *tele.ReplyMarkup) {
 func appendDeleteButton(menu *tele.ReplyMarkup) {
 	btn := menu.Data("🗑 Delete", "del")
 	menu.InlineKeyboard = append(menu.InlineKeyboard, []tele.InlineButton{*btn.Inline()})
-}
-
-// CaptureExtraRow builds the collapse/expand row for capture/@-forward messages,
-// appending 🗑 Delete only for pane-capture entries (isCapture). Shared by the
-// ce/p callbacks, SendCaptureReply, and the test endpoint so all paths match.
-func CaptureExtraRow(isCapture, expanded bool) tele.Row {
-	mk := &tele.ReplyMarkup{}
-	var btn tele.Btn
-	if expanded {
-		btn = mk.Data("📗 Collapse", "ce", "c")
-	} else {
-		btn = mk.Data("📖 Expand", "ce", "e")
-	}
-	row := tele.Row{btn}
-	if isCapture {
-		row = append(row, mk.Data("🗑 Delete", "del"))
-	}
-	return row
 }
 
 // SendSettingsMenu sends the top-level settings menu to chat (topic topicID, 0 = no topic), records it in

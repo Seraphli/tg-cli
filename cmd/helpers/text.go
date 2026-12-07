@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -84,41 +85,154 @@ func openingTags(open []string) string {
 	return b.String()
 }
 
-// blockTags are tags that count toward the 500-block limit (inclusive per the API spec).
-// Each opening <li>, <tr>, <blockquote>, <details>, and any block element = 1.
+// blockTags are the explicit tags counted by the original generic body splitter.
 var blockTags = map[string]bool{
 	"li": true, "tr": true, "blockquote": true, "details": true,
 	"p": true, "h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
 	"pre": true, "ul": true, "ol": true, "table": true, "aside": true, "footer": true,
 }
 
-// countBlocks counts block elements (inclusive) toward the 500-block API limit.
-// Each opening tag in blockTags counts as 1.
+func isRichBlock(name string) bool {
+	switch name {
+	case "hr", "tg-math-block", "img", "video", "audio", "figcaption", "tg-map", "tg-collage", "tg-slideshow", "tg-thinking":
+		return true
+	default:
+		return blockTags[name]
+	}
+}
+
+type htmlTag struct {
+	name    string
+	end     int
+	closing bool
+	void    bool
+}
+
+func asciiLetter(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+}
+
+func asciiDigit(c byte) bool {
+	return '0' <= c && c <= '9'
+}
+
+// readHTMLTag reads one complete tag or comment at the start of s. end is
+// relative to s, or zero for literal '<' and incomplete tags.
+func readHTMLTag(s string) htmlTag {
+	if strings.HasPrefix(s, "<!--") {
+		end := strings.Index(s[4:], "-->")
+		if end < 0 {
+			return htmlTag{end: len(s), void: true}
+		}
+		return htmlTag{end: end + 7, void: true}
+	}
+	i := 1
+	closing := len(s) > i && s[i] == '/'
+	if closing {
+		i++
+	}
+	if len(s) <= i || !asciiLetter(s[i]) {
+		return htmlTag{}
+	}
+	start := i
+	for i < len(s) && (asciiLetter(s[i]) || asciiDigit(s[i]) || s[i] == '-') {
+		i++
+	}
+	name := strings.ToLower(s[start:i])
+	var quote byte
+	for ; i < len(s); i++ {
+		if quote != 0 {
+			if s[i] == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch s[i] {
+		case '\'', '"':
+			quote = s[i]
+		case '<':
+			return htmlTag{}
+		case '>':
+			void := s[i-1] == '/'
+			switch name {
+			case "br", "hr", "img", "input", "source":
+				void = true
+			}
+			return htmlTag{name: name, end: i + 1, closing: closing, void: void}
+		}
+	}
+	return htmlTag{}
+}
+
+// countBlocks includes explicit and implicit paragraphs, including inside
+// nested containers. A <br> stays within the current paragraph.
 func countBlocks(html string) int {
+	return countHTMLBlocks(html, true)
+}
+
+func countHTMLBlocks(html string, final bool) int {
+	type scope struct {
+		tag       string
+		paragraph bool
+		active    bool
+	}
 	count := 0
-	s := html
-	for {
-		lt := strings.Index(s, "<")
-		if lt < 0 {
-			break
+	stack := []scope{{paragraph: final}}
+	for html != "" {
+		i := strings.IndexByte(html, '<')
+		if i < 0 {
+			i = len(html)
 		}
-		gt := strings.Index(s[lt:], ">")
-		if gt < 0 {
-			break
+		tag := htmlTag{}
+		if i == 0 {
+			tag = readHTMLTag(html)
+			if tag.end == 0 {
+				i = 1
+			}
 		}
-		tag := s[lt+1 : lt+gt]
-		s = s[lt+gt+1:]
-		if strings.HasPrefix(tag, "/") || strings.HasPrefix(tag, "!") {
+		parent := &stack[len(stack)-1]
+		if i > 0 {
+			if parent.paragraph && !parent.active && strings.TrimSpace(html[:i]) != "" {
+				parent.active = true
+				count++
+			}
+			html = html[i:]
 			continue
 		}
-		// Extract tag name (first field, strip attributes)
-		fields := strings.Fields(tag)
-		if len(fields) == 0 {
+		html = html[tag.end:]
+		if !final {
+			if !tag.closing && blockTags[tag.name] {
+				count++
+			}
 			continue
 		}
-		name := strings.ToLower(strings.TrimRight(fields[0], "/"))
-		if blockTags[name] {
+		if tag.closing {
+			for j := len(stack) - 1; j > 0; j-- {
+				if stack[j].tag == tag.name {
+					stack = stack[:j]
+					break
+				}
+			}
+			continue
+		}
+		if isRichBlock(tag.name) {
+			parent.active = false
 			count++
+			if !tag.void {
+				switch tag.name {
+				case "details", "li", "blockquote", "tg-thinking":
+					stack = append(stack, scope{tag: tag.name, paragraph: true})
+				default:
+					stack = append(stack, scope{tag: tag.name})
+				}
+			}
+			continue
+		}
+		switch tag.name {
+		case "summary", "cite", "caption", "td", "th":
+			if !tag.void {
+				stack = append(stack, scope{tag: tag.name})
+			}
 		}
 	}
 	return count
@@ -129,7 +243,7 @@ const richBlockLimit = 500
 
 // chunkFits returns true when s satisfies both the rune limit and the block count limit.
 func chunkFits(s string, maxRuneLen int) bool {
-	return len([]rune(s)) <= maxRuneLen && countBlocks(s) <= richBlockLimit
+	return len([]rune(s)) <= maxRuneLen && countHTMLBlocks(s, false) <= richBlockLimit
 }
 
 // SplitBody splits body text into chunks fitting within maxRuneLen runes AND within the
@@ -207,7 +321,7 @@ func splitBody(body string, maxRuneLen int, preferHTMLLineBreak bool) []string {
 		// If block count of the candidate chunk still exceeds the limit, find a
 		// smaller split point by walking back until countBlocks fits.
 		// Split point is always AFTER a '>' or '\n' so the part is never cut mid-tag.
-		for end > 1 && countBlocks(string(runes[:end])) > richBlockLimit {
+		for end > 1 && countHTMLBlocks(string(runes[:end]), false) > richBlockLimit {
 			// Walk backward past current position to find the end of a complete tag ('>') or a newline.
 			// We stop when runes[end-1] is '>' or '\n', meaning runes[:end] ends cleanly.
 			end--
@@ -297,10 +411,8 @@ func ShortenSeparators(s string) string {
 // legacyMaxRunes is the Telegram parse_mode=HTML message limit (4096 runes, inclusive).
 const legacyMaxRunes = 4096
 
-// splitWorstCaseArchiveID is a fixed 12-digit sentinel archive ID used ONLY to size the header for the
-// fits() upper bound: FinalizeRichHTMLWithID injects "🆔 #<id>" into the collapsed metadata block, so
-// the widest realistic id must be reserved when checking whether a page fits under richMax.
-const splitWorstCaseArchiveID = int64(999999999999)
+// splitWorstCaseArchiveID reserves the widest possible positive archive ID.
+const splitWorstCaseArchiveID = math.MaxInt64
 
 // InsertRichHr inserts a rich-dialect "<hr/>" at the header/body boundary — the FIRST blank-line
 // separator ("\n\n") that follows the header block. BuildNotificationText joins the header lines and the
@@ -318,20 +430,19 @@ func InsertRichHr(text string) string {
 
 func richLegacyPageFits(nd notify.NotificationData, richMax int, richBody, legacyBody string) bool {
 	nd.Body = richBody
-	richHTML := FinalizeRichHTMLWithID(InsertRichHr(notify.BuildNotificationText(nd)), splitWorstCaseArchiveID)
-	if utf8.RuneCountInString(richHTML) > richMax || countBlocks(richHTML) > richBlockLimit {
+	if CheckRichPageHTML(InsertRichHr(notify.BuildNotificationText(nd)), richMax) != nil {
 		return false
 	}
 	nd.Body = legacyBody
-	return utf8.RuneCountInString(notify.BuildNotificationText(nd)) <= legacyMaxRunes
+	return CheckLegacyPageHTML(notify.BuildNotificationText(nd)) == nil
 }
 
 // SplitRichLegacyBodyPages is the paired raw-Markdown page builder for Cron/SessionSend rich
 // notifications. Unlike SplitBody (which operates on already-rendered HTML), it splits the RAW Markdown
 // body into pages such that EACH page, when wrapped in the neutral BuildNotificationText header and
-// rendered in BOTH dialects, fits: the rich payload ≤ richMax runes AND ≤ 500 blocks after the full
-// send-time finalize (InsertRichHr + FinalizeRichHTMLWithID with a worst-case archive id), and the legacy
-// payload ≤ 4096 runes. Returns EQUAL-LENGTH paired BODY chunks: chunks[i] = RenderRichHTML(page_i),
+// rendered in BOTH dialects, fits: the rich payload meets the rune, byte, and block budgets after
+// finalization with a worst-case archive ID, and the legacy payload fits within 4096 runes.
+// Returns EQUAL-LENGTH paired BODY chunks: chunks[i] = RenderRichHTML(page_i),
 // legacyChunks[i] = RenderTelegramHTML(page_i). The header/marker is added by the caller at wrap time.
 //
 // Single pass: the pagination "(N/M)" marker widens the header, so the fits() check uses ndMaxMarker —
@@ -465,12 +576,10 @@ func SplitRichLegacyLiteralBodyPages(before, literal, after string, nd notify.No
 	if err := appendMarkdown(before); err != nil {
 		return nil, nil, err
 	}
-	// Escape the first byte of the sentinel so rich finalization cannot treat code as archive metadata.
-	escapedArchiveID := fmt.Sprintf("&#%d;%s", ArchiveIDPlaceholder[0], ArchiveIDPlaceholder[1:])
 	for {
 		withLiteral := func(n int) bodyPair {
 			escaped := markdown.EscapeHTML(string(runes[:n]))
-			code := "<pre><code>" + strings.ReplaceAll(escaped, ArchiveIDPlaceholder, escapedArchiveID) + "</code></pre>"
+			code := "<pre><code>" + escaped + "</code></pre>"
 			return join(current, bodyPair{code, code})
 		}
 		n := min(len(runes), richMax, legacyMaxRunes)

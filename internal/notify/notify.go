@@ -1470,15 +1470,21 @@ func NotificationBodyBudget(data *NotificationData, configured int, rich bool) i
 	if budget >= minBody {
 		return budget
 	}
-	data.Project, data.CWD, data.CLICommand = "", "", ""
-	data.AgentName, data.ToolName, data.SendFrom = "", "", ""
-	data.ContextUsedPct = -1
-	data.ContextUsedTokens, data.ContextWindowSize = 0, 0
+	data.ClearOptionalMetadata()
+	data.ToolName = ""
 	budget = defaultLimit - HeaderLen(*data) - margin
 	if budget < minBody {
 		return 0
 	}
 	return budget
+}
+
+// ClearOptionalMetadata omits ancillary header fields while retaining the status, tool, and pane.
+func (data *NotificationData) ClearOptionalMetadata() {
+	data.Project, data.CWD, data.CLICommand = "", "", ""
+	data.AgentName, data.SendFrom = "", ""
+	data.ContextUsedPct = -1
+	data.ContextUsedTokens, data.ContextWindowSize = 0, 0
 }
 
 func BuildPermissionText(data PermissionData) string {
@@ -1691,11 +1697,11 @@ func buildToolNotifyBody(toolName string, toolInput json.RawMessage, cwd string)
 
 // BuildToolNotifyText formats a full tool call notification: the args body wrapped in a collapsed
 // <details> block with a "🔧 <tool>" summary. A no-arg tool (empty body) returns a name-only skeleton
-// so the notification is still sent (Fix 13a); an unparseable tool_input returns the raw text.
+// so the notification is still sent (Fix 13a); unparseable tool_input is displayed as literal text.
 func BuildToolNotifyText(toolName string, toolInput json.RawMessage, cwd string) string {
 	body, parsed := buildToolNotifyBody(toolName, toolInput, cwd)
 	if !parsed {
-		return body
+		return markdown.EscapeHTML(body)
 	}
 	if body == "" {
 		return "🔧 " + markdown.EscapeRich(toolName)
@@ -1941,6 +1947,15 @@ func BuildToolResultText(toolName string, toolResponse json.RawMessage) string {
 }
 
 func BuildQuestionText(data QuestionData) string {
+	return buildQuestionText(data, false)
+}
+
+// BuildQuestionDescriptionText renders the complete numbered text for a split question.
+func BuildQuestionDescriptionText(data QuestionData) string {
+	return buildQuestionText(data, true)
+}
+
+func buildQuestionText(data QuestionData, numbered bool) string {
 	firstLine := "❓ Question"
 	if data.AgentName != "" {
 		firstLine = "❓ [" + escapeHeaderField(data.AgentName, 128) + "] Question"
@@ -1950,7 +1965,7 @@ func BuildQuestionText(data QuestionData) string {
 		CLICommand: data.CLICommand, ContextUsedPct: data.ContextUsedPct,
 		ContextUsedTokens: data.ContextUsedTokens, ContextWindowSize: data.ContextWindowSize,
 	})
-	if len(data.Questions) > 1 {
+	if len(data.Questions) > 1 || numbered {
 		for qIdx, q := range data.Questions {
 			multiTag := ""
 			if q.MultiSelect {
@@ -1959,7 +1974,11 @@ func BuildQuestionText(data QuestionData) string {
 			lines = append(lines, "", fmt.Sprintf("<b>Q%d: %s</b>%s", qIdx+1, markdown.EscapeHTML(q.Header), multiTag))
 			lines = append(lines, markdown.EscapeHTML(q.Question))
 			for i, opt := range q.Options {
-				lines = append(lines, fmt.Sprintf("%d. %s", i+1, markdown.EscapeHTML(opt.Label)))
+				prefix := fmt.Sprintf("%d.", i+1)
+				if numbered {
+					prefix = fmt.Sprintf("Q%d.%d", qIdx+1, i+1)
+				}
+				lines = append(lines, prefix+" "+markdown.EscapeHTML(opt.Label))
 				if opt.Description != "" {
 					lines = append(lines, "  → "+markdown.EscapeHTML(opt.Description))
 				}
@@ -1990,4 +2009,26 @@ func BuildQuestionText(data QuestionData) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+const QuestionChoicesTitle = "❓ Question choices"
+
+// BuildQuestionChoicesText renders bounded previews for the numbered controls.
+func BuildQuestionChoicesText(data QuestionData, previewRunes int) string {
+	lines := []string{QuestionChoicesTitle, "See the numbered details above."}
+	if previewRunes > 0 {
+		for i, q := range data.Questions {
+			preview := q.Question
+			if q.Header != "" {
+				preview = q.Header + " — " + preview
+			}
+			lines = append(lines, fmt.Sprintf("Q%d: %s", i+1, escapeHeaderField(preview, previewRunes)))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// QuestionOptionDisplayLabel keeps the keyboard label readable in both active and frozen cards.
+func QuestionOptionDisplayLabel(label string) string {
+	return truncateWithEllipsis(strings.Join(strings.Fields(label), " "), 48)
 }

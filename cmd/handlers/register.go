@@ -382,7 +382,7 @@ func Register(bs *types.BotState) {
 									answers["question"] = text
 								}
 								ccOutput := helpers.BuildAskCCOutput(waitEntry.Payload, answers)
-								frozenMarkup := helpers.BuildFrozenMarkup(pwSnap.Questions, "✅ Text answer")
+								frozenMarkup := helpers.BuildFrozenMarkup(pwSnap.Questions, "✅ Text answer", pwSnap.MsgText)
 								capturedUUID := pwSnap.UUID
 								won, _, _ := bs.PendingWait.ResolveIfUnresolved(pwSnap.UUID, stores.WaitEvent{
 									Type:   "answer",
@@ -390,10 +390,9 @@ func Register(bs *types.BotState) {
 								})
 								if won {
 									capturedMarkup := frozenMarkup
-									capturedRich := pwSnap.Rich
-									bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, editMsgText string, topicID int) {
+									bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, _ string, _ int) {
 										editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-										_, err := helpers.RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+										_, err := helpers.RetryEdit(bot, editMsg, capturedMarkup)
 										if err != nil {
 											logger.Error(fmt.Sprintf("CC command (reply): AskQ EDIT failed msg_id=%d err=%v", eID, err))
 										} else {
@@ -453,7 +452,7 @@ func Register(bs *types.BotState) {
 								answers["question"] = text
 							}
 							ccOutput := helpers.BuildAskCCOutput(waitEntry.Payload, answers)
-							frozenMarkup := helpers.BuildFrozenMarkup(pwSnap.Questions, "✅ Text answer")
+							frozenMarkup := helpers.BuildFrozenMarkup(pwSnap.Questions, "✅ Text answer", pwSnap.MsgText)
 							capturedUUID := pwSnap.UUID
 							won, _, _ := bs.PendingWait.ResolveIfUnresolved(pwSnap.UUID, stores.WaitEvent{
 								Type:   "answer",
@@ -461,10 +460,9 @@ func Register(bs *types.BotState) {
 							})
 							if won {
 								capturedMarkup := frozenMarkup
-								capturedRich := pwSnap.Rich
-								bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, editMsgText string, topicID int) {
+								bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, _ string, _ int) {
 									editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-									_, err := helpers.RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+									_, err := helpers.RetryEdit(bot, editMsg, capturedMarkup)
 									if err != nil {
 										logger.Error(fmt.Sprintf("CC command (group): AskQ EDIT failed msg_id=%d err=%v", eID, err))
 									} else {

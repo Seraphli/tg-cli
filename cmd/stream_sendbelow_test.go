@@ -1,14 +1,19 @@
 package cmd
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/notify"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
 
 // f25 SendBelowSinceTool placement-signal tests (a-g). The compact-tool cycle reset must fire iff a NEW TG text
@@ -266,7 +271,7 @@ func TestSendBelow_LifecycleRevalidation_RotatedEntry_NoStaleCommit(t *testing.T
 	e := ss.Msgs["m1"]
 	ss.DataMu.Unlock()
 	// A snapshotted job that WOULD send below (planned 1 > positioned 0).
-	jobs := []flushJob{{e: e, mid: "m1", chunks: []string{"hello"}, positionedAtSnapshot: 0, willSendBelow: true}}
+	jobs := []flushJob{{e: e, mid: "m1", pages: []helpers.SourcePage{{HTML: "hello"}}, positionedAtSnapshot: 0, willSendBelow: true}}
 	// The session resets (Rotate removes the entry) between the p1 release and the p3 commit.
 	bs.Streams.Rotate(sid, "next-prompt")
 	commitPositioned(ss, jobs)
@@ -275,5 +280,135 @@ func TestSendBelow_LifecycleRevalidation_RotatedEntry_NoStaleCommit(t *testing.T
 	}
 	if e.PositionedChunks != 0 {
 		t.Fatalf("(g) a rotated-away entry must NOT get a PositionedChunks commit, got %d", e.PositionedChunks)
+	}
+}
+
+func TestStreamG2ContinuationUsesActualFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		g2     bool
+		repeat int
+		pages  int
+	}{
+		{name: "rich", repeat: 9000, pages: 1},
+		{name: "same range", g2: true, repeat: 1800, pages: 1},
+		{name: "legacy reflow", g2: true, repeat: 9000, pages: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bs, tg, _ := newStreamDeliveryBot(t, 30000)
+			const sid, mid = "stream-g2", "m1"
+			bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: 1, TopicID: 42}, 0, "START", false)
+			streamFlush(bs, sid, false)
+			drainStream(t, bs, sid)
+			entry := bs.Streams.Session(sid).Msgs[mid]
+			first := entry.SentPages[0]
+			tg.On("editMessageText", func(p map[string]interface{}) tgfake.Reply {
+				if tc.g2 && p["rich_message"] != nil {
+					return tgfake.Reply{Err: notificationRichRejected}
+				}
+				return tgfake.Reply{Result: &struct{}{}}
+			})
+			added := strings.Repeat("水", tc.repeat)
+			bs.Streams.AppendExisting(sid, mid, "", 1, added, false)
+			streamFlush(bs, sid, false)
+			drainStream(t, bs, sid)
+			if len(entry.SentPages) != tc.pages || entry.SentPages[0].MessageID != first.MessageID ||
+				entry.SentPages[0].ChatID != first.ChatID || entry.SentPages[0].Legacy != tc.g2 {
+				t.Fatal("the continuation did not use the original slot or accepted format")
+			}
+			for _, call := range tg.Calls()[1:] {
+				rich := call.Params["rich_message"] != nil
+				limit := 4096
+				if rich {
+					limit = 30000
+				}
+				notificationRequest(t, call, rich, limit)
+				if call.Method == "sendMessage" && fmt.Sprint(call.Params["message_thread_id"]) != "42" {
+					t.Fatal("legacy reflow lost the original topic")
+				}
+			}
+			combined := checkStreamSource(t, entry.SentPages, "START"+added)
+			if strings.Count(combined, "水") != tc.repeat || strings.Count(combined, "START") != 1 {
+				t.Fatal("G2 lost or duplicated source content")
+			}
+
+			start := len(tg.Calls())
+			before := slices.Clone(entry.SentPages)
+			bs.Streams.AppendExisting(sid, mid, "", 2, "STREAM-TAIL", false)
+			streamFlush(bs, sid, false)
+			drainStream(t, bs, sid)
+			calls := tg.Calls()[start:]
+			tail := before[len(before)-1]
+			if len(calls) != 1 || calls[0].Method != "editMessageText" ||
+				fmt.Sprint(calls[0].Params["message_id"]) != fmt.Sprint(tail.MessageID) ||
+				(calls[0].Params["rich_message"] == nil) != tc.g2 {
+				t.Fatal("the subsequent flush did not keep stable pages or use the tail's actual format")
+			}
+			if !strings.Contains(checkStreamSource(t, entry.SentPages, "START"+added+"STREAM-TAIL"), "STREAM-TAIL") {
+				t.Fatal("continuing the delivered format lost the tail")
+			}
+		})
+	}
+}
+
+func TestStreamG2UnexpectedAppendKeepsCompactGroupOrder(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%v", replace), func(t *testing.T) {
+			bs, tg, _ := newStreamDeliveryBot(t, 30000)
+			const sid, mid = "stream-g2-compact", "m1"
+			bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: 1}, 0, "ready", false)
+			streamFlush(bs, sid, false)
+			drainStream(t, bs, sid)
+			if !bs.Streams.TakeSendBelowSinceTool(sid) {
+				t.Fatal("initial send did not signal placement")
+			}
+			entry := bs.Streams.Session(sid).Msgs[mid]
+			streamID := fmt.Sprint(entry.SentPages[0].MessageID)
+			addGroup := func(msgID int, body string) {
+				internalID := bs.MsgIDMap.Allocate()
+				bs.MsgIDMap.Set(internalID, msgID, sid)
+				data := notify.NotificationData{Event: "CompactTool", Body: body, ContextUsedPct: -1}
+				bs.CompactTools.Store(sid, &stores.CompactToolEntry{InternalID: internalID, ChatID: streamTestChatID,
+					Rich: true, Data: data, Lines: []string{body}, Dirty: true})
+			}
+			addGroup(90, "OLD-COMPACT-PENDING")
+			tg.On("editMessageText", func(p map[string]interface{}) tgfake.Reply {
+				if fmt.Sprint(p["message_id"]) == streamID {
+					if p["rich_message"] != nil {
+						return tgfake.Reply{Err: notificationRichRejected}
+					}
+					if replace {
+						addGroup(91, "NEW-COMPACT-PENDING")
+					}
+				}
+				return tgfake.Reply{Result: &struct{}{}}
+			})
+			bs.Streams.AppendExisting(sid, mid, "", 1, strings.Repeat("水", 9000), false)
+			streamFlush(bs, sid, false)
+			drainStream(t, bs, sid)
+			if len(entry.SentPages) != 3 {
+				t.Fatal("expected three delivered legacy pages after the unexpected append")
+			}
+			if !replace {
+				want := []string{"sendRichMessage", "editMessageText", "editMessageText", "editMessageText", "sendMessage", "sendMessage"}
+				if !slices.Equal(tg.Methods(), want) || fmt.Sprint(tg.Calls()[3].Params["message_id"]) != "90" ||
+					!strings.Contains(notificationRequest(t, tg.Calls()[3], true, 30000), "OLD-COMPACT-PENDING") {
+					t.Fatalf("old CompactTool edit did not precede the actual append: %v", tg.Methods())
+				}
+				if !bs.Streams.TakeSendBelowSinceTool(sid) {
+					t.Fatal("unexpected append did not signal its placement")
+				}
+			} else {
+				want := []string{"sendRichMessage", "editMessageText", "editMessageText", "sendMessage", "sendMessage"}
+				group, ok := bs.CompactTools.Get(sid)
+				if !slices.Equal(tg.Methods(), want) || !ok || !group.Dirty || group.Data.Body != "NEW-COMPACT-PENDING" ||
+					bs.Streams.TakeSendBelowSinceTool(sid) {
+					t.Fatal("unexpected append took or affected a later compact group")
+				}
+			}
+			if got := readPositioned(bs, sid, mid); got != 3 {
+				t.Fatalf("subsequent enqueue predictions must include the appended positions, got %d", got)
+			}
+		})
 	}
 }

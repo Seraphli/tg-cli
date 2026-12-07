@@ -281,9 +281,11 @@ func sendCronNotificationPages(bs *BotState, job *stores.CronJob, tmuxTarget str
 	nd1Legacy := pageND(1)
 	nd1Legacy.Body = legacyChunks[0]
 	legacyText := notify.BuildNotificationText(nd1Legacy)
+	var delivery helpers.RichDelivery
 	opts := helpers.RichSendOpts{
 		TopicID:    topicID,
 		LegacyHTML: legacyText,
+		Delivery:   &delivery,
 	}
 	if len(chunks) > 1 {
 		opts.Markup = helpers.BuildPageKeyboard(1, len(chunks))
@@ -292,7 +294,7 @@ func sendCronNotificationPages(bs *BotState, job *stores.CronJob, tmuxTarget str
 	if serr != nil {
 		return
 	}
-	if len(chunks) > 1 {
+	if len(chunks) > 1 && sent != nil && sent.ID != 0 {
 		bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, "", &stores.PageEntry{
 			Chunks:         chunks,
 			LegacyChunks:   legacyChunks,
@@ -304,7 +306,9 @@ func sendCronNotificationPages(bs *BotState, job *stores.CronJob, tmuxTarget str
 			CronJobID:      job.ID,
 			CronName:       job.Name,
 			CronNoHeader:   job.NoHeader,
-			Rich:           true,
+			Rich:           !delivery.Legacy,
+			CurrentPage:    1,
+			TopicID:        topicID,
 		})
 	}
 	logger.Info(fmt.Sprintf("Cron notification sent: chat=%s pages=%d body=%s", chatIDStr, len(chunks), richText))

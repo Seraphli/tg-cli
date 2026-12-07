@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -12,18 +13,9 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	tele "gopkg.in/telebot.v3"
 )
-
-// setSent grows e.SentText to index i and assigns text.
-func setSent(e *stores.StreamEntry, i int, text string) {
-	for len(e.SentText) <= i {
-		e.SentText = append(e.SentText, "")
-	}
-	e.SentText[i] = text
-}
 
 // alignToParagraph truncates text to everything up to AND including the LAST "\n\n" paragraph boundary (F1).
 // ok=false when text contains no "\n\n". Byte-index based; the returned string is a prefix of text. Used by the
@@ -36,66 +28,174 @@ func alignToParagraph(text string) (string, bool) {
 	return text[:idx+2], true
 }
 
-// renderStreamChunks renders the entry's FROZEN plan (nd + rich/legacy chunk lists, built once in flushSession
-// p2) into TG message(s): send new chunks, edit changed ones, delete surplus old continuation messages if the
-// re-render shrank the chunk count. f25 MAJOR: it renders the frozen plan VERBATIM (no recompute of nd or
-// chunks) so the snapshot-time prediction equals the render exactly.
-func renderStreamChunks(bs *BotState, sessionID string, e *stores.StreamEntry, nd notify.NotificationData, chunks, legacyChunks []string, relabel, interrupt bool) {
+func streamPageText(intent stores.StreamRenderIntent, page helpers.SourcePage, number, total int) string {
+	nd := intent.Header
+	nd.Body = page.HTML
+	if total > 1 {
+		nd.Page, nd.TotalPages = number, total
+	}
+	last := page.End == len(intent.Text)
+	nd.Finalized, nd.Interrupted = last && intent.Relabel, last && intent.Interrupt
+	return notify.BuildNotificationText(nd)
+}
+
+func buildStreamPages(intent stores.StreamRenderIntent, offset, prefix int, format helpers.PageFormat) ([]helpers.SourcePage, error) {
+	return helpers.BuildSourcePagesFrom(intent.Text, offset, helpers.PageMarkdown, format, intent.RichMax,
+		func(page helpers.SourcePage, number, total int) string {
+			return streamPageText(intent, page, prefix+number, prefix+total)
+		})
+}
+
+// renderStreamChunks advances the actual continuation chain on the Message FIFO.
+// A rejected page leaves its previous coordinates intact and stops this delivery.
+func renderStreamChunks(bs *BotState, sessionID string, j flushJob, beforeAppend func(), appended func(int)) error {
+	e := j.e
 	chat := &tele.Chat{ID: e.ChatID}
-	for i, chunk := range chunks {
-		nd.Body = chunk
-		nd.Finalized = relabel && i == len(chunks)-1
-		// Item 7: the "🔄 Interrupted — retrying…" mark rides on the LAST chunk's header (like Finalized), so a
-		// multi-chunk truncated bubble is marked at its tail. Interrupted takes precedence over Finalized in
-		// BuildNotificationText — but a to-be-marked errored bubble is never a Stop-relabel target anyway.
-		nd.Interrupted = interrupt && i == len(chunks)-1
-		if len(chunks) > 1 {
-			nd.Page = i + 1
-			nd.TotalPages = len(chunks)
-		} else {
-			nd.Page = 0
+	if n := len(e.SentPages); n > 0 {
+		chat.ID = e.SentPages[n-1].ChatID
+	}
+	pages, intent := j.pages, j.intent
+	format := helpers.PageRich
+	i := 0
+	for len(pages) > 0 {
+		page := pages[0]
+		editing := i < len(e.SentPages)
+		var previous stores.StreamPage
+		if editing {
+			previous = e.SentPages[i]
 		}
-		out := notify.BuildNotificationText(nd)
-		// Build legacy parallel output for G2 fallback.
-		legacyBody := ""
-		if i < len(legacyChunks) {
-			legacyBody = legacyChunks[i]
+		sameRange := editing && previous.Start == page.Start && previous.End == page.End
+		legacy, text := format == helpers.PageLegacy || previous.Legacy, page.HTML
+		if sameRange && !legacy && previous.Template == text {
+			i++
+			pages = pages[1:]
+			continue
 		}
-		ndLegacy := nd
-		ndLegacy.Body = legacyBody
-		outLegacy := notify.BuildNotificationText(ndLegacy)
-		if i < len(e.Msgs) {
-			if i < len(e.SentText) && e.SentText[i] == out {
+		var alternate string
+		if format == helpers.PageRich {
+			body, err := helpers.RenderSourceRange(intent.Text, helpers.PageMarkdown, helpers.PageLegacy, page.Start, page.End)
+			if err != nil {
+				return err
+			}
+			alternate = streamPageText(intent, helpers.SourcePage{End: page.End, HTML: body}, i+1, i+len(pages))
+			if legacy {
+				text = alternate
+			}
+		}
+		if sameRange && previous.Legacy == legacy && previous.Template == text {
+			i++
+			pages = pages[1:]
+			continue
+		}
+
+		if !editing {
+			beforeAppend()
+		}
+		msg := &tele.Message{ID: previous.MessageID, Chat: &tele.Chat{ID: previous.ChatID}}
+		var (
+			sent     *tele.Message
+			delivery helpers.RichDelivery
+			err      error
+		)
+		switch {
+		case legacy:
+			err = helpers.CheckLegacyPageHTML(text)
+			if err == nil {
+				if editing {
+					_, err = helpers.RetryEdit(bs.Bot, msg, text, tele.ModeHTML)
+				} else {
+					sent, err = helpers.RetrySend(bs.Bot, chat, text, &tele.SendOptions{ThreadID: e.TopicID, ParseMode: tele.ModeHTML})
+				}
+				delivery = helpers.RichDelivery{HTML: text, Legacy: true}
+			}
+		case editing:
+			_, err = helpers.RetryEditRich(bs.Bot, msg, text, helpers.RichSendOpts{
+				LegacyHTML: alternate, CCMessageID: e.MessageID, Delivery: &delivery,
+			})
+		default:
+			sent, err = helpers.RetrySendRich(bs.Bot, chat, text, helpers.RichSendOpts{
+				TopicID: e.TopicID, LegacyHTML: alternate, CCMessageID: e.MessageID, Delivery: &delivery,
+			})
+		}
+		if errors.Is(err, helpers.ErrLegacyPageLimit) && format == helpers.PageRich {
+			format = helpers.PageLegacy
+			pages, err = buildStreamPages(intent, page.Start, i, format)
+			if err == nil {
 				continue
 			}
-			helpers.RetryEditRich(bs.Bot, &tele.Message{ID: e.Msgs[i], Chat: chat}, out, helpers.RichSendOpts{SkipEntityDetection: false, LegacyHTML: outLegacy, CCMessageID: e.MessageID})
-			setSent(e, i, out)
-			logger.Debug(fmt.Sprintf("Stream edit: msg_id=%d message_id=%s turn_id=%s chunk=%d final=%v fmt=rich full_text:\n%s", e.Msgs[i], e.MessageID, e.TurnID, i, nd.Finalized, helpers.FinalizeRichHTML(out)))
-		} else {
-			if sent, err := helpers.RetrySendRich(bs.Bot, chat, out, helpers.RichSendOpts{TopicID: e.TopicID, SkipEntityDetection: false, LegacyHTML: outLegacy, CCMessageID: e.MessageID}); err == nil && sent != nil {
-				e.Msgs = append(e.Msgs, sent.ID)
-				e.Rich = true
-				setSent(e, i, out)
-				logger.Debug(fmt.Sprintf("Stream send: msg_id=%d message_id=%s turn_id=%s chunk=%d fmt=rich full_text:\n%s", sent.ID, e.MessageID, e.TurnID, i, helpers.FinalizeRichHTML(out)))
+			intent.Header.ClearOptionalMetadata()
+			pages, err = buildStreamPages(intent, page.Start, i, format)
+			if err == nil {
+				continue
 			}
 		}
-	}
-	if relabel && len(e.Msgs) > 0 {
-		logger.Info(fmt.Sprintf("Stream relabel ✅: last_msg_id=%d message_id=%s session=%s", e.Msgs[len(e.Msgs)-1], e.MessageID, sessionID))
-	}
-	// Delete surplus old continuation messages if the re-render shrank the chunk count.
-	for i := len(chunks); i < len(e.Msgs); i++ {
-		if err := bs.Bot.Delete(&tele.Message{ID: e.Msgs[i], Chat: chat}); err != nil {
-			helpers.RetryEditRich(bs.Bot, &tele.Message{ID: e.Msgs[i], Chat: chat}, "<i>(obsolete)</i>", helpers.RichSendOpts{LegacyHTML: "<i>(obsolete)</i>"})
+		if err != nil {
+			return fmt.Errorf("chunk %d: %w", i, err)
 		}
-		logger.Info(fmt.Sprintf("Stream surplus removed: msg_id=%d message_id=%s chunk=%d fmt=rich", e.Msgs[i], e.MessageID, i))
-	}
-	if len(chunks) < len(e.Msgs) {
-		e.Msgs = e.Msgs[:len(chunks)]
-		if len(e.SentText) > len(chunks) {
-			e.SentText = e.SentText[:len(chunks)]
+		if !editing && (sent == nil || sent.ID == 0) {
+			return fmt.Errorf("chunk %d: send returned no message ID", i)
 		}
+		if delivery.Legacy && !legacy {
+			text = alternate
+		}
+		actual := stores.StreamPage{Start: page.Start, End: page.End, Legacy: delivery.Legacy, Template: text}
+		action := "edit"
+		if editing {
+			actual.ChatID, actual.MessageID = previous.ChatID, previous.MessageID
+			e.SentPages[i] = actual
+		} else {
+			action = "send"
+			actual.ChatID, actual.MessageID = helpers.MessageChatID(sent, chat), sent.ID
+			chat.ID = actual.ChatID
+			e.SentPages = append(e.SentPages, actual)
+			appended(len(e.SentPages))
+		}
+		if delivery.HTML != "" {
+			logger.Debug(fmt.Sprintf("Stream %s: msg_id=%d message_id=%s turn_id=%s chunk=%d final=%v fmt=%s full_text:\n%s",
+				action, actual.MessageID, e.MessageID, e.TurnID, i, intent.Relabel && page.End == len(intent.Text),
+				streamFormat(actual.Legacy), delivery.HTML))
+		}
+		i++
+		pages = pages[1:]
 	}
+
+	// Stop can replace a longer partial response. Remove surplus messages only
+	// after the actual final page was accepted, keeping failed removals for retry.
+	for chunk := i; i < len(e.SentPages); chunk++ {
+		old := e.SentPages[i]
+		msg := &tele.Message{ID: old.MessageID, Chat: &tele.Chat{ID: old.ChatID}}
+		if err := bs.Bot.Delete(msg); err != nil {
+			const obsolete = "<i>(obsolete)</i>"
+			delivery := helpers.RichDelivery{Legacy: old.Legacy}
+			var replaceErr error
+			if old.Legacy {
+				_, replaceErr = helpers.RetryEdit(bs.Bot, msg, obsolete, tele.ModeHTML)
+			} else {
+				_, replaceErr = helpers.RetryEditRich(bs.Bot, msg, obsolete, helpers.RichSendOpts{
+					LegacyHTML: obsolete, Delivery: &delivery,
+				})
+			}
+			if replaceErr != nil {
+				return fmt.Errorf("remove surplus msg_id=%d: delete: %w, replace: %w", old.MessageID, err, replaceErr)
+			}
+			old.Legacy = delivery.Legacy
+		}
+		logger.Info(fmt.Sprintf("Stream surplus removed: msg_id=%d message_id=%s chunk=%d fmt=%s",
+			old.MessageID, e.MessageID, chunk, streamFormat(old.Legacy)))
+		e.SentPages = append(e.SentPages[:i], e.SentPages[i+1:]...)
+	}
+	if intent.Relabel && len(e.SentPages) > 0 {
+		logger.Info(fmt.Sprintf("Stream relabel ✅: last_msg_id=%d message_id=%s session=%s",
+			e.SentPages[len(e.SentPages)-1].MessageID, e.MessageID, sessionID))
+	}
+	return nil
+}
+
+func streamFormat(legacy bool) string {
+	if legacy {
+		return "legacy"
+	}
+	return "rich"
 }
 
 // flushDispatchMode selects how the render op produced by flushSession is enqueued onto the Message FIFO.
@@ -107,22 +207,14 @@ const (
 	flushSync                           // Dispatch (sync, awaits the render) — Stop boundary
 )
 
-// flushJob is one snapshotted renderable entry captured under DataMu, plus its immutable FROZEN render plan
-// (f25 MAJOR): nd + rich/legacy chunk lists are computed ONCE in flushSession p2 (outside DataMu) so the
-// snapshot-time chunk prediction and renderStreamChunks use the IDENTICAL data — prediction == render by
-// construction (GetPaneCLICommand is unbounded, so a recompute at render time could disagree). willSendBelow
-// (planned chunks > positionedAtSnapshot) means a NEW TG message will be sent below -> SendBelowSinceTool.
+// flushJob carries the immutable source and page plan used for enqueue prediction.
 type flushJob struct {
 	e                    *stores.StreamEntry
 	mid                  string
-	text                 string
+	source               string
 	complete             bool
-	finalize             bool
-	relabel              bool
-	interrupt            bool // Item 7: render this entry's header as "🔄 Interrupted — retrying…" (one-shot)
-	nd                   notify.NotificationData
-	chunks               []string
-	legacyChunks         []string
+	intent               stores.StreamRenderIntent
+	pages                []helpers.SourcePage
 	positionedAtSnapshot int
 	willSendBelow        bool
 }
@@ -149,126 +241,177 @@ func flushSession(bs *BotState, sessionID string, stop, force bool, mode flushDi
 	var jobs []flushJob
 	for i, mid := range order {
 		e := ss.Msgs[mid]
-		// Skip already-finalized messages — EXCEPT the turn's last one at Stop, which still needs the 💬→✅
-		// header relabel even though its content is sealed.
-		needRelabel := stop && i == lastIdx && !e.Relabeled
-		// Item 7: a sealed bubble newly flagged Interrupted (a retryable-error retry on the same turn) must be
-		// re-rendered ONCE to add the "🔄 Interrupted — retrying…" header — the SAME sealed-entry re-render
-		// exception as needRelabel, one-shot via InterruptRendered.
-		needInterrupt := e.Interrupted && !e.InterruptRendered
-		if e.Sealed && !needRelabel && !needInterrupt {
-			continue
-		}
-		text, complete := e.AssembledText()
-		// Drop empty-text jobs from the snapshot itself so the "no renderable job" check below is accurate
-		// (an unconditional pre-tool flush is a cheap no-op when nothing renderable, rev 14 BLOCKER3).
-		if strings.TrimSpace(text) == "" {
-			continue
-		}
 		isLast := i == lastIdx
-		// Finalize (seal + table + ✅) ONLY when the message is actually complete, or on a forced deadline close.
-		// A non-forced Stop on an incomplete last message just best-effort flushes the partial 💬 — no seal/relabel,
-		// so a slightly-late final delta is still accepted on the next loop.
+		needRelabel := stop && isLast && !e.Relabeled
+		needInterrupt := e.Interrupted && !e.InterruptRendered
+		retry := e.PendingRender
+		if e.Sealed && retry == nil && !needRelabel && !needInterrupt {
+			continue
+		}
+		source, complete := e.AssembledText()
+		if strings.TrimSpace(source) == "" {
+			continue
+		}
 		finalize := complete || (force && isLast)
-		relabel := stop && isLast && finalize
-		// Ticker paragraph alignment (boss ruling): ONLY the ticker flush (flushTry — its sole production call
-		// site is startStreamLoop) aligns to a paragraph boundary; every other flush and every finalize render
-		// the FULL text. F1: render only up to & incl the last "\n\n"; the remainder is NOT consumed (Deltas
-		// untouched — a later flush re-reads it). F3/F4: finalize / non-ticker render full (block skipped).
-		renderText := text
-		if mode == flushTry && !finalize {
-			aligned, ok := alignToParagraph(text)
-			// F2: no boundary yet, or the only boundary encloses whitespace (e.g. a leading "\n\n"). The
-			// TrimSpace clause is note3's interpretation call INSIDE ruling #2 ("no boundary yet -> do not
-			// send"), mirroring the existing empty-text guard above — not a change to the ruling.
-			if !ok || strings.TrimSpace(aligned) == "" {
-				continue // Dirty & LastFlush preserved (skip is BEFORE the assignments below) — retry next tick/delta
+		intent := stores.StreamRenderIntent{
+			Text: source, RichMax: cfg.RichMaxRunes, Finalize: finalize,
+			Relabel: e.Relabeled || (needRelabel && finalize), Interrupt: e.Interrupted,
+		}
+		if retry != nil {
+			intent.Finalize = intent.Finalize || retry.Finalize
+			intent.Relabel = intent.Relabel || retry.Relabel
+			intent.Interrupt = intent.Interrupt || retry.Interrupt
+		}
+		// The ticker renders whole paragraphs. A failed boundary flush may
+		// already have delivered part of a longer body, so retry that body
+		// when the next complete paragraph has yet to arrive.
+		if mode == flushTry && !intent.Finalize && !needInterrupt {
+			aligned, ok := alignToParagraph(source)
+			if !ok || strings.TrimSpace(aligned) == "" || len(aligned) <= e.RenderedLen {
+				if retry == nil {
+					continue
+				}
+				if strings.HasPrefix(source, retry.Text) {
+					aligned = retry.Text
+				} else {
+					aligned = source
+				}
 			}
-			// F5: the rendered body must never shrink. Skip when the aligned body is not longer than the body
-			// already committed for this entry (RenderedLen, the enqueue-time high-water). Same skip semantics as
-			// F2 (Dirty preserved). This is the SOLE guard against renderStreamChunks surplus-deletion.
-			if len(aligned) <= e.RenderedLen {
-				continue
-			}
-			renderText = aligned
+			intent.Text = aligned
+		}
+		if retry != nil && intent.Text == retry.Text && intent.RichMax == retry.RichMax {
+			intent.Header = retry.Header
 		}
 		e.Dirty = false
 		e.LastFlush = time.Now()
-		jobs = append(jobs, flushJob{e: e, mid: mid, text: renderText, complete: complete, finalize: finalize, relabel: relabel, interrupt: needInterrupt, positionedAtSnapshot: e.PositionedChunks})
+		intent.AttemptedAt = e.LastFlush
+		jobs = append(jobs, flushJob{
+			e: e, mid: mid, source: source, complete: complete, intent: intent, positionedAtSnapshot: e.PositionedChunks,
+		})
 	}
 	ss.DataMu.Unlock()
-	// No renderable job (all sealed / empty text) — return WITHOUT enqueuing so an unconditional pre-tool flush
-	// is a cheap no-op (S3).
 	if len(jobs) == 0 {
 		return false
 	}
-	// Freeze the header and both chunk lists before predicting whether a new message will be sent below.
+	var compactID int64
+	if entry, ok := bs.CompactTools.Get(sessionID); ok {
+		compactID = entry.InternalID
+	}
+
+	// Freeze the header and page boundaries before predicting a new message.
 	renderable := jobs[:0]
 	for _, j := range jobs {
-		nd := notify.NotificationData{
-			Event:          "Message",
-			Project:        j.e.Project,
-			CWD:            j.e.CWD,
-			TmuxTarget:     j.e.TmuxTarget,
-			AgentName:      j.e.AgentName,
-			Backend:        j.e.Backend,
-			CLICommand:     helpers.GetPaneCLICommand(j.e.TmuxTarget),
-			ContextUsedPct: -1,
+		if j.intent.Header.Event == "" {
+			j.intent.Header = notify.NotificationData{
+				Event:          "Message",
+				Project:        j.e.Project,
+				CWD:            j.e.CWD,
+				TmuxTarget:     j.e.TmuxTarget,
+				AgentName:      j.e.AgentName,
+				Backend:        j.e.Backend,
+				CLICommand:     helpers.GetPaneCLICommand(j.e.TmuxTarget),
+				ContextUsedPct: -1,
+			}
+			if pct, used, win, ok := helpers.ReadContextUsage(sessionID); ok {
+				j.intent.Header.ContextUsedPct, j.intent.Header.ContextUsedTokens, j.intent.Header.ContextWindowSize = pct, used, win
+			}
 		}
-		if pct, used, win, ok := helpers.ReadContextUsage(sessionID); ok {
-			nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = pct, used, win
+		pages, err := buildStreamPages(j.intent, 0, 0, helpers.PageRich)
+		if err != nil {
+			j.intent.Header.ClearOptionalMetadata()
+			pages, err = buildStreamPages(j.intent, 0, 0, helpers.PageRich)
 		}
-		budget := notify.NotificationBodyBudget(&nd, cfg.RichMaxRunes, true)
-		if budget == 0 {
-			logger.Error(fmt.Sprintf("Stream header exceeds transport budget: session=%s message=%s chat=%d", sessionID, j.mid, j.e.ChatID))
+		if err != nil {
+			recordStreamResult(ss, j, false)
+			logger.Error(fmt.Sprintf("Stream page build failed: session=%s message_id=%s chat=%d: %v", sessionID, j.mid, j.e.ChatID, err))
 			continue
 		}
-		j.nd = nd
-		j.chunks = helpers.SplitBody(markdown.RenderRichHTML(j.text), budget)
-		j.legacyChunks = helpers.SplitBody(markdown.RenderTelegramHTML(j.text), budget)
-		j.willSendBelow = len(j.chunks) > j.positionedAtSnapshot
+		j.pages = pages
+		j.willSendBelow = len(pages) > j.positionedAtSnapshot
 		renderable = append(renderable, j)
 	}
 	jobs = renderable
 	if len(jobs) == 0 {
 		return false
 	}
-	// A new message goes out below: the compact tool message above gets its pending lines first. The edit is taken
-	// here (the hook that follows may discard the entry) and runs at the start of the render op, before the send.
+
+	// Capture a predicted placement's pending edit at enqueue time. An
+	// unexpected append on the FIFO may take the same group's edit if still
+	// pending, even if G2 revealed the append only after editing an old page.
 	var compactPending *stores.CompactEdit
 	for _, j := range jobs {
 		if j.willSendBelow {
-			compactPending = bs.CompactTools.TakePending(sessionID)
+			compactPending = bs.CompactTools.TakePendingFor(sessionID, compactID)
 			break
 		}
 	}
-	// The render op: takes DataMu ONLY (never FlushMu), revalidates each entry (ss.Closed / ss.Msgs[mid]==e),
-	// renders the FROZEN plan via renderStreamChunks (TG I/O), and sets Sealed/Relabeled under DataMu.
-	// TG I/O runs OUTSIDE DataMu; Msgs/SentText are Message-FIFO-only (INV4).
 	renderOp := func() error {
 		if compactPending != nil {
 			hooks.EditCompact(bs, sessionID, *compactPending, true)
 		}
+		checkedCompact := compactPending != nil
+		beforeAppend := func() {
+			if checkedCompact {
+				return
+			}
+			checkedCompact = true
+			if pending := bs.CompactTools.TakePendingFor(sessionID, compactID); pending != nil {
+				hooks.EditCompact(bs, sessionID, *pending, true)
+			}
+		}
 		for _, j := range jobs {
 			ss.DataMu.Lock()
-			if ss.Closed || ss.Msgs[j.mid] != j.e {
-				ss.DataMu.Unlock()
-				continue // session reset / entry rotated away between snapshot and render
-			}
-			ss.DataMu.Unlock()
-			renderStreamChunks(bs, sessionID, j.e, j.nd, j.chunks, j.legacyChunks, j.relabel, j.interrupt)
-			if j.finalize || j.interrupt {
-				ss.DataMu.Lock()
-				if j.finalize {
-					j.e.Sealed = true
-					if j.relabel {
-						j.e.Relabeled = true
+			live := !ss.Closed && ss.Msgs[j.mid] == j.e
+			blocked := false
+			if live {
+				// An earlier delivery can fail after this batch was enqueued.
+				for _, mid := range ss.Order {
+					if mid == j.mid {
+						break
+					}
+					earlier := ss.Msgs[mid]
+					if earlier == nil || earlier.PendingRender == nil {
+						continue
+					}
+					switch {
+					case earlier.TurnID != "" && j.e.TurnID != "":
+						blocked = earlier.TurnID == j.e.TurnID
+					case earlier.PromptID != "" && j.e.PromptID != "":
+						blocked = earlier.PromptID == j.e.PromptID
+					default:
+						// Use the order retained by Rotate when the IDs are inconclusive.
+						blocked = true
+					}
+					if blocked {
+						break
 					}
 				}
-				if j.interrupt {
-					j.e.InterruptRendered = true // one-shot: the sealed bubble carries the mark; do not re-render it
+			}
+			ss.DataMu.Unlock()
+			if !live {
+				continue
+			}
+			if blocked {
+				recordStreamResult(ss, j, false)
+				continue
+			}
+			appended := func(count int) {
+				if count <= max(len(j.pages), j.positionedAtSnapshot) {
+					return
+				}
+				current, exists := bs.CompactTools.Get(sessionID)
+				sameGroup := (!exists && compactID == 0) || (exists && current.InternalID == compactID)
+				ss.DataMu.Lock()
+				if !ss.Closed && ss.Msgs[j.mid] == j.e && count > j.e.PositionedChunks {
+					j.e.PositionedChunks = count
+					ss.SendBelowSinceTool = ss.SendBelowSinceTool || sameGroup
 				}
 				ss.DataMu.Unlock()
+			}
+			err := renderStreamChunks(bs, sessionID, j, beforeAppend, appended)
+			recordStreamResult(ss, j, err == nil)
+			if err != nil {
+				logger.Error(fmt.Sprintf("Stream delivery failed: session=%s message_id=%s: %v", sessionID, j.mid, err))
 			}
 		}
 		return nil
@@ -307,8 +450,8 @@ func flushSession(bs *BotState, sessionID string, stop, force bool, mode flushDi
 
 // commitPositioned is flushSession p3 (f25): under DataMu, for each STILL-LIVE snapshotted job (revalidating
 // ss.Closed / ss.Msgs[mid]==e exactly as the render op does, so a Rotate/EndSession between the p1 release and
-// here leaves no stale commit or signal — B2), commit PositionedChunks=len(chunks) and OR the placement signal
-// into ss.SendBelowSinceTool. Extracted so the lifecycle-revalidation path is unit-testable deterministically.
+// here leaves no stale commit or signal), record the predicted page count and placement signal. Keep any
+// larger floor already observed by an unexpected append on the Message FIFO.
 func commitPositioned(ss *stores.SessionStream, jobs []flushJob) {
 	ss.DataMu.Lock()
 	sendBelow := false
@@ -317,8 +460,8 @@ func commitPositioned(ss *stores.SessionStream, jobs []flushJob) {
 		if ss.Closed || ss.Msgs[j.mid] != j.e {
 			continue // entry rotated away / session closed between snapshot and commit (B2)
 		}
-		j.e.PositionedChunks = len(j.chunks)
-		j.e.RenderedLen = len(j.text) // F5 high-water: byte length of the body just committed for this entry
+		j.e.PositionedChunks = max(j.e.PositionedChunks, len(j.pages))
+		j.e.RenderedLen = len(j.intent.Text) // F5 high-water: byte length of the body just committed for this entry
 		if j.willSendBelow {
 			sendBelow = true
 		}
@@ -327,6 +470,36 @@ func commitPositioned(ss *stores.SessionStream, jobs []flushJob) {
 		ss.SendBelowSinceTool = true
 	}
 	ss.DataMu.Unlock()
+}
+
+// recordStreamResult commits terminal markers only after the delivery lands.
+// Sealed may already be set by FinalizeLastWithText and survives a failure.
+func recordStreamResult(ss *stores.SessionStream, j flushJob, delivered bool) {
+	ss.DataMu.Lock()
+	defer ss.DataMu.Unlock()
+	e := j.e
+	if ss.Closed || ss.Msgs[j.mid] != e {
+		return
+	}
+	// A later snapshot can fail its size check while this job is on the
+	// FIFO. Keep that newer intent eligible for the next flush.
+	if e.PendingRender != nil && e.PendingRender.AttemptedAt.After(j.intent.AttemptedAt) {
+		return
+	}
+	if !delivered {
+		e.PendingRender = &j.intent
+		e.Dirty = true
+		return
+	}
+	if e.PendingRender != nil && e.LastFlush.Equal(j.intent.AttemptedAt) && e.Interrupted == j.intent.Interrupt {
+		if source, complete := e.AssembledText(); source == j.source && complete == j.complete {
+			e.Dirty = false
+		}
+	}
+	e.PendingRender = nil
+	e.Sealed = e.Sealed || j.intent.Finalize
+	e.Relabeled = e.Relabeled || j.intent.Relabel
+	e.InterruptRendered = e.InterruptRendered || j.intent.Interrupt
 }
 
 // streamFlush is the Callbacks.StreamFlush implementation. S10 (no MD-waits): the Stop path NO LONGER drains

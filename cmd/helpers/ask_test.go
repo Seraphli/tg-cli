@@ -25,7 +25,7 @@ func TestSentinels(t *testing.T) {
 
 func TestTruncateQueueTexts(t *testing.T) {
 	short := []string{"hello", "world"}
-	result := truncateQueueTexts(short, 3500)
+	result := truncateQueueTexts([]rune(strings.Join(short, "\n")), len(short), 3500)
 	if result != "hello\nworld" {
 		t.Errorf("expected no truncation, got: %s", result)
 	}
@@ -34,7 +34,7 @@ func TestTruncateQueueTexts(t *testing.T) {
 	for i := 0; i < 15; i++ {
 		long = append(long, strings.Repeat("x", 300))
 	}
-	result = truncateQueueTexts(long, 3500)
+	result = truncateQueueTexts([]rune(strings.Join(long, "\n")), len(long), 3500)
 	if len([]rune(result)) > 3600 {
 		t.Errorf("truncated result too long: %d runes", len([]rune(result)))
 	}

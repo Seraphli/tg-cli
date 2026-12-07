@@ -10,13 +10,253 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
+
+func postCompactPageTool(rig *hookRig, id, path string) {
+	rig.post("PreToolUse", map[string]interface{}{
+		"tool_name": "Read", "tool_use_id": id, "tool_input": map[string]string{"file_path": path},
+	})
+	drainNotificationQueues(rig)
+}
+
+func TestCompactTool_FinalPageBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sizes []int
+		want  []string
+	}{
+		{name: "long first item", sizes: []int{2000, 30}, want: []string{"sendRichMessage", "sendRichMessage"}},
+		{name: "accumulated overflow", sizes: []int{140, 140, 140}, want: []string{"sendRichMessage", "editMessageText", "sendRichMessage"}},
+		{name: "long first item after overflow", sizes: []int{140, 140, 2000}, want: []string{"sendRichMessage", "editMessageText", "sendRichMessage"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newHookRig(t, "codex")
+			rig.bs.ReactionTracker = stores.NewReactionTrackerStore()
+			const cap = 700
+			pagingConfig(t, `{"toolNotifyCompact":true,"toolNotifyList":["Read"],"richMaxRunes":700}`)
+			for i, size := range tc.sizes {
+				mark := fmt.Sprintf("DETAIL-%d-TAIL", i+1)
+				postCompactPageTool(rig, mark, "entry-"+strings.Repeat(string(rune('甲'+i)), size)+mark)
+			}
+			calls := rig.tg.Calls()
+			if !slices.Equal(rig.tg.Methods(), tc.want) {
+				t.Fatalf("Telegram operations were %v, want %v", rig.tg.Methods(), tc.want)
+			}
+			for _, call := range calls {
+				notificationRequest(t, call, true, cap)
+			}
+			if len(calls) == 3 {
+				if fmt.Sprint(calls[1].Params["message_id"]) != "9001" {
+					t.Fatal("pending items did not edit the old group before sending the new group")
+				}
+				old := notificationRequest(t, calls[1], true, cap)
+				a, b := strings.LastIndex(old, "DETAIL-1-TAIL"), strings.LastIndex(old, "DETAIL-2-TAIL")
+				if a < 0 || b <= a || strings.Contains(old, "DETAIL-3-TAIL") {
+					t.Fatal("pending details are missing or reordered in the old group")
+				}
+			}
+			for i, size := range tc.sizes {
+				if size < cap {
+					continue
+				}
+				first, msgID := calls[0], 9001
+				if i > 0 {
+					first, msgID = calls[2], 9003
+				}
+				if first.Params["reply_markup"] == nil {
+					t.Fatal("long tool detail has no page controls")
+				}
+				pages := notificationPagesFromTelegram(t, rig, 1, msgID, first, true, cap)
+				if strings.Count(pages, string(rune('甲'+i))) < size || !strings.Contains(pages, fmt.Sprintf("DETAIL-%d-TAIL", i+1)) {
+					t.Fatal("long tool detail did not survive pagination")
+				}
+			}
+		})
+	}
+}
+
+func TestCompactTool_FloodRetryTakenBeforeOverflow(t *testing.T) {
+	rig := newHookRig(t, "codex")
+	rig.bs.ReactionTracker = stores.NewReactionTrackerStore()
+	pagingConfig(t, `{"toolNotifyCompact":true,"toolNotifyList":["Read"],"richMaxRunes":700}`)
+	const chatID, oldMsgID, newMsgID = 1, 101, 102
+	oldFirst := strings.Repeat("甲", 140) + "-OLD-FIRST"
+	oldPending := strings.Repeat("乙", 140) + "-OLD-PENDING"
+	newItem := strings.Repeat("丙", 140) + "-NEW-ITEM"
+	var lastID atomic.Int32
+	lastID.Store(oldMsgID - 1)
+	rig.tg.On("sendRichMessage", func(map[string]any) tgfake.Reply {
+		msgID := lastID.Add(1)
+		if msgID == newMsgID {
+			page, ok := rig.bs.Pages.Get(chatID, oldMsgID)
+			if !ok || page.Source == nil || !strings.Contains(page.Source.Raw, oldPending) {
+				t.Error("the new group reached Telegram before the original message edit succeeded")
+			}
+		}
+		return tgfake.Reply{Result: map[string]any{"message_id": msgID, "chat": map[string]any{"id": chatID}}}
+	})
+	postCompactPageTool(rig, "one", oldFirst)
+	postCompactPageTool(rig, "two", oldPending)
+	pending := rig.bs.CompactTools.TakePending(rigSession)
+	if pending == nil {
+		t.Fatal("the second item did not leave a pending edit for the old group")
+	}
+	if id, ok := rig.bs.MsgIDMap.Get(pending.InternalID); !ok || id != oldMsgID {
+		t.Fatalf("the pending edit targets Telegram message %d, want %d", id, oldMsgID)
+	}
+	onTicker := func(edit stores.CompactEdit) {
+		t.Helper()
+		if !rig.bs.MessageQueue.TryDispatchAsync(rigSession, "msg:compact-edit", func() error {
+			hooks.EditCompact(rig.bs, rigSession, edit, false)
+			return nil
+		}) {
+			t.Fatal("ticker could not enqueue the edit on the Message FIFO")
+		}
+		drainNotificationQueues(rig)
+	}
+	rig.tg.On("editMessageText", func(map[string]any) tgfake.Reply { return tgfake.Reply{RetryAfter: 1} })
+	onTicker(*pending)
+	afterFlood, ok := rig.bs.CompactTools.Get(rigSession)
+	if !ok || !afterFlood.Dirty || afterFlood.FloodUntil.IsZero() {
+		t.Fatal("the 429 edit did not schedule its retry")
+	}
+	rig.tg.On("editMessageText", func(map[string]any) tgfake.Reply {
+		return tgfake.Reply{Result: map[string]any{"message_id": oldMsgID, "chat": map[string]any{"id": chatID}}}
+	})
+
+	// Pause the ticker after TakeDue, let the hook deliver the overflow, then resume the ticker enqueue.
+	var due stores.CompactEdit
+	waitUntil(t, 3*time.Second, func() bool {
+		var ok bool
+		due, ok = rig.bs.CompactTools.TakeDue(compactEditWindow)[rigSession]
+		return ok
+	})
+	if due.InternalID != pending.InternalID || due.Seq <= pending.Seq {
+		t.Fatalf("got retry for internal message %d at sequence %d, want message %d after sequence %d",
+			due.InternalID, due.Seq, pending.InternalID, pending.Seq)
+	}
+	postCompactPageTool(rig, "three", newItem)
+	onTicker(due)
+
+	wantMethods := []string{"sendRichMessage", "editMessageText", "editMessageText", "sendRichMessage"}
+	if methods := rig.tg.Methods(); !slices.Equal(methods, wantMethods) {
+		t.Fatalf("Telegram operations were %v, want %v after the late retry was enqueued", methods, wantMethods)
+	}
+	calls := rig.tg.Calls()
+	for _, i := range []int{1, 2} {
+		if id := fmt.Sprint(calls[i].Params["message_id"]); id != fmt.Sprint(oldMsgID) {
+			t.Fatalf("Telegram edit %d targeted message %s, want %d", i, id, oldMsgID)
+		}
+	}
+	first := notificationRequest(t, calls[0], true, 700)
+	edited := notificationRequest(t, calls[2], true, 700)
+	newBody := notificationRequest(t, calls[3], true, 700)
+	firstPos, pendingPos := strings.Index(edited, oldFirst), strings.Index(edited, oldPending)
+	if !strings.Contains(first, oldFirst) || strings.Contains(first, "OLD-PENDING") || firstPos < 0 || pendingPos <= firstPos ||
+		strings.Contains(edited, "NEW-ITEM") || !strings.Contains(newBody, newItem) || strings.Contains(newBody, "OLD-") {
+		t.Fatal("the old message edit or the new group lost, reordered, or mixed tool content")
+	}
+	current, ok := rig.bs.CompactTools.Get(rigSession)
+	if !ok || current.InternalID == pending.InternalID {
+		t.Fatal("the new group did not remain open after the late retry")
+	}
+	if id, ok := rig.bs.MsgIDMap.Get(current.InternalID); !ok || id != newMsgID {
+		t.Fatalf("the new group maps to Telegram message %d, want %d", id, newMsgID)
+	}
+	t.Logf("Telegram accepted original message %d, then its complete edit after the 429, then new message %d; the late retry made no extra request", oldMsgID, newMsgID)
+}
+
+func TestCompactTool_LegacyDeliveryAndEdit(t *testing.T) {
+	for _, fallbackOnSend := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fallback_on_send=%t", fallbackOnSend), func(t *testing.T) {
+			rig := newHookRig(t, "codex")
+			rig.bs.ReactionTracker = stores.NewReactionTrackerStore()
+			pagingConfig(t, `{"toolNotifyCompact":true,"toolNotifyList":["Read"]}`)
+			const chatID, msgID = 22, 71
+			delivered := tgfake.Reply{Result: map[string]interface{}{"message_id": msgID, "chat": map[string]interface{}{"id": chatID}}}
+			rig.tg.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
+				if fallbackOnSend {
+					return tgfake.Reply{Err: notificationRichRejected}
+				}
+				return delivered
+			})
+			rig.tg.On("sendMessage", func(map[string]interface{}) tgfake.Reply { return delivered })
+			rig.tg.On("editMessageText", func(p map[string]interface{}) tgfake.Reply {
+				if p["rich_message"] != nil {
+					return tgfake.Reply{Err: notificationRichRejected}
+				}
+				return delivered
+			})
+			postCompactPageTool(rig, "first", "FIRST")
+			initial, ok := rig.bs.CompactTools.Get(rigSession)
+			if !ok || initial.ChatID != chatID || initial.Rich == fallbackOnSend {
+				t.Fatal("compact tool did not record its actual initial destination and format")
+			}
+			flush := func() []tgfake.Call {
+				t.Helper()
+				before := len(rig.tg.Calls())
+				pending := rig.bs.CompactTools.TakePending(rigSession)
+				if pending == nil || pending.InternalID != initial.InternalID {
+					t.Fatal("legacy paging replaced the compact group")
+				}
+				err := rig.bs.MessageQueue.Dispatch(rigSession, "test:compact-edit", func() error {
+					hooks.EditCompact(rig.bs, rigSession, *pending, false)
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return rig.tg.Calls()[before:]
+			}
+			postCompactPageTool(rig, "long second", strings.Repeat("详", 6000)+"LEGACY-TAIL")
+			calls := flush()
+			count := 2
+			if fallbackOnSend {
+				count = 1
+			}
+			if len(calls) != count || calls[count-1].Params["reply_markup"] == nil ||
+				fmt.Sprint(calls[count-1].Params["chat_id"]) != fmt.Sprint(chatID) ||
+				fmt.Sprint(calls[count-1].Params["message_id"]) != fmt.Sprint(msgID) {
+				t.Fatal("the first legacy edit did not re-page the original compact message")
+			}
+			if !fallbackOnSend {
+				notificationRequest(t, calls[0], true, 30000)
+			}
+			pages := notificationPagesFromTelegram(t, rig, chatID, msgID, calls[count-1], false, 4096)
+			if !strings.Contains(pages, "FIRST") || !strings.Contains(pages, "LEGACY-TAIL") || strings.Count(pages, "详") < 6000 {
+				t.Fatal("legacy compact pages lost tool details")
+			}
+			postCompactPageTool(rig, "third", "THIRD-TAIL")
+			if fallbackOnSend {
+				prior, _ := rig.bs.Pages.Get(chatID, msgID)
+				rig.tg.On("editMessageText", func(map[string]interface{}) tgfake.Reply {
+					return tgfake.Reply{RetryAfter: 1}
+				})
+				flooded := flush()
+				if len(flooded) != 1 || flooded[0].Params["rich_message"] != nil {
+					t.Fatal("legacy 429 did not yield the Message FIFO after one attempt")
+				}
+				current, _ := rig.bs.Pages.Get(chatID, msgID)
+				if current != prior || len(rig.bs.CompactTools.TakeDue(0)) != 0 {
+					t.Fatal("legacy 429 published unsent content or skipped the retry wait")
+				}
+				rig.tg.On("editMessageText", func(map[string]interface{}) tgfake.Reply { return delivered })
+			}
+			calls = flush()
+			if len(calls) != 1 || !strings.Contains(notificationRequest(t, calls[0], false, 4096), "THIRD-TAIL") {
+				t.Fatal("later edits did not use the cached legacy format and viewed range")
+			}
+		})
+	}
+}
 
 // compactRig is newHookRig with compact tool notifications on and a transcript that holds 20 Read tool calls;
 // read(n) posts the PreToolUse of call n (it reads /tmp/card-NN.txt).

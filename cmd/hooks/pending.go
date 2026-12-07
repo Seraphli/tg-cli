@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -22,7 +23,7 @@ import (
 type Callbacks struct {
 	ResolveChat              func(bs *types.BotState, tmuxTarget string) (*tele.Chat, string, int)
 	ProcessTranscriptUpdates func(bs *types.BotState, sessionID, transcriptPath string, isQuestion ...bool) string
-	SendEventNotification    func(bs *types.BotState, chat *tele.Chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) int
+	SendEventNotification    func(bs *types.BotState, chat *tele.Chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) *tele.Message
 	TypingLog                func(format string, args ...interface{})
 	// RouteInjectQueue is the event-driven inject-queue trigger (R2/R5): on an MD-final it claims the target
 	// exactly-once, waits up to 5s for the next hook event (PreToolUse/Stop delivered via InjectRoute.SignalEvent),
@@ -78,41 +79,39 @@ func CancelPendingWaitBySession(bs *types.BotState, sessionID, skipToolName, ski
 	}
 }
 
-// parseEntryFields parses payload fields (Questions, MsgText, PermSuggestions) from a raw payload
+type pendingQuestionInput struct {
+	Questions []notify.QuestionEntry `json:"questions"`
+}
+
+// parseEntryFields parses payload fields (Questions and PermSuggestions)
 // and sets them on the entry. Called before Register so the entry is complete from the start.
-func parseEntryFields(entry *stores.PendingWaitEntry, raw json.RawMessage, p *helpers.HookPayload) {
+func parseEntryFields(entry *stores.PendingWaitEntry, p *helpers.HookPayload) {
 	entry.PermSuggestions = p.PermSuggestions
 	if entry.ToolName != "AskUserQuestion" {
 		return
 	}
-	var askInput struct {
-		Questions []struct {
-			Header   string `json:"header"`
-			Question string `json:"question"`
-			Options  []struct {
-				Label       string `json:"label"`
-				Description string `json:"description"`
-			} `json:"options"`
-			MultiSelect bool `json:"multiSelect"`
-		} `json:"questions"`
-	}
+	var askInput pendingQuestionInput
 	if err := json.Unmarshal(p.ToolInput, &askInput); err != nil || len(askInput.Questions) == 0 {
 		return
 	}
-	var qMetas []stores.QuestionMeta
-	for _, q := range askInput.Questions {
+	entry.Questions = buildQuestionMeta(askInput.Questions)
+}
+
+func buildQuestionMeta(questions []notify.QuestionEntry) []stores.QuestionMeta {
+	meta := make([]stores.QuestionMeta, 0, len(questions))
+	for _, q := range questions {
 		var labels []string
 		for _, o := range q.Options {
 			labels = append(labels, o.Label)
 		}
-		qMetas = append(qMetas, stores.QuestionMeta{
+		meta = append(meta, stores.QuestionMeta{
 			QuestionText: q.Question, Header: q.Header,
 			NumOptions: len(q.Options), OptionLabels: labels,
 			MultiSelect: q.MultiSelect, SelectedOptions: make(map[int]bool),
 			SelectedOption: -1,
 		})
 	}
-	entry.Questions = qMetas
+	return meta
 }
 
 // preparePendingMessage builds a send closure for a new pending entry. ZERO TG network I/O in this function.
@@ -161,8 +160,7 @@ func preparePendingMessage(bs *types.BotState, cb Callbacks, entry *stores.Pendi
 			MsgText string `json:"msg_text,omitempty"`
 			Rich    bool   `json:"rich,omitempty"`
 		}
-		entryRich := capturedEntry.Rich
-		if err := sendFrame(updateMsg{Type: "update", MsgID: result.MsgID, ChatID: result.ChatID, TopicID: result.TopicID, MsgText: result.MsgText, Rich: entryRich}); err != nil {
+		if err := sendFrame(updateMsg{Type: "update", MsgID: result.MsgID, ChatID: result.ChatID, TopicID: result.TopicID, MsgText: result.MsgText, Rich: result.Rich}); err != nil {
 			logger.Debug(fmt.Sprintf("preparePendingMessage: sendFrame update failed uuid=%s err=%v", capturedEntry.UUID, err))
 		}
 		return nil
@@ -197,34 +195,16 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 		}
 	}
 	if p.ToolName == "AskUserQuestion" {
-		var askInput struct {
-			Questions []struct {
-				Header   string `json:"header"`
-				Question string `json:"question"`
-				Options  []struct {
-					Label       string `json:"label"`
-					Description string `json:"description"`
-				} `json:"options"`
-				MultiSelect bool `json:"multiSelect"`
-			} `json:"questions"`
+		var askInput pendingQuestionInput
+		if err := json.Unmarshal(p.ToolInput, &askInput); err != nil {
+			return stores.SendResult{MainErr: fmt.Errorf("read AskUserQuestion: %w", err)}
 		}
-		json.Unmarshal(p.ToolInput, &askInput)
 		if len(askInput.Questions) == 0 {
-			return stores.SendResult{MainErr: fmt.Errorf("no questions in payload")}
-		}
-		var questionEntries []notify.QuestionEntry
-		for _, q := range askInput.Questions {
-			var opts []notify.QuestionOption
-			for _, o := range q.Options {
-				opts = append(opts, notify.QuestionOption{Label: o.Label, Description: o.Description})
-			}
-			questionEntries = append(questionEntries, notify.QuestionEntry{
-				Header: q.Header, Question: q.Question, Options: opts, MultiSelect: q.MultiSelect,
-			})
+			return stores.SendResult{MainErr: errors.New("no questions in payload")}
 		}
 		ctxPct, ctxUsed, ctxWindow, ctxOk := helpers.ReadContextUsage(p.SessionID)
 		qData := notify.QuestionData{
-			Project: p.Project, CWD: cwdForRoute, TmuxTarget: p.TmuxTarget, Questions: questionEntries,
+			Project: p.Project, CWD: cwdForRoute, TmuxTarget: p.TmuxTarget, Questions: askInput.Questions,
 			AgentName: agentName, CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget), ContextUsedPct: -1,
 		}
 		if ctxOk {
@@ -232,69 +212,16 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 			qData.ContextUsedTokens = ctxUsed
 			qData.ContextWindowSize = ctxWindow
 		}
-		text := notify.BuildQuestionText(qData)
-		markup := &tele.ReplyMarkup{}
-		var rows []tele.Row
-		hasSubmit := len(askInput.Questions) > 1
-		for _, q := range askInput.Questions {
-			if q.MultiSelect {
-				hasSubmit = true
-			}
-		}
-		btnToolCancel := markup.Data("❌ Cancel", "tool", "AskUserQuestion|cancel")
-		if len(askInput.Questions) == 1 && !askInput.Questions[0].MultiSelect {
-			q := askInput.Questions[0]
-			var buttons []tele.Btn
-			for i, o := range q.Options {
-				buttons = append(buttons, markup.Data(o.Label, "tool", fmt.Sprintf("AskUserQuestion|0:%d", i)))
-			}
-			for i := 0; i < len(buttons); i += 2 {
-				if i+1 < len(buttons) {
-					rows = append(rows, markup.Row(buttons[i], buttons[i+1]))
-				} else {
-					rows = append(rows, markup.Row(buttons[i]))
-				}
-			}
-			chatBtn := markup.Data("💬 Chat about this", "tool", "AskUserQuestion|chat")
-			rows = append(rows, markup.Row(chatBtn))
-		} else {
-			for qIdx, q := range askInput.Questions {
-				for optIdx, o := range q.Options {
-					label := o.Label
-					if len(askInput.Questions) > 1 {
-						label = fmt.Sprintf("Q%d: %s", qIdx+1, o.Label)
-					}
-					rows = append(rows, markup.Row(markup.Data(label, "tool", fmt.Sprintf("AskUserQuestion|%d:%d", qIdx, optIdx))))
-				}
-			}
-			if hasSubmit {
-				rows = append(rows, markup.Row(markup.Data("📤 Submit", "tool", "AskUserQuestion|submit")))
-			}
-			rows = append(rows, markup.Row(markup.Data("💬 Chat about this", "tool", "AskUserQuestion|chat")))
-		}
-		rows = append(rows, markup.Row(btnToolCancel))
-		markup.Inline(rows...)
-		// R5 (S11): route the blocking AskUserQuestion SEND onto the Message FIFO via a SYNC Dispatch —
-		// executeSendPendingMessage runs ON the Hook FIFO (send:pending job), so per INV2 any blocking send
-		// reachable on the Hook FIFO must go onto the Message FIFO. SYNC because the caller needs the returned
-		// TG msg_id for the pending store (AskQ keeps using the TG msg_id directly — NOT the internal-id
-		// mechanism, which is compact/tool-notify only). Rich send: question/options are prose → keep entity
-		// detection ON (C3).
-		var sent *tele.Message
-		var err error
+		// Keep the descriptions and action card together in the session's Message FIFO.
+		var result stores.SendResult
 		flushCompactPending(bs, p.SessionID)
 		bs.MessageQueue.Dispatch(p.SessionID, "msg:ask-send", func() error {
-			sent, err = helpers.RetrySendRich(bs.Bot, chat, text, helpers.RichSendOpts{
-				TopicID:    topicID,
-				Markup:     markup,
-				LegacyHTML: text,
-			})
+			result = sendAskQuestion(bs, entry.UUID, chat, topicID, qData)
 			return nil
 		})
-		if err != nil {
-			return stores.SendResult{MainErr: fmt.Errorf("send AskUserQuestion: %w", err)}
+		if result.MainErr != nil {
+			return result
 		}
-		bs.PendingWait.SetRich(entry.UUID, true)
 		var qSummaries []string
 		for _, q := range askInput.Questions {
 			var labels []string
@@ -304,8 +231,8 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 			qSummaries = append(qSummaries, fmt.Sprintf("%s:[%s]", q.Header, strings.Join(labels, ",")))
 		}
 		contentSummary := strings.Join(qSummaries, " | ")
-		logger.Info(fmt.Sprintf("TG question message sent full_text:\n%s", text))
-		logger.Info(fmt.Sprintf("AskUserQuestion sent: msg_id=%d questions=%d tmux=%s content=%s uuid=%s fmt=rich", sent.ID, len(askInput.Questions), p.TmuxTarget, contentSummary, entry.UUID))
+		logger.Info(fmt.Sprintf("TG question message sent full_text:\n%s", result.MsgText))
+		logger.Info(fmt.Sprintf("AskUserQuestion sent: msg_id=%d questions=%d tmux=%s content=%s uuid=%s fmt=%s", result.MsgID, len(askInput.Questions), p.TmuxTarget, contentSummary, entry.UUID, pendingCardFormat(result.Rich)))
 		// Forward AskUserQuestion to @ channel peers
 		if agentName != "" {
 			atTargets := bs.AtChannels.GetTargets(agentName)
@@ -365,14 +292,14 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 					helpers.SafeInjectText(injectP, target, txt)
 				}(peerInfo.TmuxTarget, msg)
 			}
+			bs.SessionWatch.Notify(agentName, stores.WatchEvent{
+				Event:   "AskUserQuestion",
+				Agent:   agentName,
+				Summary: contentSummary,
+				Detail:  notify.BuildQuestionText(qData),
+			})
 		}
-		bs.SessionWatch.Notify(agentName, stores.WatchEvent{
-			Event:   "AskUserQuestion",
-			Agent:   agentName,
-			Summary: contentSummary,
-			Detail:  text,
-		})
-		return stores.SendResult{MsgID: sent.ID, ChatID: chatIDInt, TopicID: topicID, MsgText: text}
+		return result
 	}
 	// PermissionRequest
 	logger.Info(fmt.Sprintf("Permission request: tool=%s project=%s uuid=%s", p.ToolName, p.Project, entry.UUID))
@@ -403,10 +330,116 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 	return result
 }
 
+func pendingCardFormat(rich bool) string {
+	if rich {
+		return "rich"
+	}
+	return "legacy"
+}
+
+// sendAskQuestion runs on the Message FIFO and returns the sole actionable message.
+func sendAskQuestion(bs *types.BotState, uuid string, chat *tele.Chat, topicID int, data notify.QuestionData) stores.SendResult {
+	cfg, _ := config.LoadAppConfig()
+	text := notify.BuildQuestionText(data)
+	var sent *tele.Message
+	var delivery helpers.RichDelivery
+	var err error
+	format := helpers.PageRich
+	questions := buildQuestionMeta(data.Questions)
+	sendCard := func() {
+		markup := helpers.RebuildAskMarkup(questions, text)
+		if format == helpers.PageLegacy {
+			sent, err = helpers.RetrySend(bs.Bot, chat, text, &tele.SendOptions{
+				ThreadID: topicID, ParseMode: tele.ModeHTML, ReplyMarkup: markup,
+			})
+			delivery.Legacy = true
+			return
+		}
+		sent, err = helpers.RetrySendRich(bs.Bot, chat, text, helpers.RichSendOpts{
+			TopicID: topicID, Markup: markup, LegacyHTML: text, Delivery: &delivery,
+		})
+	}
+	if err = helpers.CheckRichPageHTML(text, cfg.RichMaxRunes); err == nil {
+		sendCard()
+	}
+	if errors.Is(err, helpers.ErrLegacyPageLimit) {
+		format = helpers.PageLegacy
+	}
+	if errors.Is(err, helpers.ErrRichPageLimit) || errors.Is(err, helpers.ErrLegacyPageLimit) {
+		for previewRunes := 72; ; previewRunes /= 2 {
+			text = notify.BuildQuestionChoicesText(data, previewRunes)
+			err = helpers.CheckRichPageHTML(text, cfg.RichMaxRunes)
+			if err == nil {
+				err = helpers.CheckLegacyPageHTML(text)
+			}
+			if err == nil {
+				break
+			}
+			if previewRunes == 0 {
+				return stores.SendResult{MainErr: fmt.Errorf("size AskUserQuestion choices: %w", err)}
+			}
+		}
+		raw := notify.BuildQuestionDescriptionText(data)
+		format, err = sendQuestionDescriptions(bs.Bot, chat, topicID, raw, format, cfg.RichMaxRunes)
+		if err != nil {
+			return stores.SendResult{MainErr: fmt.Errorf("send AskUserQuestion description: %w", err)}
+		}
+		sendCard()
+	}
+	if err != nil {
+		return stores.SendResult{MainErr: fmt.Errorf("send AskUserQuestion: %w", err)}
+	}
+	if sent == nil || sent.ID == 0 {
+		return stores.SendResult{MainErr: errors.New("send AskUserQuestion returned no message ID")}
+	}
+	rich := !delivery.Legacy
+	bs.PendingWait.SetRich(uuid, rich)
+	return stores.SendResult{MsgID: sent.ID, ChatID: helpers.MessageChatID(sent, chat), TopicID: topicID, MsgText: text, Rich: rich}
+}
+
+func sendQuestionDescriptions(bot *tele.Bot, chat *tele.Chat, topicID int, source string, format helpers.PageFormat, richMax int) (helpers.PageFormat, error) {
+	offset, delivered := 0, 0
+	for offset < len(source) {
+		pages, err := helpers.BuildSourcePagesFrom(source, offset, helpers.PageHTML, format, richMax, func(page helpers.SourcePage, number, _ int) string {
+			return page.HTML + fmt.Sprintf("\n\n📄 %d", delivered+number)
+		})
+		if err != nil {
+			return format, err
+		}
+		for _, page := range pages {
+			var sent *tele.Message
+			var delivery helpers.RichDelivery
+			if format == helpers.PageRich {
+				sent, err = helpers.RetrySendRich(bot, chat, page.HTML, helpers.RichSendOpts{
+					TopicID: topicID, LegacyHTML: page.HTML, Delivery: &delivery,
+				})
+				if errors.Is(err, helpers.ErrLegacyPageLimit) {
+					format = helpers.PageLegacy
+					break
+				}
+			} else {
+				sent, err = helpers.RetrySend(bot, chat, page.HTML, &tele.SendOptions{ThreadID: topicID, ParseMode: tele.ModeHTML})
+			}
+			if err != nil {
+				return format, err
+			}
+			if sent == nil || sent.ID == 0 {
+				return format, errors.New("description send returned no message ID")
+			}
+			delivered++
+			offset = page.End
+			if delivery.Legacy {
+				format = helpers.PageLegacy
+				break
+			}
+		}
+	}
+	return format, nil
+}
+
 // sendPermissionCard runs on the Message FIFO. Callers publish the pending message
 // coordinates only after the rich format and pagination have been recorded.
 func sendPermissionCard(bs *types.BotState, sessionID, uuid string, chat *tele.Chat, topicID int, data notify.PermissionData, suggestionLabel string) stores.SendResult {
-	text := notify.BuildPermissionText(data)
 	markup := &tele.ReplyMarkup{}
 	rows := []tele.Row{markup.Row(markup.Data("Allow", "perm", "allow"), markup.Data("Deny", "perm", "deny"))}
 	if suggestionLabel != "" {
@@ -414,47 +447,49 @@ func sendPermissionCard(bs *types.BotState, sessionID, uuid string, chat *tele.C
 	}
 	rows = append(rows, markup.Row(markup.Data("❌ Cancel", "perm", "cancel")))
 
-	const defaultRichMax = 30000
-	richMax := defaultRichMax
-	if cfg, err := config.LoadAppConfig(); err == nil && cfg.RichMaxRunes > 0 {
-		richMax = min(cfg.RichMaxRunes, defaultRichMax)
+	cfg, _ := config.LoadAppConfig()
+	entry := &stores.PageEntry{
+		Event: "PermissionRequest", TopicID: topicID, CurrentPage: 1, PermRows: rows,
+		Project: data.Project, CWD: data.CWD, TmuxTarget: data.TmuxTarget,
+		Source: &stores.PageSource{Raw: notify.BuildPermissionText(data)},
 	}
-	chunks := helpers.SplitBody(text, richMax)
-	if len(chunks) > 1 {
-		// Leave room for the page footer and any closing tags added by SplitBody.
-		chunks = helpers.SplitBody(text, max(16, richMax-48))
-		text = chunks[0] + fmt.Sprintf("\n\n📄 1/%d", len(chunks))
-		markup = helpers.BuildPageKeyboardWithExtra(1, len(chunks), rows)
-	} else {
-		markup.Inline(rows...)
+	if err := helpers.BuildPermissionPages(entry, helpers.PageRich, min(helpers.EffectiveRichRunes(cfg.RichMaxRunes), 30000)); err != nil {
+		return stores.SendResult{MainErr: fmt.Errorf("paginate PermissionRequest: %w", err)}
 	}
+	text, markup := helpers.PermissionPageView(entry)
+	var delivery helpers.RichDelivery
 	sent, err := helpers.RetrySendRich(bs.Bot, chat, text, helpers.RichSendOpts{
 		TopicID:             topicID,
 		Markup:              markup,
 		SkipEntityDetection: true,
 		LegacyHTML:          text,
+		Delivery:            &delivery,
 	})
+	if errors.Is(err, helpers.ErrLegacyPageLimit) {
+		if err := helpers.BuildPermissionPages(entry, helpers.PageLegacy, 0); err != nil {
+			return stores.SendResult{MainErr: fmt.Errorf("paginate PermissionRequest: %w", err)}
+		}
+		text, markup = helpers.PermissionPageView(entry)
+		sent, err = helpers.RetrySend(bs.Bot, chat, text, &tele.SendOptions{
+			ThreadID: topicID, ParseMode: tele.ModeHTML, ReplyMarkup: markup,
+		})
+		delivery.Legacy = true
+	}
 	if err != nil {
 		return stores.SendResult{MainErr: fmt.Errorf("send PermissionRequest: %w", err)}
 	}
-	chatID := helpers.MessageChatID(sent, chat)
-	bs.PendingWait.SetRich(uuid, true)
-	if len(chunks) > 1 {
-		bs.Pages.Store(chatID, sent.ID, sessionID, &stores.PageEntry{
-			Chunks:      chunks,
-			Event:       "PermissionRequest",
-			Project:     data.Project,
-			CWD:         data.CWD,
-			TmuxTarget:  data.TmuxTarget,
-			PermRows:    rows,
-			TopicID:     topicID,
-			Rich:        true,
-			CurrentPage: 1,
-		})
+	if sent == nil || sent.ID == 0 {
+		return stores.SendResult{MainErr: errors.New("send PermissionRequest returned no message ID")}
 	}
-	logger.Info(fmt.Sprintf("Permission request sent: tool=%s project=%s tmux=%s (msg_id=%d pages=%d) uuid=%s fmt=rich", data.ToolName, data.Project, data.TmuxTarget, sent.ID, len(chunks), uuid))
+	chatID := helpers.MessageChatID(sent, chat)
+	entry.Rich = !delivery.Legacy
+	bs.PendingWait.SetRich(uuid, entry.Rich)
+	if len(entry.Chunks) > 1 {
+		bs.Pages.Store(chatID, sent.ID, sessionID, entry)
+	}
+	logger.Info(fmt.Sprintf("Permission request sent: tool=%s project=%s tmux=%s (msg_id=%d pages=%d) uuid=%s fmt=%s", data.ToolName, data.Project, data.TmuxTarget, sent.ID, len(entry.Chunks), uuid, pendingCardFormat(entry.Rich)))
 	logger.Info(fmt.Sprintf("TG permission message sent full_text:\n%s", text))
-	return stores.SendResult{MsgID: sent.ID, ChatID: chatID, TopicID: topicID, MsgText: text}
+	return stores.SendResult{MsgID: sent.ID, ChatID: chatID, TopicID: topicID, MsgText: text, Rich: entry.Rich}
 }
 
 // pendingConnectHandler handles POST /pending/connect — streaming long-connection for blocking events.
@@ -564,7 +599,7 @@ func pendingConnectHandler(bs *types.BotState, cb Callbacks) http.HandlerFunc {
 				Payload:            raw,
 				Rich:               richQ, // restore persisted Rich flag (default false = legacy for old entries)
 			}
-			parseEntryFields(entry, raw, &p)
+			parseEntryFields(entry, &p)
 			if msgTextQ != "" {
 				entry.MsgText = msgTextQ
 			}
@@ -583,7 +618,7 @@ func pendingConnectHandler(bs *types.BotState, cb Callbacks) http.HandlerFunc {
 				TmuxTarget:         p.TmuxTarget,
 				Payload:            raw,
 			}
-			parseEntryFields(entry, raw, &p)
+			parseEntryFields(entry, &p)
 			bs.PendingWait.Register(entry)
 			sendFn, prepErr := preparePendingMessage(bs, cb, entry, sendFrame)
 			if prepErr != nil {

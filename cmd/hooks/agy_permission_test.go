@@ -780,7 +780,7 @@ func TestAGYPermissionCardFallback(t *testing.T) {
 		t.Fatalf("unexpected approval fallback methods: %v", server.Methods())
 	}
 	legacy := calls[1].Params
-	if legacy["text"] != snap.MsgText || legacy["parse_mode"] != "HTML" || fmt.Sprint(legacy["message_thread_id"]) != "17" || !snap.Rich {
+	if legacy["text"] != snap.MsgText || legacy["parse_mode"] != "HTML" || fmt.Sprint(legacy["message_thread_id"]) != "17" || snap.Rich {
 		t.Fatalf("fallback changed body, format, or routing: %+v", legacy)
 	}
 	assertPermissionButtons(t, legacy, `{"inline_keyboard":[[{"text":"Allow","callback_data":"\fperm|allow"},{"text":"Deny","callback_data":"\fperm|deny"}],[{"text":"❌ Cancel","callback_data":"\fperm|cancel"}]]}`)
@@ -837,6 +837,59 @@ func TestAGYPermissionCardPublishesPagesBeforeDeferredEdit(t *testing.T) {
 		if strings.Contains(strings.NewReplacer("&amp;", "", "&lt;", "", "&gt;", "").Replace(chunk), "&") {
 			t.Fatal("approval page split an escaped entity")
 		}
+	}
+	var recovered strings.Builder
+	for i, chunk := range page.Chunks {
+		recovered.WriteString(chunk)
+		text := helpers.FinalizeRichHTML(chunk + fmt.Sprintf("\n\n📄 %d/%d", i+1, len(page.Chunks)))
+		if len(text) > 32000 || utf8.RuneCountInString(text) > 30000 {
+			t.Fatalf("final approval page %d exceeds its budget", i+1)
+		}
+	}
+	if page.Source == nil || recovered.String() != page.Source.Raw {
+		t.Fatal("approval chunks did not retain the complete source")
+	}
+}
+
+func TestAGYPermissionLongCardFallsBackBeforePublishing(t *testing.T) {
+	bs, server, api, p, target := newPermissionTest(t)
+	command := strings.Repeat(strings.Repeat("审批<&>", 72)+"\n\n", 48) + "approval-tail"
+	p.ToolInput, _ = json.Marshal(map[string]string{"command": command})
+	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
+		return tgfake.Reply{Err: "Bad Request: chat does not support rich messages"}
+	})
+	snap := registerPermissionTest(t, bs, api, p, target)
+	page, ok := bs.Pages.Get(snap.ChatID, snap.MsgID)
+	if !ok || page.Rich || snap.Rich || page.Source == nil || len(page.Chunks) < 2 || page.CurrentPage != 1 {
+		t.Fatalf("actual legacy approval was not published: rich=%v", snap.Rich)
+	}
+	calls := server.Calls()
+	if len(calls) != 2 || calls[1].Method != "sendMessage" || calls[1].Params["text"] != snap.MsgText {
+		t.Fatalf("fallback did not publish the accepted body: %v", server.Methods())
+	}
+	for i := 2; i <= len(page.Chunks); i++ {
+		if err := helpers.NavigatePermissionPage(bs, snap.MsgID, page, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls = server.Calls()
+	for i, call := range calls[1:] {
+		body, _ := call.Params["text"].(string)
+		if body == "" || utf8.RuneCountInString(body) > 4096 || call.Params["parse_mode"] != "HTML" ||
+			strings.Contains(body, "<details>") || strings.Contains(body, "<br>") {
+			t.Fatalf("approval page %d was not bounded legacy HTML", i+1)
+		}
+	}
+	if !strings.Contains(fmt.Sprint(calls[len(calls)-1].Params["text"]), "approval-tail") {
+		t.Fatal("last legacy approval page lost its command tail")
+	}
+	if err := DecideAGYPermission(bs, snap, "deny"); err != nil {
+		t.Fatal(err)
+	}
+	drainPermissionMessages(t, bs, snap.SessionID)
+	calls = server.Calls()
+	if len(api.decisions) != 1 || api.decisions[0] || calls[len(calls)-1].Params["text"] != calls[len(calls)-2].Params["text"] {
+		t.Fatal("native denial failed to freeze the current legacy page exactly once")
 	}
 }
 
@@ -986,5 +1039,42 @@ func TestPermissionCardKeepsCCSuggestion(t *testing.T) {
 	assertPermissionButtons(t, calls[0].Params, `{"inline_keyboard":[[{"text":"Allow","callback_data":"\fperm|allow"},{"text":"Deny","callback_data":"\fperm|deny"}],[{"text":"Always Allow","callback_data":"\fperm|sAll"}],[{"text":"❌ Cancel","callback_data":"\fperm|cancel"}]]}`)
 	if !strings.Contains(fmt.Sprint(calls[0].Params["rich_message"]), "Match command prefix") {
 		t.Fatal("CC approval lost its suggested scope")
+	}
+}
+
+func TestPermissionLastPagePreservesLiteralArchiveMarker(t *testing.T) {
+	bs, server, _, p, _ := newPermissionTest(t)
+	bs.PendingWait.Register(&stores.PendingWaitEntry{UUID: "cc"})
+	const marker = "literal-START-tgcli-archive-id-literal-END"
+	input := strings.Repeat("中文审批通过占位文字 <&>\n\n", 900) + marker
+	result := sendPermissionCard(bs, p.SessionID, "cc", &tele.Chat{ID: -1001}, 17, notify.PermissionData{
+		ToolName:  "Bash",
+		ToolInput: map[string]interface{}{"command": input},
+	}, "")
+	if result.MainErr != nil {
+		t.Fatal(result.MainErr)
+	}
+	page, ok := bs.Pages.Get(result.ChatID, result.MsgID)
+	if !ok || len(page.Chunks) < 2 || page.Source == nil || !strings.Contains(page.Source.Raw, marker) {
+		t.Fatal("expected the literal marker in the source of a multi-page permission card")
+	}
+	if err := helpers.NavigatePermissionPage(bs, result.MsgID, page, len(page.Chunks)); err != nil {
+		t.Fatal(err)
+	}
+	calls := server.Calls()
+	if len(calls) != 2 || calls[0].Method != "sendRichMessage" || calls[1].Method != "editMessageText" {
+		t.Fatalf("expected send and final page edit, got %v", server.Methods())
+	}
+	edit := calls[1].Params
+	if fmt.Sprint(edit["chat_id"]) != fmt.Sprint(result.ChatID) || fmt.Sprint(edit["message_id"]) != fmt.Sprint(result.MsgID) {
+		t.Fatalf("final page edited chat %v message %v, want chat %d message %d", edit["chat_id"], edit["message_id"], result.ChatID, result.MsgID)
+	}
+	payload, ok := edit["rich_message"].(map[string]interface{})
+	if !ok {
+		t.Fatal("final page did not use rich HTML")
+	}
+	body, _ := payload["html"].(string)
+	if !strings.Contains(body, marker) {
+		t.Fatalf("delivered final page lost %q", marker)
 	}
 }

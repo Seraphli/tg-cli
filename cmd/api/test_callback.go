@@ -22,10 +22,12 @@ import (
 // colliding with real Telegram msg_ids in tests).
 var testUpdateSeq int64 = 900000000
 
-func rowUniques(row tele.Row) []string {
+func markupUniques(markup *tele.ReplyMarkup) []string {
 	var out []string
-	for _, b := range row {
-		out = append(out, b.Unique)
+	for _, row := range markup.InlineKeyboard {
+		for _, b := range row {
+			out = append(out, b.Unique)
+		}
 	}
 	return out
 }
@@ -48,53 +50,44 @@ func RegisterTestEndpoints(mux *http.ServeMux, bs *types.BotState) {
 		w.Header().Set("Content-Type", "application/json")
 
 		switch unique {
-		case "ce":
+		case "ce", "p":
 			entry := lookupPageEntry(w, r, bs.Pages, msgID)
 			if entry == nil {
 				return
 			}
-			var text string
-			if data == "c" {
-				text = handlers.CollapseEntry(entry)
+			pageNum := entry.CurrentPage
+			if unique == "p" {
+				pageNum, _ = strconv.Atoi(data)
+				if pageNum < 1 || pageNum > len(entry.Chunks) {
+					json.NewEncoder(w).Encode(map[string]interface{}{
+						"status": "invalid_page", "msg_id": msgID, "page": pageNum, "total": len(entry.Chunks),
+					})
+					return
+				}
 			} else {
-				text, _ = handlers.ExpandEntry(entry)
+				if entry.Header == "" || len(entry.Chunks) == 0 {
+					http.Error(w, "page entry not found", http.StatusNotFound)
+					return
+				}
+				if pageNum < 1 || pageNum > len(entry.Chunks) {
+					pageNum = 1
+				}
 			}
-			row := handlers.CaptureExtraRow(entry.Header == handlers.CaptureHeader, data != "c")
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"status":    "ok",
-				"msg_id":    msgID,
-				"unique":    unique,
-				"data":      data,
-				"collapsed": entry.Collapsed,
-				"text":      text,
-				"buttons":   rowUniques(row),
-			})
-		case "p":
-			entry := lookupPageEntry(w, r, bs.Pages, msgID)
-			if entry == nil {
+			collapsed := unique == "ce" && data == "c"
+			text, markup, page, total, err := handlers.PreviewPage(entry, pageNum, collapsed)
+			if err != nil {
+				http.Error(w, "render failed: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
-			pageNum, _ := strconv.Atoi(data)
-			if pageNum < 1 || pageNum > len(entry.Chunks) {
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"status": "invalid_page",
-					"msg_id": msgID,
-					"page":   pageNum,
-					"total":  len(entry.Chunks),
-				})
-				return
+			result := map[string]interface{}{
+				"status": "ok", "msg_id": msgID, "unique": unique, "text": text, "buttons": markupUniques(markup),
 			}
-			text := handlers.NavigateEntry(entry, pageNum)
-			row := handlers.CaptureExtraRow(entry.Header == handlers.CaptureHeader, true)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"status":      "ok",
-				"msg_id":      msgID,
-				"unique":      unique,
-				"page":        pageNum,
-				"total_pages": len(entry.Chunks),
-				"text":        text,
-				"buttons":     rowUniques(row),
-			})
+			if unique == "ce" {
+				result["data"], result["collapsed"] = data, collapsed
+			} else {
+				result["page"], result["total_pages"] = page, total
+			}
+			json.NewEncoder(w).Encode(result)
 		case "del":
 			chatID, _ := strconv.ParseInt(r.URL.Query().Get("chat_id"), 10, 64)
 			err := bs.Bot.Delete(&tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}})

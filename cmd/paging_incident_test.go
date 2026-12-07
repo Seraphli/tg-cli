@@ -224,15 +224,15 @@ func TestPagingIncident(t *testing.T) {
 			configure(1)
 			fallbackID := pagedID + (len(entry.Chunks) - 1) + 1
 			start := len(tg.Calls())
-			if got := notifyEvent(target, "probe", body); got != fallbackID {
-				t.Fatalf("invalid configuration fallback acknowledgement = %d, want %d", got, fallbackID)
-			}
-			call := tg.Calls()[start:]
-			if len(call) != 1 || call[0].Method != send || !strings.Contains(pagingPayload(t, call[0], !tc.raw, limit), body) || call[0].Params["reply_markup"] != nil {
-				t.Fatal("invalid configuration did not send the full body as a single message")
-			}
-			laterID := fallbackID + 1
+			laterID := fallbackID
 			if tc.raw {
+				if got := notifyEvent(target, "probe", body); got != fallbackID {
+					t.Fatalf("invalid raw configuration fallback acknowledgement = %d, want %d", got, fallbackID)
+				}
+				call := tg.Calls()[start:]
+				if len(call) != 1 || call[0].Method != send || !strings.Contains(pagingPayload(t, call[0], false, limit), body) || call[0].Params["reply_markup"] != nil {
+					t.Fatal("invalid raw configuration did not send the full body as a single message")
+				}
 				pane := "%1@/" + strings.Repeat("x", 3700)
 				start = len(tg.Calls())
 				id = notifyEvent(pane, strings.Repeat("目", 320), strings.Repeat("文", 400))
@@ -261,13 +261,18 @@ func TestPagingIncident(t *testing.T) {
 				if got := notifyEvent("%1@/"+strings.Repeat("x", 4100), "probe", body); got != 0 || len(tg.Calls()) != start {
 					t.Fatalf("oversized route should fail before transport, got acknowledgement=%d", got)
 				}
+			} else {
+				if got := notifyEvent(target, "probe", body); got != 0 || len(tg.Calls()) != start {
+					t.Fatalf("mandatory rich header cannot fit in one rune, got acknowledgement=%d", got)
+				}
+				configure(650)
 			}
 
 			start = len(tg.Calls())
 			if got := notifyEvent(target, "probe", "A later update."); got != laterID {
 				t.Fatalf("later acknowledgement = %d, want %d", got, laterID)
 			}
-			call = tg.Calls()[start:]
+			call := tg.Calls()[start:]
 			if len(call) != 1 || call[0].Method != send || !strings.Contains(pagingPayload(t, call[0], !tc.raw, limit), "A later update.") {
 				t.Fatal("same Bot did not deliver the later message")
 			}
@@ -280,7 +285,7 @@ func TestPagingIncidentStreamAndTool(t *testing.T) {
 	rig := newHookRigAt(t, "cc", target)
 	rig.bs.ReactionTracker = stores.NewReactionTrackerStore()
 	handlers.RegisterCallbackHandlers(rig.bs)
-	pagingConfig(t, `{"richMaxRunes":1,"toolNotifyEnabled":true,"toolNotifyList":["Read"]}`)
+	pagingConfig(t, `{"richMaxRunes":600,"toolNotifyEnabled":true,"toolNotifyList":["Read"]}`)
 	const toolUseID = "paging-tool"
 	const promptID = "paging-prompt"
 	input := map[string]string{"file_path": "/tmp/paging-probe.txt"}
@@ -301,7 +306,7 @@ func TestPagingIncidentStreamAndTool(t *testing.T) {
 	}
 	drain()
 	calls := rig.tg.Calls()
-	if len(calls) != 1 || calls[0].Method != "sendRichMessage" || !strings.Contains(pagingPayload(t, calls[0], true, 30000), "paging-probe.txt") {
+	if len(calls) != 1 || calls[0].Method != "sendRichMessage" || !strings.Contains(pagingPayload(t, calls[0], true, 600), "paging-probe.txt") {
 		t.Fatalf("tool notification was not delivered: %v", rig.tg.Methods())
 	}
 	const toolMessageID = pagingRecorderIDBase + 1
@@ -339,7 +344,7 @@ func TestPagingIncidentStreamAndTool(t *testing.T) {
 		t.Fatal("tool second page did not use the original message ID and title")
 	}
 
-	pagingConfig(t, `{"richMaxRunes":1}`)
+	pagingConfig(t, `{"richMaxRunes":0}`)
 	largeBody := strings.Repeat("甲乙丙", 10100)
 	meta := stores.StreamMeta{MessageID: "paging-stream", TmuxTarget: target, ChatID: 1, Project: "probe"}
 	rig.bs.Streams.AppendDelta(rigSession, meta, 0, largeBody, true)
@@ -348,19 +353,23 @@ func TestPagingIncidentStreamAndTool(t *testing.T) {
 		t.Fatal("stream did not flush")
 	}
 	gotCalls := rig.tg.Calls()[start:]
-	if len(gotCalls) != 2 {
-		t.Fatalf("stream delivered %d requests, want 2", len(gotCalls))
+	if len(gotCalls) != 3 {
+		t.Fatalf("stream delivered %d requests, want 3", len(gotCalls))
 	}
 	entryStream := rig.bs.Streams.Session(rigSession).Msgs[meta.MessageID]
 	const firstStreamID = toolMessageID + 1 + 1 + 1 // Result edit, page edit, first stream send.
-	wantStreamIDs := []int{firstStreamID, firstStreamID + 1}
-	if !reflect.DeepEqual(entryStream.Msgs, wantStreamIDs) {
-		t.Fatalf("stream acknowledgements = %v, want %v", entryStream.Msgs, wantStreamIDs)
+	wantStreamIDs := []int{firstStreamID, firstStreamID + 1, firstStreamID + 2}
+	var sentIDs []int
+	for _, page := range entryStream.SentPages {
+		sentIDs = append(sentIDs, page.MessageID)
+	}
+	if !reflect.DeepEqual(sentIDs, wantStreamIDs) {
+		t.Fatalf("stream acknowledgements = %v, want %v", sentIDs, wantStreamIDs)
 	}
 	var delivered strings.Builder
 	for i, call := range gotCalls {
 		out := pagingPayload(t, call, true, 30000)
-		if call.Method != "sendRichMessage" || !strings.Contains(out, target) || !strings.Contains(out, fmt.Sprintf("(%d/2)", i+1)) {
+		if call.Method != "sendRichMessage" || !strings.Contains(out, target) || !strings.Contains(out, fmt.Sprintf("(%d/3)", i+1)) {
 			t.Fatalf("stream chunk %d has incorrect route, order or method", i+1)
 		}
 		delivered.WriteString(strings.Map(func(r rune) rune {

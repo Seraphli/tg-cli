@@ -284,7 +284,7 @@ func runBot(cmd *cobra.Command, args []string) {
 			return helpers.ResolveChat(bs.SessionState, t)
 		},
 		ProcessTranscriptUpdates: processTranscriptUpdates,
-		SendEventNotification:    sendEventNotification,
+		SendEventNotification:    deliverEventNotification,
 		TypingLog:                typingLog,
 		RouteInjectQueue:         routeInjectQueue,
 		CheckSessionVersion:      checkSessionVersion,

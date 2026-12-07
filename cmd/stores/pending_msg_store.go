@@ -13,6 +13,7 @@ type SendResult struct {
 	ChatID        int64
 	TopicID       int
 	MsgText       string
+	Rich          bool
 	MainErr       error
 	SecondaryErrs []error
 }

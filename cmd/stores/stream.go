@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Seraphli/tg-cli/internal/notify"
 )
 
 type StreamMeta struct {
@@ -14,11 +16,9 @@ type StreamMeta struct {
 }
 
 // StreamEntry is one streamed assistant message (one message_id).
-// Deltas/FinalIdx/Dirty/LastFlush/PositionedChunks/RenderedLen are guarded by SessionStream.DataMu.
-// Msgs/SentText/TablesSent are mutated only by flush (serialized by SessionStream.FlushMu).
-// Sealed is normally set by flush (FlushMu), but FinalizeLastWithText also sets it under DataMu to
-// install the authoritative Stop text and slam the drop-barrier on late MD — both writers are safe
-// because AppendDelta/AppendExisting read Sealed under the same DataMu.
+// DataMu guards the input, render intent and placement prediction. Only the
+// Message FIFO reads or writes SentPages. FinalizeLastWithText can seal the
+// input before any page is delivered, so late deltas cannot overwrite Stop text.
 type StreamEntry struct {
 	MessageID  string
 	TurnID     string
@@ -32,24 +32,20 @@ type StreamEntry struct {
 	Backend    string
 	Deltas     map[int]string // index → delta (reassembles out-of-order async arrival)
 	FinalIdx   int            // index carrying final:true; -1 until seen
-	Msgs       []int          // TG message ids (continuation chain)
-	SentText   []string       // last text rendered into each TG msg (skip unchanged edits)
-	TablesSent bool
-	Sealed     bool // content done (no more delta / tables sent) — NOT the same as Stop relabel
+	SentPages  []StreamPage
+	Sealed     bool // input closed to further deltas
 	Relabeled  bool // Stop header 💬→✅ already applied to this (last) message
 	// Interrupted marks this (sealed) bubble as a pi run truncated by a retryable provider error that pi is
 	// auto-retrying on the SAME turn (Item 7). InterruptRendered is the one-shot guard (mirrors Relabeled): the
 	// flush re-renders the sealed bubble ONCE with the "🔄 Interrupted — retrying…" header, then never again.
 	Interrupted       bool
 	InterruptRendered bool
-	Rich              bool // true = message was first sent as rich (Bot API 10.1); all edits must match
+	PendingRender     *StreamRenderIntent
 	Dirty             bool
 	LastFlush         time.Time
-	// PositionedChunks is how many chunks have been placed/queued for this bubble so far (the enqueue-time
-	// high-water-mark, f25). flushSession reads it at snapshot (p1) and commits planned=len(chunks) at a
-	// SUCCESSFUL enqueue (p3) under DataMu — NOT at render completion — so a second snapshot under Message-FIFO
-	// lag sees the already-queued count and does not re-split. A planned chunk count exceeding this means a NEW
-	// TG message will be SENT below (new bubble or pagination growth) -> SendBelowSinceTool.
+	// PositionedChunks predicts placement for queued work so a second snapshot
+	// can see pages that are still waiting on the FIFO. A successful append
+	// beyond the predicted count can raise the floor for later predictions.
 	PositionedChunks int
 	// RenderedLen is the byte length of the body text last committed for this entry (the aligned body for a
 	// ticker flush, the full body otherwise), committed in commitPositioned alongside PositionedChunks at a
@@ -62,6 +58,28 @@ type StreamEntry struct {
 	// outside it makes the entry New, and New is sticky (streamed whole once armed). Unclassified until the first
 	// non-empty delta. Irrelevant for entries created by the normal AppendDelta path (armed from birth).
 	StopClass StopClass
+}
+
+// StreamPage is the actual delivery at one position in the continuation chain.
+// Start and End are byte offsets in the source. Template is the pre-transport
+// HTML in the delivered format.
+type StreamPage struct {
+	ChatID     int64
+	MessageID  int
+	Start, End int
+	Legacy     bool
+	Template   string
+}
+
+// StreamRenderIntent keeps a failed delivery's source, header and terminal
+// markers available for the next flush, even when the input is already sealed.
+type StreamRenderIntent struct {
+	AttemptedAt       time.Time
+	Text              string
+	Header            notify.NotificationData
+	RichMax           int
+	Finalize, Relabel bool
+	Interrupt         bool
 }
 
 // StopClass is the classification of a post-Stop MessageDisplay entry (commit 18): StopCopy is provisional, New is sticky.
@@ -105,8 +123,8 @@ type ToolNotifyMark struct {
 }
 
 type SessionStream struct {
-	DataMu        sync.Mutex // guards Msgs/Order/Stopped/Closed + per-entry Deltas/FinalIdx/Dirty/LastFlush/Sealed/TablesSent
-	FlushMu       sync.Mutex // serializes flush I/O for this session
+	DataMu        sync.Mutex // guards session and per-entry state except SentPages
+	FlushMu       sync.Mutex // serializes snapshots and render enqueues
 	Msgs          map[string]*StreamEntry
 	Order         []string
 	Stopped       bool // turn closed; drop late deltas
@@ -122,10 +140,10 @@ type SessionStream struct {
 	NewTextSinceTool bool
 	// SendBelowSinceTool is set (f25) when a flush places (or will place at the pre-tool flush) a NEW TG text
 	// message BELOW the last tool notification since the last tool boundary — a new bubble or pagination growth
-	// (planned chunks > PositionedChunks). The PreToolUse FIFO handler consumes it (TakeSendBelowSinceTool) to
+	// (planned pages > PositionedChunks). The PreToolUse FIFO handler consumes it (TakeSendBelowSinceTool) to
 	// reset the compact-tool cycle, so a continuation that only EDITS the bubble above the tool no longer falsely
-	// splits the compact group (rev 14 BLOCKER3 side effect). Set in flushSession p3 under DataMu; INV4-safe
-	// (the Hook FIFO reads this flag, never len(Msgs)).
+	// splits the compact group. Written under DataMu; INV4-safe
+	// (the Hook FIFO reads this flag, never len(SentPages)).
 	SendBelowSinceTool bool
 	Closed             bool      // session ended/reset; in-flight flush must abort + AppendDelta drops
 	ClosedTurns        []string  // turn_ids whose stream is finalized; their late deltas are dropped (survives Rotate; capped)
@@ -673,7 +691,8 @@ func (s *StreamStore) AwaitEntryOrStop(sessionID string, timeout time.Duration) 
 	}
 }
 
-// DueSessions returns sessions with a dirty entry that is complete OR past the throttle.
+// DueSessions returns sessions with a dirty entry that is complete or past the
+// throttle. Failed deliveries use the throttle even for complete input.
 func (s *StreamStore) DueSessions(throttle time.Duration) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -685,7 +704,7 @@ func (s *StreamStore) DueSessions(throttle time.Duration) []string {
 			if !e.Dirty {
 				continue
 			}
-			if _, c := e.AssembledText(); c || now.Sub(e.LastFlush) >= throttle {
+			if _, complete := e.AssembledText(); (complete && e.PendingRender == nil) || now.Sub(e.LastFlush) >= throttle {
 				out = append(out, sid)
 				break
 			}

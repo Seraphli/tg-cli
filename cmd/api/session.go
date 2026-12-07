@@ -16,6 +16,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
+	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/pairing"
 	tele "gopkg.in/telebot.v3"
@@ -119,13 +120,12 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 				w.WriteHeader(200)
 				return
 			}
-			frozenMarkup := helpers.BuildFrozenMarkup(snap.Questions, capturedLabel)
+			frozenMarkup := helpers.BuildFrozenMarkup(snap.Questions, capturedLabel, snap.MsgText)
 			if frozenMarkup != nil {
 				capturedMarkup := frozenMarkup
-				capturedRich := snap.Rich
-				bs.PendingMsgStore.EditOrDefer(uuid, func(msgID int, chatID int64, editMsgText string, topicID int) {
+				bs.PendingMsgStore.EditOrDefer(uuid, func(msgID int, chatID int64, _ string, _ int) {
 					editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-					_, err := helpers.RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+					_, err := helpers.RetryEdit(bot, editMsg, capturedMarkup)
 					if err != nil {
 						logger.Error(fmt.Sprintf("/pending/cancel EDIT failed msg_id=%d uuid=%s err=%v", msgID, uuid, err))
 					} else {
@@ -293,8 +293,9 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			}
 			chunks, legacyChunks, err := helpers.SplitRichLegacyBodyPages(req.Text, baseND, richMax)
 			if err != nil {
-				// Minimal, independently bounded fallback: fixed message + sender; no pagination, no loop.
-				fallback := fmt.Sprintf("💬 CLI Send from %s: message too large to render", req.From) + notify.DeliveryStatusTag(deliveryStatus)
+				// Limit the display name before escaping it for both HTML formats.
+				sender := markdown.EscapeHTML(helpers.TruncateStr(req.From, 128))
+				fallback := fmt.Sprintf("💬 CLI Send from %s: message too large to render", sender) + notify.DeliveryStatusTag(deliveryStatus)
 				helpers.RetrySendRich(bot, chat, fallback, helpers.RichSendOpts{TopicID: topicID, LegacyHTML: fallback})
 				logger.Info(fmt.Sprintf("Session send fallback: target=%s from=%s err=%v", req.Name, req.From, err))
 			} else {
@@ -312,12 +313,13 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 				nd1Legacy := pageND(1)
 				nd1Legacy.Body = legacyChunks[0]
 				legacyText := notify.BuildNotificationText(nd1Legacy)
-				opts := helpers.RichSendOpts{TopicID: topicID, LegacyHTML: legacyText}
+				var delivery helpers.RichDelivery
+				opts := helpers.RichSendOpts{TopicID: topicID, LegacyHTML: legacyText, Delivery: &delivery}
 				if len(chunks) > 1 {
 					opts.Markup = helpers.BuildPageKeyboard(1, len(chunks))
 				}
 				sent, serr := helpers.RetrySendRich(bot, chat, richText, opts)
-				if serr == nil && len(chunks) > 1 {
+				if serr == nil && len(chunks) > 1 && sent != nil && sent.ID != 0 {
 					bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, "", &stores.PageEntry{
 						Chunks:         chunks,
 						LegacyChunks:   legacyChunks,
@@ -327,7 +329,9 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 						SendFrom:       req.From,
 						SendNoHeader:   req.NoHeader,
 						DeliveryStatus: deliveryStatus,
-						Rich:           true,
+						Rich:           !delivery.Legacy,
+						CurrentPage:    1,
+						TopicID:        topicID,
 					})
 				}
 				logger.Info(fmt.Sprintf("Session send notification: target=%s from=%s pages=%d text=%s", req.Name, req.From, len(chunks), req.Text))

@@ -93,8 +93,7 @@ func CleanupPendingState(bs *types.BotState, msgID int, uuid, reason string) {
 		var frozenMarkup *tele.ReplyMarkup
 		var msgText string
 		if snap.ToolName == "AskUserQuestion" {
-			frozenMarkup = BuildFrozenMarkup(snap.Questions, "❌ Cancelled")
-			msgText = snap.MsgText
+			frozenMarkup = BuildFrozenMarkup(snap.Questions, "❌ Cancelled", snap.MsgText)
 		} else {
 			msgText = snap.MsgText
 			sugLabel, _ := ParseSuggestionLabel(snap.PermSuggestions)
@@ -106,6 +105,9 @@ func CleanupPendingState(bs *types.BotState, msgID int, uuid, reason string) {
 				capturedRich := snap.Rich
 				pendingMsgStore.EditOrDefer(uuid, func(eID int, eChatID int64, editMsgText string, topicID int) {
 					editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
+					if snap.ToolName == "AskUserQuestion" {
+						editMsgText = ""
+					}
 					_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
 					if err != nil {
 						logger.Error(fmt.Sprintf("CleanupPendingState: EDIT failed msg_id=%d err=%v", eID, err))
@@ -257,13 +259,12 @@ func CancelAskBySnapshot(bot *tele.Bot, pendingWait *stores.PendingWaitStore, pe
 	if len(snap.Questions) == 0 {
 		return
 	}
-	frozenMarkup := BuildFrozenMarkup(snap.Questions, "❌ Cancelled")
+	frozenMarkup := BuildFrozenMarkup(snap.Questions, "❌ Cancelled", snap.MsgText)
 	capturedMarkup := frozenMarkup
-	capturedRich := snap.Rich
 	// EditOrDefer EDIT — editFunc uses PendingMsgStore-provided msgID/chatID
-	pendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, editMsgText string, topicID int) {
+	pendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, _ string, _ int) {
 		editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-		_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+		_, err := RetryEdit(bot, editMsg, capturedMarkup)
 		if err != nil {
 			logger.Error(fmt.Sprintf("CancelAskBySnapshot: EDIT failed uuid=%s err=%v", snap.UUID, err))
 		} else {

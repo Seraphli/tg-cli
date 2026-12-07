@@ -2,17 +2,21 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
 	"html"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/handlers"
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
+	tele "gopkg.in/telebot.v3"
 )
 
 // TestCheckAndRunCronJobs_OnceJobInjectedOnceWhileFIFOBlocked: the 2026-11-20 incident. A once job (schedule 1m,
@@ -47,7 +51,7 @@ func TestExecuteInjectJob_FailureShowsOriginalPrompt(t *testing.T) {
 		noHeader, rejectRich bool
 	}{
 		{name: "slash", prompt: "/new", noHeader: true},
-		{name: "multiline-fallback", prompt: "Review " + helpers.ArchiveIDPlaceholder + " <ticket> & **notes**\n\n\n\t- Keep `code` literal.", rejectRich: true},
+		{name: "multiline-fallback", prompt: "Review tgcli-archive-id <ticket> & **notes**\n\n\n\t- Keep `code` literal.", rejectRich: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const agent = "cron-agent"
@@ -96,6 +100,83 @@ func TestExecuteInjectJob_FailureShowsOriginalPrompt(t *testing.T) {
 				assertPrompt(calls[1].Method, fallbackBody)
 			}
 		})
+	}
+}
+
+func TestExecuteInjectJob_PagesStayLegacyAfterInitialFallback(t *testing.T) {
+	const agent, chatID, topicID, msgID = "cron-agent", 1, 71, 9001
+	target := "%1@" + filepath.Join(t.TempDir(), "missing.sock")
+	rig := newHookRigAt(t, "cc", target)
+	rig.bs.SessionState.SetName(rigSession, agent)
+	if err := config.SaveAppConfig(config.AppConfig{RichMaxRunes: 450}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{
+		agent: {ChatID: chatID, TopicID: topicID},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	rig.tg.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
+		return tgfake.Reply{Err: "Bad Request: chat does not support rich messages"}
+	})
+	prompt := "First line <ticket> & **notes**\n\n\t" + strings.Repeat("中文🙂<&>\n", 40) + "\nLast prompt line."
+	job := &stores.CronJob{ID: "ac65777c-job", Name: "scheduled prompt", AgentName: agent, Prompt: prompt}
+	executeInjectJob(job, rig.bs)
+
+	calls := rig.tg.Calls()
+	if len(calls) != 2 || calls[0].Method != "sendRichMessage" || calls[1].Method != "sendMessage" {
+		t.Fatalf("initial requests = %v, want a rich attempt and an HTML fallback", rig.tg.Methods())
+	}
+	entry, ok := rig.bs.Pages.Get(chatID, msgID)
+	if !ok || entry.Rich || entry.CurrentPage != 1 || entry.TopicID != topicID ||
+		len(entry.Chunks) < 2 || len(entry.Chunks) != len(entry.LegacyChunks) {
+		t.Fatal("initial fallback did not store page 1 in the delivered format with paired chunks")
+	}
+	first := calls[1].Params
+	if fmt.Sprint(first["message_thread_id"]) != fmt.Sprint(topicID) || first["reply_markup"] == nil {
+		t.Fatal("initial fallback lost the topic or keyboard")
+	}
+	msg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}, ThreadID: topicID}
+	var delivered strings.Builder
+	for i, chunk := range entry.LegacyChunks {
+		page := i + 1
+		params := first
+		if page > 1 {
+			start := len(rig.tg.Calls())
+			if err := handlers.EditPage(rig.bs, msg, entry, page); err != nil {
+				t.Fatal(err)
+			}
+			edits := rig.tg.Calls()[start:]
+			if len(edits) != 1 || edits[0].Method != "editMessageText" || edits[0].Params["rich_message"] != nil {
+				t.Fatalf("page %d did not edit directly as HTML", page)
+			}
+			params = edits[0].Params
+		}
+		body, _ := params["text"].(string)
+		if params["parse_mode"] != "HTML" || helpers.CheckLegacyPageHTML(body) != nil ||
+			!strings.HasSuffix(body, chunk) || !strings.Contains(body, fmt.Sprintf("(%d/%d)", page, len(entry.Chunks))) {
+			t.Fatalf("page %d lost its body, page number, or HTML format", page)
+		}
+		delivered.WriteString(body)
+	}
+	body := delivered.String()
+	var decoded strings.Builder
+	for _, fragment := range strings.Split(body, "<pre><code>")[1:] {
+		code, _, _ := strings.Cut(fragment, "</code></pre>")
+		decoded.WriteString(html.UnescapeString(code))
+	}
+	if decoded.String() != prompt || strings.Index(body, "Error:") <= strings.LastIndex(body, "</code></pre>") ||
+		!strings.Contains(body, "clear input failed:") {
+		t.Fatal("paginated fallback did not preserve the full literal prompt before its injection error")
+	}
+	if err := handlers.EditPage(rig.bs, msg, entry, 1); err != nil {
+		t.Fatal(err)
+	}
+	calls = rig.tg.Calls()
+	last := calls[len(calls)-1].Params
+	if last["text"] != first["text"] || !reflect.DeepEqual(last["reply_markup"], first["reply_markup"]) ||
+		fmt.Sprint(last["message_id"]) != fmt.Sprint(msgID) {
+		t.Fatal("returning to page 1 changed its body, keyboard, or message ID")
 	}
 }
 

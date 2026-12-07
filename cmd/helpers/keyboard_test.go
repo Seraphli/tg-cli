@@ -17,7 +17,7 @@ func TestRebuildAskMarkupKeepsCancel(t *testing.T) {
 		MultiSelect:     true,
 		SelectedOptions: map[int]bool{0: true}, // Red toggled on
 	}
-	markup := RebuildAskMarkup([]stores.QuestionMeta{q})
+	markup := RebuildAskMarkup([]stores.QuestionMeta{q}, "")
 	hasCancel := false
 	hasCheck := false
 	for _, row := range markup.InlineKeyboard {

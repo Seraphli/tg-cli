@@ -779,136 +779,7 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 						// Fix 13c: no target chat resolved (routing off / no configured chat). Log the skip.
 						logger.Debug(fmt.Sprintf("ToolUse: no target chat, skipping notification for tool=%s", p.ToolName))
 					} else if toolCfg.ToolNotifyCompact {
-						// Compact mode: accumulate tool lines in a single message (sent via rich Bot API)
-						// Fix 14: each compact tool notification is a collapsible <details> — the <summary> is the
-						// compact one-liner (<=CompactToolMaxLen/compactMaxLen runes), the collapsed body is the full
-						// tool-call args, so the user can expand to see the actual command. Rich path only.
-						compactLine := notify.BuildCompactToolDetails(p.ToolName, p.ToolInput, cwdForRoute, toolCfg.CompactToolMaxLen)
-						// Rich budget for overflow guard (mirrors bot_helpers.go rich path threshold)
-						richMax := 30000
-						if toolCfg.RichMaxRunes > 0 {
-							richMax = toolCfg.RichMaxRunes
-						}
-						existing, exists := bs.CompactTools.Get(p.SessionID)
-						if exists {
-							existing.Lines = append(existing.Lines, compactLine)
-							compactBody := strings.Join(existing.Lines, "\n")
-							nd := notify.NotificationData{
-								Event: "CompactTool", Project: p.Project, CWD: cwdForRoute,
-								TmuxTarget: p.TmuxTarget, AgentName: hookAgentName,
-								Backend: func() string {
-									if info := bs.SessionState.FindInfoByTarget(p.TmuxTarget); info != nil && info.Backend != "" {
-										return info.Backend
-									}
-									return "cc"
-								}(),
-								CLICommand:     helpers.GetPaneCLICommand(p.TmuxTarget),
-								ContextUsedPct: -1,
-								Body:           compactBody,
-							}
-							if usedPct, usedTokens, windowSize, ctxOk := helpers.ReadContextUsage(p.SessionID); ctxOk {
-								nd.ContextUsedPct = usedPct
-								nd.ContextUsedTokens = usedTokens
-								nd.ContextWindowSize = windowSize
-							}
-							fullText := notify.BuildNotificationText(nd)
-							if len([]rune(fullText)) > richMax {
-								// S7 overflow: take the discarded entry's internal id + allocate a fresh id on the
-								// Hook FIFO, store the fresh entry, then enqueue ONE Message-FIFO op that deletes the
-								// old mapping (ordered after all prior oldID ops), sends the new rich message, and Sets
-								// the new mapping. All map mutations + I/O on the Message FIFO (INV4/INV5).
-								oldID, pending := bs.CompactTools.ResetAndTake(p.SessionID)
-								newID := bs.MsgIDMap.Allocate()
-								overflowChatID := existing.ChatID
-								overflowTopicID := existing.TopicID
-								nd.Body = compactLine
-								overflowText := notify.BuildNotificationText(nd)
-								bs.CompactTools.Store(p.SessionID, &stores.CompactToolEntry{
-									InternalID: newID, ChatID: overflowChatID, TopicID: overflowTopicID,
-									Lines: []string{compactLine}, Rich: true,
-									Text: overflowText, Tool: p.ToolName, LineCount: 1, LastEdit: time.Now(),
-								})
-								session := p.SessionID
-								toolName := p.ToolName
-								bs.MessageQueue.DispatchAsync(session, "msg:compact-overflow", func() error {
-									if pending != nil {
-										EditCompact(bs, session, *pending, true) // the old message gets its pending lines first
-									}
-									if oldID != 0 {
-										bs.MsgIDMap.Delete(oldID)
-									}
-									sent, err := helpers.RetrySendRich(bs.Bot, &tele.Chat{ID: overflowChatID}, overflowText, helpers.RichSendOpts{
-										TopicID:             overflowTopicID,
-										SkipEntityDetection: true,
-										LegacyHTML:          overflowText,
-									})
-									if err != nil {
-										logger.Error(fmt.Sprintf("compact tool overflow send failed: %v", err))
-										return nil
-									}
-									if sent != nil {
-										bs.MsgIDMap.Set(newID, sent.ID, session)
-										logger.Debug(fmt.Sprintf("compact tool overflow sent: session=%s msg_id=%d tool=%s fmt=rich\n<<<BODY\n%s\nBODY>>>", session, sent.ID, toolName, helpers.FinalizeRichHTML(overflowText)))
-									}
-									return nil
-								})
-							} else {
-								// The line only marks the message dirty with the latest full text: the stream ticker edits
-								// it at most once per compactEditWindow, and every flush point (a message below, a discard)
-								// edits it in first.
-								bs.CompactTools.SetText(p.SessionID, fullText, p.ToolName, len(existing.Lines))
-							}
-						} else {
-							compactBody := compactLine
-							nd := notify.NotificationData{
-								Event: "CompactTool", Project: p.Project, CWD: cwdForRoute,
-								TmuxTarget: p.TmuxTarget, AgentName: hookAgentName,
-								Backend: func() string {
-									if info := bs.SessionState.FindInfoByTarget(p.TmuxTarget); info != nil && info.Backend != "" {
-										return info.Backend
-									}
-									return "cc"
-								}(),
-								CLICommand:     helpers.GetPaneCLICommand(p.TmuxTarget),
-								ContextUsedPct: -1,
-								Body:           compactBody,
-							}
-							if usedPct, usedTokens, windowSize, ctxOk := helpers.ReadContextUsage(p.SessionID); ctxOk {
-								nd.ContextUsedPct = usedPct
-								nd.ContextUsedTokens = usedTokens
-								nd.ContextWindowSize = windowSize
-							}
-							fullText := notify.BuildNotificationText(nd)
-							// S7 not-exists: allocate the internal id on the Hook FIFO, store the entry, then enqueue a
-							// Message-FIFO op that sends the rich message and Sets the internal-id -> TG-msg-id mapping.
-							internalID := bs.MsgIDMap.Allocate()
-							bs.CompactTools.Store(p.SessionID, &stores.CompactToolEntry{
-								InternalID: internalID, ChatID: toolChat.ID, TopicID: toolTopicID,
-								Lines: []string{compactLine}, Rich: true,
-								Text: fullText, Tool: p.ToolName, LineCount: 1, LastEdit: time.Now(),
-							})
-							session := p.SessionID
-							toolName := p.ToolName
-							sendChat := toolChat
-							sendTopicID := toolTopicID
-							sendChatID := toolChatID
-							bs.MessageQueue.DispatchAsync(session, "msg:compact-send", func() error {
-								sent, err := helpers.RetrySendRich(bs.Bot, sendChat, fullText, helpers.RichSendOpts{
-									TopicID:             sendTopicID,
-									SkipEntityDetection: true,
-									LegacyHTML:          fullText,
-								})
-								if err != nil {
-									logger.Error(fmt.Sprintf("compact tool send failed: %v", err))
-									return nil
-								}
-								if sent != nil {
-									bs.MsgIDMap.Set(internalID, sent.ID, session)
-									logger.Debug(fmt.Sprintf("compact tool sent: session=%s msg_id=%d tool=%s chat=%s fmt=rich\n<<<BODY\n%s\nBODY>>>", session, sent.ID, toolName, sendChatID, helpers.FinalizeRichHTML(fullText)))
-								}
-								return nil
-							})
-						}
+						enqueueCompactTool(bs, p, toolChat, toolChatID, toolTopicID, cwdForRoute, hookAgentName, toolCfg)
 					} else {
 						// Standard detailed mode
 						toolText := notify.BuildToolNotifyText(p.ToolName, p.ToolInput, cwdForRoute)
@@ -918,16 +789,18 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 								// SessionID for CleanupSession), then enqueue a Message-FIFO msg:tool-send op that
 								// sends the notification and Sets the internal-id -> TG-msg-id mapping on success.
 								internalID := bs.MsgIDMap.Allocate()
-								bs.ToolUseMsgs.Store(p.ToolUseID, &stores.ToolUseMsgEntry{InternalID: internalID, ChatID: toolChat.ID, TopicID: toolTopicID, Body: toolText, Rich: true, SessionID: p.SessionID})
+								entry := &stores.ToolUseMsgEntry{InternalID: internalID, TopicID: toolTopicID, Body: toolText, Rich: true, SessionID: p.SessionID}
+								bs.ToolUseMsgs.Store(p.ToolUseID, entry)
 								session := p.SessionID
 								toolName := p.ToolName
 								sendChat := toolChat
 								sendChatID := toolChatID
 								sendTopicID := toolTopicID
 								bs.MessageQueue.DispatchAsync(session, "msg:tool-send", func() error {
-									msgID := cb.SendEventNotification(bs, sendChat, sendChatID, session, "ToolUse", p.Project, cwdForRoute, p.TmuxTarget, toolText, toolName, hookAgentName, sendTopicID)
-									if msgID > 0 {
-										bs.MsgIDMap.Set(internalID, msgID, session)
+									sent := cb.SendEventNotification(bs, sendChat, sendChatID, session, "ToolUse", p.Project, cwdForRoute, p.TmuxTarget, toolText, toolName, hookAgentName, sendTopicID)
+									if sent != nil && sent.ID > 0 {
+										entry.ChatID = helpers.MessageChatID(sent, sendChat)
+										bs.MsgIDMap.Set(internalID, sent.ID, session)
 									}
 									return nil
 								})
@@ -1030,6 +903,79 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 	})
 }
 
+func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat *tele.Chat, chatID string, topicID int, cwd, agentName string, cfg config.AppConfig) {
+	line := notify.BuildCompactToolDetails(p.ToolName, p.ToolInput, cwd, cfg.CompactToolMaxLen)
+	nd := notify.NotificationData{
+		Event: "CompactTool", Project: p.Project, CWD: cwd, TmuxTarget: p.TmuxTarget, AgentName: agentName,
+		CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget), ContextUsedPct: -1, Body: line,
+	}
+	if usedPct, usedTokens, windowSize, ok := helpers.ReadContextUsage(p.SessionID); ok {
+		nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = usedPct, usedTokens, windowSize
+	}
+	if existing, ok := bs.CompactTools.Get(p.SessionID); ok {
+		combined := nd
+		combined.Body = strings.Join(append(existing.Lines, line), "\n")
+		if helpers.FitsRichNotification(&combined, cfg.RichMaxRunes) {
+			bs.CompactTools.Append(p.SessionID, combined, p.ToolName, line)
+			return
+		}
+		chat = &tele.Chat{ID: existing.ChatID}
+		chatID, topicID = chat.Recipient(), existing.TopicID
+	}
+
+	view, err := helpers.BuildNotificationPages(nd, helpers.PageRich, cfg.RichMaxRunes)
+	if err != nil {
+		logger.Error(fmt.Sprintf("compact tool page build failed: %v", err))
+		return
+	}
+	view.TopicID = topicID
+	oldID, pending := bs.CompactTools.ResetAndTake(p.SessionID)
+	var group *stores.CompactToolEntry
+	if len(view.Chunks) == 1 {
+		group = &stores.CompactToolEntry{
+			InternalID: bs.MsgIDMap.Allocate(), ChatID: chat.ID, TopicID: topicID,
+			Lines: []string{line}, Rich: true, Data: nd, Tool: p.ToolName, LastEdit: time.Now(),
+		}
+		bs.CompactTools.Store(p.SessionID, group)
+	}
+	label, action := "msg:compact-send", "sent"
+	if oldID != 0 {
+		label, action = "msg:compact-overflow", "overflow sent"
+	}
+	bs.MessageQueue.DispatchAsync(p.SessionID, label, func() error {
+		if pending != nil {
+			EditCompact(bs, p.SessionID, *pending, true)
+		}
+		if oldID != 0 {
+			bs.MsgIDMap.Delete(oldID)
+		}
+		sent, delivery, err := helpers.SendNotificationPage(bs.Bot, chat, view)
+		if err != nil {
+			logger.Error(fmt.Sprintf("compact tool send failed: %v", err))
+			return nil
+		}
+		if sent == nil || sent.ID == 0 {
+			return nil
+		}
+		deliveredChatID := helpers.MessageChatID(sent, chat)
+		bs.Pages.Store(deliveredChatID, sent.ID, p.SessionID, view)
+		if group != nil {
+			bs.CompactTools.MarkDelivered(group, group.InternalID, deliveredChatID, view.Rich)
+			bs.MsgIDMap.Set(group.InternalID, sent.ID, p.SessionID)
+		}
+		logger.Debug(fmt.Sprintf("compact tool %s: session=%s msg_id=%d tool=%s chat=%s fmt=%s\n<<<BODY\n%s\nBODY>>>",
+			action, p.SessionID, sent.ID, p.ToolName, chatID, notificationFormat(view.Rich), delivery.HTML))
+		return nil
+	})
+}
+
+func notificationFormat(rich bool) string {
+	if rich {
+		return "rich"
+	}
+	return "legacy"
+}
+
 // resetCompactAndScheduleDelete discards the session's compact tool entry on the Hook FIFO (INV5) and, if it
 // had an internal message id, enqueues a Message-FIFO msg:id-delete so the mapping delete is ordered after any
 // prior ops on that id (INV4/INV5). State mutation (ResetAndTake) stays on the Hook FIFO; the pending edit of the
@@ -1075,8 +1021,25 @@ func EditCompact(bs *types.BotState, session string, e stores.CompactEdit, mustL
 		logger.Info(fmt.Sprintf("compact tool edit dropped: a newer edit already ran session=%s internal_id=%d lines=%d", session, e.InternalID, e.Lines))
 		return
 	}
-	editMsg := &tele.Message{ID: tgMsgID, Chat: &tele.Chat{ID: e.ChatID}}
-	_, err := helpers.RetryEditRich(bs.Bot, editMsg, e.Text, helpers.RichSendOpts{SkipEntityDetection: true, LegacyHTML: e.Text, NoFloodRetry: !mustLand})
+	chatID, rich := bs.CompactTools.Delivery(e)
+	previous, exists := bs.Pages.Get(chatID, tgMsgID)
+	if exists {
+		rich = previous.Rich
+	}
+	format := helpers.PageRich
+	if !rich {
+		format = helpers.PageLegacy
+	}
+	cfg, _ := config.LoadAppConfig()
+	view, err := helpers.BuildNotificationPages(e.Data, format, cfg.RichMaxRunes)
+	if err != nil {
+		logger.Error(fmt.Sprintf("compact tool page build failed: %v", err))
+		return
+	}
+	view.TopicID = e.TopicID
+	helpers.KeepNotificationPagePosition(view, previous)
+	editMsg := &tele.Message{ID: tgMsgID, Chat: &tele.Chat{ID: chatID}}
+	delivery, err := helpers.EditNotificationPage(bs.Bot, editMsg, view, !mustLand)
 	if wait, flooded := helpers.FloodWait(err); flooded {
 		if bs.CompactTools.Retry(session, e.InternalID, time.Now().Add(wait)) {
 			return
@@ -1085,7 +1048,20 @@ func EditCompact(bs *types.BotState, session string, e stores.CompactEdit, mustL
 		EditCompact(bs, session, e, true) // the message was discarded meanwhile: this edit is its last chance
 		return
 	}
-	logger.Debug(fmt.Sprintf("compact tool edited: session=%s msg_id=%d tool=%s lines=%d fmt=rich\n<<<BODY\n%s\nBODY>>>", session, tgMsgID, e.Tool, e.Lines, helpers.FinalizeRichHTML(e.Text)))
+	if err != nil {
+		logger.Error(fmt.Sprintf("compact tool edit failed: session=%s msg_id=%d: %v", session, tgMsgID, err))
+		return
+	}
+	if exists {
+		bs.Pages.Replace(chatID, tgMsgID, previous, view)
+	} else {
+		bs.Pages.Store(chatID, tgMsgID, session, view)
+	}
+	bs.CompactTools.MarkEditDelivered(e, chatID, view.Rich)
+	if delivery.HTML != "" {
+		logger.Debug(fmt.Sprintf("compact tool edited: session=%s msg_id=%d tool=%s lines=%d fmt=%s\n<<<BODY\n%s\nBODY>>>",
+			session, tgMsgID, e.Tool, e.Lines, notificationFormat(view.Rich), delivery.HTML))
+	}
 }
 
 // handleMessageDisplay handles the MessageDisplay fast-path: appends delta to the stream store and returns
@@ -1274,60 +1250,48 @@ func applyToolResultEditAt(bs *types.BotState, sessionID, project, cwd, tmuxTarg
 			resultText = "❌ Tool failed:\n<pre>" + markdown.EscapeHTML(result.Error) + "</pre>"
 		}
 	}
-	// Insert result inside the <details> block (before closing </details>) so it expands with the args.
-	combinedBody := insertBeforeLastDetails(entry.Body, "\n\n"+resultText)
-	postBackend := "cc"
-	if backend != "" {
-		postBackend = backend
+	previous, exists := bs.Pages.Get(entry.ChatID, tgMsgID)
+	format := helpers.PageRich
+	if !entry.Rich {
+		format = helpers.PageLegacy
 	}
-	nd := notify.NotificationData{
-		Event: "ToolUse", Project: project, CWD: cwd,
-		TmuxTarget: tmuxTarget, ToolName: toolName,
-		AgentName: agentName, Backend: postBackend,
-		CLICommand:     helpers.GetPaneCLICommand(tmuxTarget),
-		ContextUsedPct: -1,
+	var nd notify.NotificationData
+	if exists && !previous.RawMode {
+		nd = helpers.NotificationPageData(previous)
+		if !previous.Rich {
+			format = helpers.PageLegacy
+		}
+	} else {
+		if backend == "" {
+			backend = "cc"
+		}
+		nd = notify.NotificationData{
+			Event: "ToolUse", Project: project, CWD: cwd, TmuxTarget: tmuxTarget, ToolName: toolName,
+			AgentName: agentName, Backend: backend, CLICommand: helpers.GetPaneCLICommand(tmuxTarget),
+			ContextUsedPct: -1,
+		}
+		if usedPct, usedTokens, windowSize, ok := helpers.ReadContextUsage(sessionID); ok {
+			nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = usedPct, usedTokens, windowSize
+		}
 	}
-	if usedPct, usedTokens, windowSize, ctxOk := helpers.ReadContextUsage(sessionID); ctxOk {
-		nd.ContextUsedPct = usedPct
-		nd.ContextUsedTokens = usedTokens
-		nd.ContextWindowSize = windowSize
+	// Keep the result inside the expandable tool details alongside its arguments.
+	nd.Body = insertBeforeLastDetails(entry.Body, "\n\n"+resultText)
+	cfg, _ := config.LoadAppConfig()
+	view, err := helpers.BuildNotificationPages(nd, format, cfg.RichMaxRunes)
+	if err == nil {
+		view.TopicID = entry.TopicID
+		helpers.KeepNotificationPagePosition(view, previous)
+		editMsg := &tele.Message{ID: tgMsgID, Chat: &tele.Chat{ID: entry.ChatID}}
+		_, err = helpers.EditNotificationPage(bs.Bot, editMsg, view, false)
 	}
-	postCfg, _ := config.LoadAppConfig()
-	budget := notify.NotificationBodyBudget(&nd, postCfg.RichMaxRunes, true)
-	if budget == 0 {
-		logger.Error(fmt.Sprintf("Tool result header exceeds transport budget: session=%s msg_id=%d chat=%d", sessionID, tgMsgID, entry.ChatID))
+	if err != nil {
+		logger.Error(fmt.Sprintf("Tool result edit failed: session=%s msg_id=%d chat=%d: %v", sessionID, tgMsgID, entry.ChatID, err))
 		return -1
 	}
-	chunks := helpers.SplitBody(combinedBody, budget)
-	editMsg := &tele.Message{ID: tgMsgID, Chat: &tele.Chat{ID: entry.ChatID}}
-	// detailsReplacer strips <details>/<summary> tags for the legacy-safe LegacyHTML fallback.
-	detailsReplacer := strings.NewReplacer(
-		"<details>", "", "</details>", "",
-		"<summary>", "", "</summary>", "",
-	)
-	if len(chunks) <= 1 {
-		nd.Body = combinedBody
-		richText := notify.BuildNotificationText(nd)
-		legacyText := detailsReplacer.Replace(richText)
-		helpers.RetryEditRich(bs.Bot, editMsg, richText, helpers.RichSendOpts{
-			SkipEntityDetection: true,
-			LegacyHTML:          legacyText,
-		})
+	if exists {
+		bs.Pages.Replace(entry.ChatID, tgMsgID, previous, view)
 	} else {
-		nd.Body = chunks[0]
-		nd.Page = 1
-		nd.TotalPages = len(chunks)
-		kb := helpers.BuildPageKeyboard(1, len(chunks))
-		richText := notify.BuildNotificationText(nd)
-		legacyText := detailsReplacer.Replace(richText)
-		_, err := helpers.RetryEditRich(bs.Bot, editMsg, richText, helpers.RichSendOpts{
-			SkipEntityDetection: true,
-			Markup:              kb,
-			LegacyHTML:          legacyText,
-		})
-		if err == nil {
-			bs.Pages.Store(entry.ChatID, tgMsgID, sessionID, stores.NewNotificationPageEntry(nd, chunks, true))
-		}
+		bs.Pages.Store(entry.ChatID, tgMsgID, sessionID, view)
 	}
 	return len(resultText)
 }

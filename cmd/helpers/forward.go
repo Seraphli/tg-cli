@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -10,6 +11,9 @@ import (
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	tele "gopkg.in/telebot.v3"
 )
+
+// CaptureHeader is the standard header prefix for pane captures.
+const CaptureHeader = "📺 Pane Capture\n"
 
 // @ forward body block delimiters and per-line prefixes. Replayed prior context and the live message
 // are kept in SEPARATE labeled blocks, and EVERY physical line carries a prefix (HISTORY> / TRIGGER>).
@@ -26,9 +30,7 @@ const (
 	AtTriggerPrefix = "TRIGGER> "
 )
 
-// WrapRichPre wraps raw capture/@forward content in a rich <pre> block, escaping the special
-// characters to the allowed entity set. The result is valid HTML for BOTH the rich send and the
-// legacy G2 fallback (a <pre> block with escaped content parses identically under either mode).
+// WrapRichPre wraps literal forwarded content in a <pre> block usable in both formats.
 func WrapRichPre(chunk string) string {
 	return "<pre>" + markdown.EscapeHTML(chunk) + "</pre>"
 }
@@ -93,54 +95,92 @@ func BuildAtForwardContent(history, trigger string) string {
 	return strings.Join(lines, "\n")
 }
 
-// SendPagedForward sends a forwarded @ channel message as a single paginated TG message.
-// If the body fits in one chunk (after accounting for header), sends directly with no buttons.
-// If multi-chunk, sends the first page with pagination + collapse button, stores in pages cache.
+// CollapsiblePageHTML wraps a literal body chunk for a pane capture or @ forward.
+func CollapsiblePageHTML(entry *stores.PageEntry, chunk string) string {
+	if entry.Header == CaptureHeader && entry.Source != nil {
+		chunk = markdown.EscapeHTML(chunk)
+	} else if entry.Header != CaptureHeader && (entry.Rich || entry.Source != nil) {
+		chunk = WrapRichPre(chunk)
+	}
+	return entry.Header + chunk
+}
+
+// BuildCollapsiblePages prepares the chunks and original byte boundaries on a local entry copy.
+func BuildCollapsiblePages(entry *stores.PageEntry, format PageFormat, maxRunes int) error {
+	raw := entry.Source.Raw
+	pages, err := BuildSourcePages(raw, PagePlainText, format, maxRunes, func(page SourcePage, _, _ int) string {
+		return CollapsiblePageHTML(entry, page.HTML)
+	})
+	if err != nil {
+		return err
+	}
+	chunks := make([]string, len(pages))
+	ends := make([]int, len(pages))
+	for i, page := range pages {
+		chunks[i] = raw[page.Start:page.End]
+		ends[i] = page.End
+	}
+	entry.Source = &stores.PageSource{Raw: raw, Ends: ends}
+	entry.Chunks = chunks
+	return nil
+}
+
+// CollapsiblePageMarkup builds the controls for a collapse, expand, or page turn.
+func CollapsiblePageMarkup(entry *stores.PageEntry) *tele.ReplyMarkup {
+	markup := &tele.ReplyMarkup{}
+	button := markup.Data("📗 Collapse", "ce", "c")
+	if entry.Collapsed {
+		button = markup.Data("📖 Expand", "ce", "e")
+	}
+	row := tele.Row{button}
+	if entry.Header == CaptureHeader {
+		row = append(row, markup.Data("🗑 Delete", "del"))
+	}
+	if entry.Collapsed || len(entry.Chunks) == 1 {
+		markup.Inline(row)
+		return markup
+	}
+	return BuildPageKeyboardWithExtra(entry.CurrentPage, len(entry.Chunks), []tele.Row{row})
+}
+
+// SendPagedForward sends the first page of a forwarded @ message and stores its view.
 func SendPagedForward(bot *tele.Bot, chat *tele.Chat, header, body string, pages *stores.PageCacheStore, sessionID string, opts ...interface{}) error {
 	cfg, _ := config.LoadAppConfig()
 	paginationMax := 4000
 	if cfg.PaginationMaxRunes > 0 {
 		paginationMax = cfg.PaginationMaxRunes
 	}
-	maxBody := paginationMax - len([]rune(header)) - 100
-	if maxBody < 500 {
-		maxBody = 500
-	}
-	chunks := SplitBody(body, maxBody)
-	// Rich (Bot API 10.1): raw @forward content → escaped <pre>; header escaped once at store time.
-	// SkipEntityDetection=true (C3) so @words/paths/flags are not auto-linked.
-	escHeader := markdown.EscapeHTML(header)
 	topicID := topicIDFromOpts(opts)
-	collapseMk := &tele.ReplyMarkup{}
-	collapseBtn := collapseMk.Data("📗 Collapse", "ce", "c")
-	if len(chunks) <= 1 {
-		kb := &tele.ReplyMarkup{}
-		btn := kb.Data("📗 Collapse", "ce", "c")
-		kb.Inline(tele.Row{btn})
-		text := escHeader + WrapRichPre(body)
-		sent, err := RetrySendRich(bot, chat, text, RichSendOpts{TopicID: topicID, Markup: kb, SkipEntityDetection: true, LegacyHTML: text})
-		if err != nil {
+	entry := &stores.PageEntry{
+		Source: &stores.PageSource{Raw: body}, Header: markdown.EscapeHTML(header),
+		Rich: true, CurrentPage: 1, TopicID: topicID,
+	}
+	if err := BuildCollapsiblePages(entry, PageRich, min(paginationMax, EffectiveRichRunes(cfg.RichMaxRunes))); err != nil {
+		return err
+	}
+	text := CollapsiblePageHTML(entry, entry.Chunks[0])
+	var delivery RichDelivery
+	sent, err := RetrySendRich(bot, chat, text, RichSendOpts{
+		TopicID: topicID, Markup: CollapsiblePageMarkup(entry), SkipEntityDetection: true, LegacyHTML: text, Delivery: &delivery,
+	})
+	if errors.Is(err, ErrLegacyPageLimit) {
+		if err := BuildCollapsiblePages(entry, PageLegacy, 0); err != nil {
 			return err
 		}
-		pages.Store(MessageChatID(sent, chat), sent.ID, sessionID, &stores.PageEntry{
-			Chunks: []string{body},
-			Header: escHeader,
-			Rich:   true,
+		text = CollapsiblePageHTML(entry, entry.Chunks[0])
+		sent, err = RetrySend(bot, chat, text, &tele.SendOptions{
+			ThreadID: topicID, ParseMode: tele.ModeHTML, ReplyMarkup: CollapsiblePageMarkup(entry),
 		})
-		return nil
+		delivery.Legacy = true
 	}
-	extraRows := []tele.Row{{collapseBtn}}
-	kb := BuildPageKeyboardWithExtra(1, len(chunks), extraRows)
-	text := escHeader + WrapRichPre(chunks[0])
-	sent, err := RetrySendRich(bot, chat, text, RichSendOpts{TopicID: topicID, Markup: kb, SkipEntityDetection: true, LegacyHTML: text})
 	if err != nil {
 		return err
 	}
-	pages.Store(MessageChatID(sent, chat), sent.ID, sessionID, &stores.PageEntry{
-		Chunks: chunks,
-		Header: escHeader,
-		Rich:   true,
-	})
-	logger.Info(fmt.Sprintf("SendPagedForward: %d pages, msg_id=%d fmt=rich", len(chunks), sent.ID))
+	if sent == nil || sent.ID == 0 {
+		return errors.New("forward send returned no message ID")
+	}
+	entry.Rich = !delivery.Legacy
+	pages.Store(MessageChatID(sent, chat), sent.ID, sessionID, entry)
+	logger.Info(fmt.Sprintf("SendPagedForward: %d pages, msg_id=%d rich=%v", len(entry.Chunks), sent.ID, entry.Rich))
 	return nil
 }

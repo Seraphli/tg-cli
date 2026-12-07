@@ -195,5 +195,169 @@ else
   pass "Mailbox rich: no mailbox channel configured — channel-post path skipped (non-critical)"
 fi
 
+(
+  forum="${E2E_FORUM_CHAT_ID:-}"
+  [[ "$forum" =~ ^-100[0-9]+$ ]] || fail "Mailbox receipt: E2E_FORUM_CHAT_ID must identify the test forum"
+  evidence="$(mktemp -d "${TMPDIR:-/tmp}/tg-cli-mailbox.XXXXXXXX")"
+  routes="$TEST_CONFIG_DIR/routes.json"
+  echo "  Mailbox receipt evidence: $evidence"
+
+  mailbox_routes() {
+    if [ -f "$routes" ]; then
+      cat "$routes"
+    else
+      printf '{}\n'
+    fi
+  }
+
+  mailbox_write_route() {
+    local tmp
+    tmp="$(mktemp "$TEST_CONFIG_DIR/.mailbox-routes.XXXXXXXX")" || return 1
+    mailbox_routes | jq "$@" > "$tmp" && mv -- "$tmp" "$routes"
+  }
+
+  mailbox_reload() {
+    curl -fsS --max-time 15 -X POST "http://127.0.0.1:$TEST_PORT/reload" |
+      jq -e '.ok == true' >/dev/null
+  }
+
+  previous="$(mailbox_routes | jq -ce '{present:has("mailboxChatId"),value:.mailboxChatId}')"
+  mailbox_restore_route() {
+    local rc=$?
+    if ! mailbox_write_route --argjson previous "$previous" \
+      'if $previous.present then .mailboxChatId=$previous.value else del(.mailboxChatId) end' ||
+      ! mailbox_reload; then
+      record_fail "Mailbox receipt: could not restore the test mailbox route"
+      rc=1
+    fi
+    return "$rc"
+  }
+  trap mailbox_restore_route EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  mailbox_write_route --argjson forum "$forum" '.mailboxChatId=$forum'
+  mailbox_reload
+
+  marker="MAIL-TC10-$E2E_RUN_ID"
+  receiver="mailbox-receipt-$E2E_RUN_ID"
+  python3 - "$evidence/source.txt" "$marker" <<'PY'
+from pathlib import Path
+import sys
+
+lines = [f"{sys.argv[2]}-{number:04d} " + "隔离测试邮递记录" * 5 + " <&>" for number in range(1, 321)]
+lines[-1] += " 完整邮件末尾"
+Path(sys.argv[1]).write_text("\n\n".join(lines), encoding="utf-8")
+PY
+  mark="$(wc -l < "$LOG_FILE")"
+  timeout "$TIMEOUT" ./tg-cli --config-dir "$TEST_CONFIG_DIR" mailbox send --port "$TEST_PORT" \
+    --from mailbox-receipt-fixture --to "$receiver" --subject "Receipt pagination $marker" \
+    --text "$(cat "$evidence/source.txt")" > "$evidence/send.txt" 2>&1
+  id="$(sed -nE 's/.*\(id: ([[:xdigit:]]{16})\)$/\1/p' "$evidence/send.txt")"
+  [[ "$id" =~ ^[0-9a-f]{16}$ ]] || fail "Mailbox receipt: CLI send did not return a mailbox ID"
+  read_mark="$(wc -l < "$LOG_FILE")"
+  e2e_tg_receipts_since "$mark" > "$evidence/send-receipts.jsonl"
+  timeout "$TIMEOUT" ./tg-cli --config-dir "$TEST_CONFIG_DIR" mailbox receive --port "$TEST_PORT" \
+    --name "$receiver" > "$evidence/receive.txt" 2>&1
+  e2e_tg_receipts_since "$read_mark" > "$evidence/read-receipts.jsonl"
+
+  python3 - "$evidence" "$forum" "$id" "$marker" <<'PY'
+from html import unescape
+import json
+from pathlib import Path
+import re
+import sys
+
+evidence = Path(sys.argv[1])
+chat, mailbox_id, marker = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+source = (evidence / "source.txt").read_text(encoding="utf-8")
+expected = [line for line in source.splitlines() if line]
+assert source in (evidence / "receive.txt").read_text(encoding="utf-8"), "CLI receive changed the original body"
+line_pattern = re.compile(rf"^{re.escape(marker)}-\d{{4}} [^\n]+$", re.MULTILINE)
+
+
+def request_html(receipt):
+    request = receipt["request"]
+    return request.get("rich_message", {}).get("html", request.get("text", ""))
+
+
+def request_text(receipt):
+    return unescape(re.sub(r"<[^>]*>", "", request_html(receipt).replace("<br>", "\n").replace("</p>", "\n")))
+
+
+def result_text(receipt):
+    def inline_text(node):
+        if isinstance(node, str):
+            return node
+        if isinstance(node, list):
+            return "".join(inline_text(child) for child in node)
+        if isinstance(node, dict):
+            return inline_text(node.get("text", ""))
+        raise TypeError(type(node))
+
+    def paragraphs(node):
+        if isinstance(node, list):
+            for child in node:
+                yield from paragraphs(child)
+        if isinstance(node, dict):
+            if node.get("type") == "paragraph":
+                yield inline_text(node["text"])
+            else:
+                for child in node.values():
+                    yield from paragraphs(child)
+
+    result = receipt["result"]
+    if "rich_message" in result:
+        return "\n".join(paragraphs(result["rich_message"]["blocks"]))
+    return result["text"]
+
+
+def accepted(filename):
+    for line in (evidence / filename).read_text(encoding="utf-8").splitlines():
+        receipt = json.loads(line)
+        if (receipt["http"] == 200 and receipt.get("ok") is True and isinstance(receipt.get("result"), dict)
+                and receipt["result"].get("chat", {}).get("id") == chat):
+            yield receipt
+
+
+sends = [
+    receipt for receipt in accepted("send-receipts.jsonl")
+    if receipt["method"] in {"sendRichMessage", "sendMessage"} and line_pattern.search(request_text(receipt))
+]
+assert len(sends) > 1, "missing successful multi-page Bot API send receipts"
+assert f"🔖 {mailbox_id}" in request_text(sends[0]), "first send belongs to a different mailbox ID"
+ids = [receipt["result"]["message_id"] for receipt in sends]
+assert len(set(ids)) == len(ids), "multiple pages recorded the same Telegram message ID"
+delivered = []
+for index, receipt in enumerate(sends, 1):
+    assert f"📄 {index}/{len(sends)}" in request_html(receipt), f"invalid page number on message {ids[index-1]}"
+    rendered = result_text(receipt)
+    assert ("📫 Unread" in rendered) == (index == len(sends)), f"unexpected unread status on page {index}"
+    actual = line_pattern.findall(rendered)
+    assert actual and actual == line_pattern.findall(request_text(receipt)), f"Telegram changed page {index} body"
+    delivered.extend(actual)
+assert delivered == expected, "Telegram delivery lost, changed, duplicated, or reordered mail lines"
+
+read_receipts = list(accepted("read-receipts.jsonl"))
+assert not any(receipt["method"] in {"sendRichMessage", "sendMessage"} and marker in request_html(receipt)
+               for receipt in read_receipts), "reading the mail sent a new message"
+edits = [receipt for receipt in read_receipts if receipt["method"] == "editMessageText" and receipt["result"]["message_id"] in ids]
+assert len(edits) == 1 and edits[0]["result"]["message_id"] == ids[-1], "expected one successful edit of the actual final page"
+last, edited = sends[-1], edits[0]
+unread_html = request_html(last)
+read_html = request_html(edited)
+assert unread_html.endswith("📫 Unread"), "the actual final page has no Unread suffix"
+prefix = unread_html.removesuffix("📫 Unread")
+archive = re.search(r"🆔 #[0-9]+<br><hr/>$", prefix)
+assert archive, "missing finalized archive ID and separator in Telegram's final rich page request"
+assert read_html.startswith(prefix) and re.fullmatch(r"📭 Read — \d{4}-\d{2}-\d{2} \d{2}:\d{2}", read_html[len(prefix):]), \
+    "read edit changed the original archive ID, layout, or body"
+edited_text = result_text(edited)
+assert archive[0].split("<", 1)[0] in edited_text and "📭 Read — " in edited_text, "Telegram dropped the archive ID or Read status"
+assert line_pattern.findall(edited_text) == line_pattern.findall(result_text(last)), "Telegram changed the edited page body"
+(evidence / "matched-receipts.json").write_text(json.dumps(sends + edits, ensure_ascii=False, indent=2), encoding="utf-8")
+PY
+  pass "Mailbox receipt: Bot API delivered all text and edited only the actual final page"
+)
+
 pane_log "[mailbox_cli] AFTER test"
 echo "  Mailbox CLI tests complete."

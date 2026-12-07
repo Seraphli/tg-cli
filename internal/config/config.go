@@ -122,23 +122,37 @@ func MessageDBPath() string {
 	return filepath.Join(GetConfigDir(), "messages.db")
 }
 
-// appConfigCache stores the last loaded config for dynamic reload support.
-var appConfigCache atomic.Pointer[AppConfig]
-var lastLoadMtime atomic.Value // stores time.Time
+type appConfigSnapshot struct {
+	cfg     AppConfig
+	path    string
+	hasFile bool
+	mtime   time.Time
+}
+
+// appConfigCache stores the last loaded config and its file identity for dynamic reload support.
+var appConfigCache atomic.Pointer[appConfigSnapshot]
 
 func GetConfigPath() string {
 	return filepath.Join(GetConfigDir(), "config.json")
 }
 
-func loadAppConfigFromDisk() (AppConfig, error) {
-	if err := ensureConfigDir(); err != nil {
+func loadAppConfigFromDisk(path string) (AppConfig, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return AppConfig{}, err
 	}
-	path := GetConfigPath()
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return AppConfig{FFmpegPath: "ffmpeg", VoicePrefix: "🗣️", ClaudeCommand: "claude", DefaultSessionName: "tg-cli", DefaultWorkDir: filepath.Join(GetConfigDir(), "workspace"), VoiceEngine: "whisper", RichMaxRunes: 30000}, nil
-	}
 	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return AppConfig{
+			FFmpegPath:         "ffmpeg",
+			VoicePrefix:        "🗣️",
+			ClaudeCommand:      "claude",
+			DefaultSessionName: "tg-cli",
+			DefaultWorkDir:     filepath.Join(dir, "workspace"),
+			VoiceEngine:        "whisper",
+			RichMaxRunes:       30000,
+		}, nil
+	}
 	if err != nil {
 		return AppConfig{}, err
 	}
@@ -159,7 +173,7 @@ func loadAppConfigFromDisk() (AppConfig, error) {
 		cfg.DefaultSessionName = "tg-cli"
 	}
 	if cfg.DefaultWorkDir == "" {
-		cfg.DefaultWorkDir = filepath.Join(GetConfigDir(), "workspace")
+		cfg.DefaultWorkDir = filepath.Join(dir, "workspace")
 	}
 	if cfg.VoiceEngine == "" {
 		cfg.VoiceEngine = "whisper"
@@ -178,25 +192,36 @@ func loadAppConfigFromDisk() (AppConfig, error) {
 
 // LoadAppConfig returns config from cache if available and file unchanged, otherwise loads from disk.
 func LoadAppConfig() (AppConfig, error) {
-	if cached := appConfigCache.Load(); cached != nil {
-		if info, err := os.Stat(GetConfigPath()); err == nil {
-			if stored, ok := lastLoadMtime.Load().(time.Time); ok && !info.ModTime().After(stored) {
-				return *cached, nil
+	path := GetConfigPath()
+	info, statErr := os.Stat(path)
+	if cached := appConfigCache.Load(); cached != nil && cached.path == path {
+		switch {
+		case statErr == nil:
+			if cached.hasFile && info.ModTime().Equal(cached.mtime) {
+				return cached.cfg, nil
 			}
-		} else {
-			return *cached, nil
+		case os.IsNotExist(statErr):
+			if !cached.hasFile {
+				return cached.cfg, nil
+			}
+		default:
+			return cached.cfg, nil
 		}
-		appConfigCache.Store(nil)
 	}
-	cfg, err := loadAppConfigFromDisk()
+	cfg, err := loadAppConfigFromDisk(path)
 	if err != nil {
 		return cfg, err
 	}
-	if info, err := os.Stat(GetConfigPath()); err == nil {
-		lastLoadMtime.Store(info.ModTime())
-	}
-	appConfigCache.Store(&cfg)
+	storeAppConfigSnapshot(path, cfg, info)
 	return cfg, nil
+}
+
+func storeAppConfigSnapshot(path string, cfg AppConfig, info os.FileInfo) {
+	snapshot := &appConfigSnapshot{cfg: cfg, path: path, hasFile: info != nil}
+	if info != nil {
+		snapshot.mtime = info.ModTime()
+	}
+	appConfigCache.Store(snapshot)
 }
 
 // ReloadAppConfig clears the cache and reloads config from disk.
@@ -207,7 +232,9 @@ func ReloadAppConfig() (AppConfig, error) {
 
 // UpdateAppConfigCache updates the in-memory cache with the given config.
 func UpdateAppConfigCache(cfg AppConfig) {
-	appConfigCache.Store(&cfg)
+	path := GetConfigPath()
+	info, _ := os.Stat(path)
+	storeAppConfigSnapshot(path, cfg, info)
 }
 
 // MigrateChat changes oldID to newID in every route and in the default chat. The two files are two changes: if the
@@ -273,19 +300,18 @@ func FillEmptyTitles(titles map[int64]string) error {
 }
 
 func SaveAppConfig(cfg AppConfig) error {
-	if err := ensureConfigDir(); err != nil {
+	path := GetConfigPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(GetConfigPath(), data, 0644); err != nil {
+	if err := os.WriteFile(path, data, 0644); err != nil {
 		return err
 	}
-	UpdateAppConfigCache(cfg)
-	if info, err := os.Stat(GetConfigPath()); err == nil {
-		lastLoadMtime.Store(info.ModTime())
-	}
+	info, _ := os.Stat(path)
+	storeAppConfigSnapshot(path, cfg, info)
 	return nil
 }

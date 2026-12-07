@@ -1,18 +1,222 @@
 package helpers
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/Seraphli/tg-cli/internal/archive"
+	"github.com/Seraphli/tg-cli/internal/markdown"
 	tele "gopkg.in/telebot.v3"
 )
+
+type richTestRequest struct {
+	Method      string
+	Text        string
+	ParseMode   string                 `json:"parse_mode"`
+	RichMessage *struct{ HTML string } `json:"rich_message"`
+}
+
+func recordRichTestRequest(t *testing.T, r *http.Request) richTestRequest {
+	t.Helper()
+	request := richTestRequest{Method: extractMethodFromPath(r.URL.Path)}
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		t.Errorf("decode request: %v", err)
+	}
+	return request
+}
+
+func TestRichTransportFinalLimits(t *testing.T) {
+	const tail = "TAIL"
+	bytesHTML := func(n int) string {
+		padding := n - len("<p>"+tail+"</p>")
+		return "<p>" + strings.Repeat("字", padding/3) + strings.Repeat(".", padding%3) + tail + "</p>"
+	}
+	blocksHTML := func(n int) string {
+		// The details contains one implicit paragraph. The final bare tail is another.
+		return "<details><summary>Title</summary>hidden<br>lines</details>" +
+			strings.Repeat("<hr>", n-4) + "<tg-math-block>a</tg-math-block>" + tail
+	}
+	for _, edit := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, html, overflow string
+		}{
+			{name: "32000 bytes", html: bytesHTML(32000)},
+			{name: "32001 bytes", html: bytesHTML(32001), overflow: "32001 UTF-8 bytes"},
+			{name: "500 blocks", html: blocksHTML(500)},
+			{name: "501 blocks", html: blocksHTML(501), overflow: "501 blocks"},
+			{name: "newlines", html: strings.Repeat("x\n", 6400) + tail, overflow: "UTF-8 bytes"},
+			{name: "escaping", html: markdown.EscapeHTML(strings.Repeat("&", 6400) + tail), overflow: "UTF-8 bytes"},
+			{name: "rune hard ceiling", html: strings.Repeat("x", 32769) + tail, overflow: "UTF-8 bytes"},
+		} {
+			t.Run(fmt.Sprintf("edit=%t/%s", edit, tc.name), func(t *testing.T) {
+				requests := make(chan richTestRequest, 2)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests <- recordRichTestRequest(t, r)
+					fmt.Fprint(w, okResponse(21))
+				}))
+				defer srv.Close()
+				bot := makeFakeBot(t, srv)
+				delivery := RichDelivery{Legacy: true, HTML: "stale"}
+				opts := RichSendOpts{Delivery: &delivery}
+				chat := &tele.Chat{ID: 1}
+				var err error
+				wantMethod := "sendRichMessage"
+				if edit {
+					wantMethod = "editMessageText"
+					_, err = RetryEditRich(bot, &tele.Message{ID: 21, Chat: chat}, tc.html, opts)
+				} else {
+					_, err = RetrySendRich(bot, chat, tc.html, opts)
+				}
+				if tc.overflow != "" {
+					if !errors.Is(err, ErrRichPageLimit) || !strings.Contains(err.Error(), tc.overflow) || len(requests) != 0 || delivery != (RichDelivery{}) {
+						t.Fatalf("local rejection: err=%v, requests=%d, delivery=%v", err, len(requests), delivery)
+					}
+					return
+				}
+				if err != nil || len(requests) != 1 {
+					t.Fatalf("accepted request: err=%v, requests=%d", err, len(requests))
+				}
+				req := <-requests
+				if req.Method != wantMethod || req.RichMessage == nil || req.RichMessage.HTML != tc.html || !strings.Contains(req.RichMessage.HTML, tail) ||
+					delivery != (RichDelivery{HTML: tc.html}) {
+					t.Fatalf("accepted rich request or delivery differs from the finalized fixture")
+				}
+			})
+		}
+	}
+}
+
+func TestRichTransportLegacyFallbackLimit(t *testing.T) {
+	for _, edit := range []bool{false, true} {
+		for _, runes := range []int{4096, 4097} {
+			t.Run(fmt.Sprintf("edit=%t/runes=%d", edit, runes), func(t *testing.T) {
+				legacy := "<b>" + strings.Repeat("字", runes-len("<b>TAIL</b>")) + "TAIL</b>"
+				requests := make(chan richTestRequest, 3)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					req := recordRichTestRequest(t, r)
+					requests <- req
+					if req.RichMessage != nil {
+						fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}`)
+						return
+					}
+					fmt.Fprint(w, okResponse(21))
+				}))
+				defer srv.Close()
+				bot := makeFakeBot(t, srv)
+				chat := &tele.Chat{ID: 1}
+				delivery := RichDelivery{Legacy: true, HTML: "stale"}
+				opts := RichSendOpts{LegacyHTML: legacy, Delivery: &delivery}
+				method := "sendMessage"
+				var err error
+				if edit {
+					method = "editMessageText"
+					_, err = RetryEditRich(bot, &tele.Message{ID: 21, Chat: chat}, "<p>rich</p>", opts)
+				} else {
+					_, err = RetrySendRich(bot, chat, "<p>rich</p>", opts)
+				}
+				if runes > 4096 {
+					if !errors.Is(err, ErrLegacyPageLimit) || !errors.Is(err, tele.ErrTooLongMessage) || len(requests) != 1 || delivery != (RichDelivery{}) {
+						t.Fatalf("fallback rejection: err=%v, requests=%d, delivery=%v", err, len(requests), delivery)
+					}
+					return
+				}
+				if err != nil || len(requests) != 2 || delivery != (RichDelivery{Legacy: true, HTML: legacy}) {
+					t.Fatalf("fallback result: err=%v, requests=%d, legacy=%v", err, len(requests), delivery.Legacy)
+				}
+				<-requests
+				req := <-requests
+				if req.Method != method || req.RichMessage != nil || req.ParseMode != "HTML" || req.Text != legacy {
+					t.Fatalf("fallback request differs from the legacy fixture")
+				}
+			})
+		}
+	}
+}
+
+func TestRichTransportArchiveAndFinalizedEdit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	a, err := archive.New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := Archive
+	Archive = a
+	t.Cleanup(func() {
+		Archive = previous
+		a.Close()
+	})
+	chat := &tele.Chat{ID: 1}
+	msg := &tele.Message{ID: 21, Chat: chat}
+	const prefix = "<details><summary>Title</summary>"
+	const suffix = "</details><pre>one\n\ttwo\ntgcli-archive-id</pre><br>TAIL"
+	finalized := prefix + "🆔 #85947<br>📂 path" + suffix
+	requests := make(chan richTestRequest, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := recordRichTestRequest(t, r)
+		requests <- req
+		if req.RichMessage != nil && strings.HasSuffix(req.RichMessage.HTML, "REJECT") {
+			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}`)
+			return
+		}
+		fmt.Fprint(w, okResponse(21))
+	}))
+	defer srv.Close()
+	bot := makeFakeBot(t, srv)
+	// Fits with the placeholder removed. The actual archive ID makes it oversized.
+	raw := strings.Repeat("x", 31998) + ArchiveIDPlaceholder
+	if len(FinalizeRichHTML(raw)) != 31998 {
+		t.Fatal("bad archive sizing fixture")
+	}
+	delivery := RichDelivery{Legacy: true, HTML: "stale"}
+	opts := RichSendOpts{LegacyHTML: "legacy", Delivery: &delivery}
+	if _, err := RetrySendRich(bot, chat, raw, opts); !errors.Is(err, ErrRichPageLimit) {
+		t.Fatalf("archived send returned %v", err)
+	}
+	if _, err := RetryEditRich(bot, msg, raw, opts); !errors.Is(err, ErrRichPageLimit) {
+		t.Fatalf("archived edit returned %v", err)
+	}
+	if len(requests) != 0 || delivery != (RichDelivery{}) {
+		t.Fatalf("local rejection: requests=%d delivery=%v", len(requests), delivery)
+	}
+	if _, err := RetryEditFinalizedRich(bot, msg, finalized, opts); err != nil || delivery != (RichDelivery{HTML: finalized}) {
+		t.Fatalf("finalized edit: err=%v delivery=%v", err, delivery)
+	}
+	if _, err := RetryEditFinalizedRich(bot, msg, finalized+"REJECT", opts); !errors.Is(err, tele.ErrTooLongMessage) || delivery != (RichDelivery{}) {
+		t.Fatalf("failed finalized edit: err=%v delivery=%v", err, delivery)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("finalized edit requests = %d, want two rich edits", len(requests))
+	}
+	for _, want := range []string{finalized, finalized + "REJECT"} {
+		req := <-requests
+		if req.Method != "editMessageText" || req.RichMessage == nil || req.RichMessage.HTML != want {
+			t.Fatalf("finalized request did not preserve its HTML: %+v", req)
+		}
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM operations").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("archive operations: count=%d err=%v", count, err)
+	}
+	var html string
+	if err := db.QueryRow("SELECT content FROM operations WHERE op='edit' AND rich=1").Scan(&html); err != nil || html != finalized {
+		t.Fatalf("archive content: %q, err=%v", html, err)
+	}
+}
 
 // makeFakeBot creates a *tele.Bot in Offline mode pointing at srv.URL.
 // bot.Raw calls: srv.URL + "/bot" + token + "/" + method.
@@ -509,6 +713,37 @@ func TestRetryFreezeEditAuto_MixedEra(t *testing.T) {
 				t.Errorf("rich=%v: parse_mode HTML present=%v, want %v (body=%q)", tc.rich, hasHTML, tc.wantHTML, capturedBody)
 			}
 		})
+	}
+}
+
+func TestRetryFreezeEditAuto_RichMarkupOnly(t *testing.T) {
+	requests := make(chan map[string]json.RawMessage, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		payload["method"], _ = json.Marshal(extractMethodFromPath(r.URL.Path))
+		requests <- payload
+		fmt.Fprint(w, okResponse(55))
+	}))
+	defer srv.Close()
+
+	bot := makeFakeBot(t, srv)
+	msg := tele.StoredMessage{MessageID: "55", ChatID: 1}
+	markup := &tele.ReplyMarkup{}
+	markup.Inline(markup.Row(markup.Data("OK", "test", "done")))
+	if _, err := RetryFreezeEditAuto(bot, msg, true, "", markup); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("got %d transport requests, want one", len(requests))
+	}
+	req := <-requests
+	if string(req["method"]) != `"editMessageReplyMarkup"` || string(req["message_id"]) != `"55"` ||
+		string(req["chat_id"]) != `"1"` || req["text"] != nil || req["rich_message"] != nil ||
+		!strings.Contains(string(req["reply_markup"]), "test|done") {
+		t.Fatalf("pure keyboard edit changed its text or coordinates: %v", req)
 	}
 }
 

@@ -14,7 +14,7 @@ import (
 	tele "gopkg.in/telebot.v3"
 )
 
-// freezeEditObserver is an httptest server that counts editMessageText calls and records the last request
+// freezeEditObserver is an httptest server that counts editMessageReplyMarkup calls and records the last request
 // path, so a test can assert the freeze edit ran (exactly once) via the Message FIFO — never inline.
 type freezeEditObserver struct {
 	srv       *httptest.Server
@@ -28,7 +28,7 @@ func newFreezeEditObserver(t *testing.T) *freezeEditObserver {
 	o.lastPath.Store("")
 	o.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		method := extractMethodFromPath(r.URL.Path)
-		if method == "editMessageText" {
+		if method == "editMessageReplyMarkup" {
 			atomic.AddInt32(&o.editCalls, 1)
 			o.lastPath.Store(r.URL.Path)
 		}
@@ -177,9 +177,9 @@ func TestFreezeWaitEntry_DeferredPath_EnqueuesFreezeEdit(t *testing.T) {
 	}
 }
 
-// TestFreezeWaitEntry_EditPayloadIsEditMessageText is a small guard that the enqueued op actually performs
-// an editMessageText (the freeze edit I/O), confirming the observer's method classification is right.
-func TestFreezeWaitEntry_EditPayloadIsEditMessageText(t *testing.T) {
+// TestFreezeWaitEntry_EditPayloadIsReplyMarkup is a small guard that the enqueued op actually performs
+// an editMessageReplyMarkup (the freeze edit I/O), confirming the observer's method classification is right.
+func TestFreezeWaitEntry_EditPayloadIsReplyMarkup(t *testing.T) {
 	o := newFreezeEditObserver(t)
 	defer o.close()
 	bot := o.bot(t)
@@ -197,8 +197,8 @@ func TestFreezeWaitEntry_EditPayloadIsEditMessageText(t *testing.T) {
 	if !waitForEdits(o, 1, 2*time.Second) {
 		t.Fatalf("freeze edit did not run: edit calls=%d", o.calls())
 	}
-	if path, _ := o.lastPath.Load().(string); extractMethodFromPath(path) != "editMessageText" {
-		t.Fatalf("expected editMessageText, got path=%q", path)
+	if path, _ := o.lastPath.Load().(string); extractMethodFromPath(path) != "editMessageReplyMarkup" {
+		t.Fatalf("expected editMessageReplyMarkup, got path=%q", path)
 	}
 	// The winning ResolveIfUnresolved CAS means a second freeze attempt on the same entry is a no-op.
 	FreezeWaitEntryOnDesktop(bs, snap, "❄️ frozen again")

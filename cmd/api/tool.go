@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/handlers"
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
@@ -21,8 +22,7 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 		msgID, _ := strconv.Atoi(r.URL.Query().Get("msg_id"))
 		tool := r.URL.Query().Get("tool")
 		action := r.URL.Query().Get("action")
-		// Use FindByMsgIDSnapshot — safe because msgID is a real TG button message ID
-		snap, snapOk := bs.PendingWait.FindByMsgIDSnapshot(msgID)
+		snap, snapOk := bs.PendingWait.FindByMessageSnapshot(msgID, 0, 0)
 		// Pre-check session liveness before processing the response
 		if snapOk && snap.TmuxTarget != "" {
 			if !helpers.CheckSessionAlive(snap.TmuxTarget, func(t string) {
@@ -34,7 +34,7 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 		}
 		switch tool {
 		case "AskUserQuestion":
-			if !snapOk {
+			if !snapOk || snap.ToolName != "AskUserQuestion" {
 				http.Error(w, "not found", 404)
 				return
 			}
@@ -48,7 +48,7 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 				if len(snap.Questions) > 0 {
 					answers[snap.Questions[0].QuestionText] = value
 				}
-				if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, msgID, answers, "✅ Text answer"); err != nil {
+				if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap, answers, "✅ Text answer"); err != nil {
 					http.Error(w, err.Error(), 500)
 					return
 				}
@@ -59,33 +59,34 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 					http.Error(w, "not found", 404)
 					return
 				}
-				if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, msgID, helpers.BuildAnswers(questions), ""); err != nil {
+				snap.Questions = questions
+				if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap, helpers.BuildAnswers(questions), ""); err != nil {
 					http.Error(w, err.Error(), 500)
 					return
 				}
 			} else if action == "chat" {
-				if err := helpers.DoChatAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, msgID); err != nil {
+				if err := helpers.DoChatAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap); err != nil {
 					http.Error(w, err.Error(), 500)
 					return
 				}
 			} else {
 				qIdx, _ := strconv.Atoi(r.URL.Query().Get("question"))
 				optIdx, _ := strconv.Atoi(r.URL.Query().Get("option"))
-				if qIdx >= len(snap.Questions) {
+				if qIdx < 0 || qIdx >= len(snap.Questions) {
 					http.Error(w, "invalid question index", 400)
 					return
 				}
+				if optIdx < 0 || optIdx >= len(snap.Questions[qIdx].OptionLabels) {
+					http.Error(w, "invalid option index", 400)
+					return
+				}
+				editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: snap.ChatID}}
 				if snap.Questions[qIdx].MultiSelect {
-					// Toggle option — use store method for atomic update
-					questions, err := bs.PendingWait.ToggleQuestionOption(snap.UUID, qIdx, optIdx)
-					if err != nil {
+					if labels, _ := handlers.ToggleAskAndReedit(bs, editMsg, snap, qIdx, optIdx); labels == nil {
 						http.Error(w, "not found", 404)
 						return
 					}
 					logger.Info(fmt.Sprintf("AskUserQuestion option toggled via API: msg_id=%d q=%d opt=%d label=%s", msgID, qIdx, optIdx, snap.Questions[qIdx].OptionLabels[optIdx]))
-					newMarkup := helpers.RebuildAskMarkup(questions)
-					editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: snap.ChatID}}
-					helpers.RetryFreezeEditAuto(bot, editMsg, snap.Rich, snap.MsgText, newMarkup)
 				} else {
 					// Select option — use store method for atomic update
 					questions, err := bs.PendingWait.SelectQuestionOption(snap.UUID, qIdx, optIdx)
@@ -93,22 +94,16 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 						http.Error(w, "not found", 404)
 						return
 					}
-					hasSubmit := len(questions) > 1
-					for _, q := range questions {
-						if q.MultiSelect {
-							hasSubmit = true
-						}
-					}
-					if !hasSubmit {
-						if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, msgID, helpers.BuildAnswers(questions), ""); err != nil {
+					if len(questions) == 1 {
+						snap.Questions = questions
+						if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap, helpers.BuildAnswers(questions), ""); err != nil {
 							http.Error(w, err.Error(), 500)
 							return
 						}
 					} else {
 						logger.Info(fmt.Sprintf("AskUserQuestion option selected via API: msg_id=%d q=%d opt=%d label=%s", msgID, qIdx, optIdx, snap.Questions[qIdx].OptionLabels[optIdx]))
-						newMarkup := helpers.RebuildAskMarkup(questions)
-						editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: snap.ChatID}}
-						helpers.RetryFreezeEditAuto(bot, editMsg, snap.Rich, snap.MsgText, newMarkup)
+						newMarkup := helpers.RebuildAskMarkup(questions, snap.MsgText)
+						helpers.RetryEdit(bot, editMsg, newMarkup)
 					}
 				}
 			}
@@ -194,7 +189,7 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 		}
 		ccOutput := helpers.BuildAskCCOutput(waitEntry.Payload, answers)
 		// Pre-build markup from snap before CAS
-		frozenMarkup := helpers.BuildFrozenMarkup(pwSnap.Questions, "✅ Text answer")
+		frozenMarkup := helpers.BuildFrozenMarkup(pwSnap.Questions, "✅ Text answer", pwSnap.MsgText)
 		capturedUUID := pwSnap.UUID
 		won, _, _ := bs.PendingWait.ResolveIfUnresolved(pwSnap.UUID, stores.WaitEvent{
 			Type:   "answer",
@@ -202,10 +197,9 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 		})
 		if won {
 			capturedMarkup := frozenMarkup
-			capturedRich := pwSnap.Rich
-			bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, editMsgText string, topicID int) {
+			bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, _ string, _ int) {
 				editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-				_, err := helpers.RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+				_, err := helpers.RetryEdit(bot, editMsg, capturedMarkup)
 				if err != nil {
 					logger.Error(fmt.Sprintf("group text API: AskQ EDIT failed msg_id=%d err=%v", eID, err))
 				} else {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/internal/notify"
 	tele "gopkg.in/telebot.v3"
 )
 
@@ -37,120 +38,54 @@ func BuildPageKeyboardWithExtra(currentPage, totalPages int, extraRows []tele.Ro
 	return markup
 }
 
-// RebuildAskMarkup rebuilds the inline keyboard for an AskUserQuestion entry.
-func RebuildAskMarkup(questions []stores.QuestionMeta) *tele.ReplyMarkup {
+// RebuildAskMarkup builds the active keyboard for both full and numbered question cards.
+func RebuildAskMarkup(questions []stores.QuestionMeta, body string) *tele.ReplyMarkup {
 	markup := &tele.ReplyMarkup{}
-	var rows []tele.Row
-
-	hasSubmit := len(questions) > 1
-	for _, q := range questions {
-		if q.MultiSelect {
-			hasSubmit = true
-		}
-	}
-
-	if len(questions) == 1 && !questions[0].MultiSelect {
-		// Single question, single select
-		q := questions[0]
-		var buttons []tele.Btn
-		for i, label := range q.OptionLabels {
-			displayLabel := label
-			if q.SelectedOption == i {
-				displayLabel = "✅ " + label
-			}
-			buttons = append(buttons, markup.Data(displayLabel, "tool", fmt.Sprintf("AskUserQuestion|0:%d", i)))
-		}
-		for i := 0; i < len(buttons); i += 2 {
-			if i+1 < len(buttons) {
-				rows = append(rows, markup.Row(buttons[i], buttons[i+1]))
-			} else {
-				rows = append(rows, markup.Row(buttons[i]))
-			}
-		}
-	} else {
-		// Multi-question or multiSelect
-		for qIdx, q := range questions {
-			for optIdx, label := range q.OptionLabels {
-				displayLabel := label
-				if len(questions) > 1 {
-					displayLabel = fmt.Sprintf("Q%d: %s", qIdx+1, label)
-				}
-				if q.MultiSelect && q.SelectedOptions[optIdx] {
-					displayLabel = "✅ " + displayLabel
-				} else if !q.MultiSelect && q.SelectedOption == optIdx {
-					displayLabel = "✅ " + displayLabel
-				}
-				rows = append(rows, markup.Row(markup.Data(displayLabel, "tool", fmt.Sprintf("AskUserQuestion|%d:%d", qIdx, optIdx))))
-			}
-		}
-		if hasSubmit {
-			rows = append(rows, markup.Row(markup.Data("📤 Submit", "tool", "AskUserQuestion|submit")))
-		}
+	rows := askOptionRows(markup, questions, body)
+	if len(questions) > 1 || len(questions) == 1 && questions[0].MultiSelect {
+		rows = append(rows, markup.Row(markup.Data("📤 Submit", "tool", "AskUserQuestion|submit")))
 	}
 	rows = append(rows, markup.Row(markup.Data("💬 Chat about this", "tool", "AskUserQuestion|chat")))
-	// Fix 18: preserve the ❌ Cancel button after a toggle. The initial keyboard (cmd/hooks/pending.go)
-	// appends Cancel as the last row; the rebuilt keyboard must too, else Cancel disappears after any
-	// option toggle.
 	rows = append(rows, markup.Row(markup.Data("❌ Cancel", "tool", "AskUserQuestion|cancel")))
-
 	markup.Inline(rows...)
 	return markup
 }
 
-// BuildFrozenMarkup creates a frozen version of the inline keyboard markup after user selection.
-// Shows selected options with ✅ prefix, no Submit/Chat buttons.
-// Buttons remain visible but handler checks resolved flag.
-func BuildFrozenMarkup(questions []stores.QuestionMeta, footer string) *tele.ReplyMarkup {
+// BuildFrozenMarkup shows a terminal status or retains the options and their selected state.
+func BuildFrozenMarkup(questions []stores.QuestionMeta, footer, body string) *tele.ReplyMarkup {
 	markup := &tele.ReplyMarkup{}
-	var rows []tele.Row
-
 	if footer != "" {
-		rows = append(rows, markup.Row(markup.Data(footer, "tool", "noop")))
-		markup.Inline(rows...)
-		return markup
-	}
-
-	if len(questions) == 1 && !questions[0].MultiSelect {
-		// Single question, single select - show all options with ✅ on selected
-		q := questions[0]
-		var buttons []tele.Btn
-		for i, label := range q.OptionLabels {
-			displayLabel := label
-			if q.SelectedOption == i {
-				displayLabel = "✅ " + label
-			}
-			buttons = append(buttons, markup.Data(displayLabel, "tool", fmt.Sprintf("AskUserQuestion|0:%d", i)))
-		}
-		for i := 0; i < len(buttons); i += 2 {
-			if i+1 < len(buttons) {
-				rows = append(rows, markup.Row(buttons[i], buttons[i+1]))
-			} else {
-				rows = append(rows, markup.Row(buttons[i]))
-			}
-		}
+		markup.Inline(markup.Row(markup.Data(footer, "tool", "noop")))
 	} else {
-		// Multi-question or multiSelect - show all options with ✅ on selected
-		for qIdx, q := range questions {
-			for optIdx, label := range q.OptionLabels {
-				displayLabel := label
-				if len(questions) > 1 {
-					displayLabel = fmt.Sprintf("Q%d: %s", qIdx+1, label)
-				}
-				if q.MultiSelect && q.SelectedOptions[optIdx] {
-					displayLabel = "✅ " + displayLabel
-				} else if !q.MultiSelect && q.SelectedOption == optIdx {
-					displayLabel = "✅ " + displayLabel
-				}
-				rows = append(rows, markup.Row(markup.Data(displayLabel, "tool", fmt.Sprintf("AskUserQuestion|%d:%d", qIdx, optIdx))))
+		markup.Inline(askOptionRows(markup, questions, body)...)
+	}
+	return markup
+}
+
+func askOptionRows(markup *tele.ReplyMarkup, questions []stores.QuestionMeta, body string) []tele.Row {
+	numbered := strings.HasPrefix(body, notify.QuestionChoicesTitle+"\n")
+	var rows []tele.Row
+	for qIdx, q := range questions {
+		pair := len(questions) == 1 && !q.MultiSelect
+		for optIdx, label := range q.OptionLabels {
+			display := notify.QuestionOptionDisplayLabel(label)
+			if numbered {
+				display = fmt.Sprintf("Q%d.%d %s", qIdx+1, optIdx+1, display)
+			} else if len(questions) > 1 {
+				display = fmt.Sprintf("Q%d: %s", qIdx+1, display)
+			}
+			if q.MultiSelect && q.SelectedOptions[optIdx] || !q.MultiSelect && q.SelectedOption == optIdx {
+				display = "✅ " + display
+			}
+			button := markup.Data(display, "tool", fmt.Sprintf("AskUserQuestion|%d:%d", qIdx, optIdx))
+			if pair && optIdx%2 == 1 {
+				rows[len(rows)-1] = append(rows[len(rows)-1], button)
+			} else {
+				rows = append(rows, markup.Row(button))
 			}
 		}
 	}
-
-	if footer != "" {
-		rows = append(rows, markup.Row(markup.Data(footer, "tool", "noop")))
-	}
-	markup.Inline(rows...)
-	return markup
+	return rows
 }
 
 // BuildFrozenPermMarkup creates frozen markup for PermissionRequest showing the selected decision.

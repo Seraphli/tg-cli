@@ -36,11 +36,19 @@ func (it InjectItem) Display() string {
 	return line + "\n" + it.Text
 }
 
+// InjectQueueNotice identifies the delivered preview of a queue batch.
+type InjectQueueNotice struct {
+	ChatID  int64
+	TopicID int
+	MsgID   int
+	Legacy  bool
+}
+
 // InjectQueueStore manages per-target inject queues for when CC is busy.
 type InjectQueueStore struct {
 	mu         sync.Mutex
 	queues     map[string][]InjectItem
-	notifyMsgs map[string]int
+	notifyMsgs map[string]InjectQueueNotice
 	injectIDs  map[string]string
 	held       map[string]bool // targets whose later items were held after a slash command (SetHeld); in memory only
 	turnEnds   map[string]int  // per target: turn ends seen (ClearHeld); in memory only
@@ -51,7 +59,7 @@ type InjectQueueStore struct {
 func NewInjectQueueStore(configDir string) *InjectQueueStore {
 	return &InjectQueueStore{
 		queues:     make(map[string][]InjectItem),
-		notifyMsgs: make(map[string]int),
+		notifyMsgs: make(map[string]InjectQueueNotice),
 		injectIDs:  make(map[string]string),
 		held:       make(map[string]bool),
 		turnEnds:   make(map[string]int),
@@ -127,15 +135,22 @@ func (iq *InjectQueueStore) ReEnqueue(tmuxTarget string, items []InjectItem) {
 
 // Flush removes and returns all queued items for the given tmux target.
 func (iq *InjectQueueStore) Flush(tmuxTarget string) []InjectItem {
+	items, _, _ := iq.FlushWithNotice(tmuxTarget)
+	return items
+}
+
+// FlushWithNotice takes the items, ID and delivered preview of the same batch.
+func (iq *InjectQueueStore) FlushWithNotice(tmuxTarget string) ([]InjectItem, string, InjectQueueNotice) {
 	iq.mu.Lock()
 	defer iq.mu.Unlock()
 	items := iq.queues[tmuxTarget]
+	injectID, notice := iq.injectIDs[tmuxTarget], iq.notifyMsgs[tmuxTarget]
 	delete(iq.queues, tmuxTarget)
 	delete(iq.notifyMsgs, tmuxTarget)
 	delete(iq.injectIDs, tmuxTarget)
 	delete(iq.held, tmuxTarget)
 	iq.saveLocked()
-	return items
+	return items, injectID, notice
 }
 
 // PurgeMatching removes queued items for the given tmux target whose text contains any of the
@@ -247,23 +262,14 @@ func (iq *InjectQueueStore) ClearDeadTargets(sessionExists func(target string) b
 	return total
 }
 
-// SetNotifyMsg stores the Telegram message ID for the inject notification.
-// No-op when the target has no queued items (prevents metadata resurrection after ClearTarget).
-func (iq *InjectQueueStore) SetNotifyMsg(tmuxTarget string, msgID int) {
+// SetNotifyMsg records a delivered preview while its batch is still queued.
+func (iq *InjectQueueStore) SetNotifyMsg(tmuxTarget, injectID string, notice InjectQueueNotice) {
 	iq.mu.Lock()
 	defer iq.mu.Unlock()
-	if len(iq.queues[tmuxTarget]) == 0 {
+	if len(iq.queues[tmuxTarget]) == 0 || iq.injectIDs[tmuxTarget] != injectID {
 		return
 	}
-	iq.notifyMsgs[tmuxTarget] = msgID
-}
-
-// GetNotifyMsg returns the notify message ID for the given tmux target.
-func (iq *InjectQueueStore) GetNotifyMsg(tmuxTarget string) (int, bool) {
-	iq.mu.Lock()
-	defer iq.mu.Unlock()
-	id, ok := iq.notifyMsgs[tmuxTarget]
-	return id, ok
+	iq.notifyMsgs[tmuxTarget] = notice
 }
 
 // ItemCount returns the number of queued items for the given tmux target.
@@ -288,6 +294,12 @@ func (iq *InjectQueueStore) QueueStatus() map[string]int {
 
 // GetTexts returns the display text (InjectItem.Display) of all queued items for the given tmux target.
 func (iq *InjectQueueStore) GetTexts(tmuxTarget string) []string {
+	texts, _, _ := iq.Preview(tmuxTarget)
+	return texts
+}
+
+// Preview reads the current display texts, ID and delivered preview together.
+func (iq *InjectQueueStore) Preview(tmuxTarget string) ([]string, string, InjectQueueNotice) {
 	iq.mu.Lock()
 	defer iq.mu.Unlock()
 	items := iq.queues[tmuxTarget]
@@ -295,7 +307,7 @@ func (iq *InjectQueueStore) GetTexts(tmuxTarget string) []string {
 	for i, item := range items {
 		texts[i] = item.Display()
 	}
-	return texts
+	return texts, iq.injectIDs[tmuxTarget], iq.notifyMsgs[tmuxTarget]
 }
 
 func (iq *InjectQueueStore) saveLocked() {

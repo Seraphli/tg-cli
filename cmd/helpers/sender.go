@@ -48,6 +48,15 @@ type RichSendOpts struct {
 	// NoFloodRetry makes RetryEditRich return the FloodError instead of sleeping the flood wait and retrying the
 	// same text (the compact tool edit: its entry stays dirty and is edited again after the wait, FloodWait).
 	NoFloodRetry bool
+	// Delivery receives the request body and format after an accepted send or edit.
+	// A no-op edit leaves Delivery empty.
+	Delivery *RichDelivery
+}
+
+// RichDelivery describes the content accepted by Telegram.
+type RichDelivery struct {
+	Legacy bool
+	HTML   string
 }
 
 // rawEnvelope is the JSON envelope returned by bot.Raw for methods returning a Message.
@@ -222,12 +231,10 @@ func FinalizeRichHTML(html string) string {
 	return FinalizeRichHTMLWithID(html, 0)
 }
 
-// ArchiveIDPlaceholder is a sentinel a caller can embed in rich HTML where the reserved archive message
-// ID should appear (e.g. a mailbox header that is not a session header, so CollapseSessionMetaWithID does
-// not inject the ID for it). FinalizeRichHTMLWithID replaces it with "🆔 #<id>" at send time, or removes
-// it (with a leading newline) when archiving is disabled / no id. Uses private-use codepoints so it never
-// collides with real content.
-const ArchiveIDPlaceholder = "tgcli-archive-id"
+// ArchiveIDPlaceholder is an HTML comment inserted by the rich send wrapper at the archive ID slot.
+// FinalizeRichHTMLWithID replaces it with "🆔 #<id>" for a positive ID, or removes it and the preceding
+// newline when there is no ID.
+const ArchiveIDPlaceholder = "<!--tgcli-archive-id-->"
 
 // injectArchiveID replaces ArchiveIDPlaceholder with the reserved archive id line (or removes it).
 func injectArchiveID(html string, msgID int64) string {
@@ -305,6 +312,9 @@ func editArchiveID(msgIDStr string, chatID int64, isText bool) int64 {
 // HTML path and logs RICH_FALLBACK.
 // TODO(rich-burnin): remove fallback after burn-in.
 func RetrySendRich(b *tele.Bot, chat tele.Recipient, html string, o RichSendOpts) (*tele.Message, error) {
+	if o.Delivery != nil {
+		*o.Delivery = RichDelivery{}
+	}
 	// Preserve the pre-transform html for the empty-LegacyHTML G2 fallback (E1b): the transformed html
 	// carries <details>/<br> which are invalid under parse_mode=HTML and would 400 the fallback too.
 	originalHTML := html
@@ -315,6 +325,9 @@ func RetrySendRich(b *tele.Bot, chat tele.Recipient, html string, o RichSendOpts
 	// Apply the send-time transforms (collapse header → <br> newlines) at this single choke point for
 	// all rich sends, injecting the reserved id. The legacy fallback (o.LegacyHTML) is left untouched (G3).
 	html = FinalizeRichHTMLWithID(html, reservedID)
+	if err := checkFinalRichHTML(html, richMaxRunes); err != nil {
+		return nil, err
+	}
 	payload := map[string]interface{}{
 		"chat_id":      chat.Recipient(),
 		"rich_message": buildRichMessage(html, o.SkipEntityDetection),
@@ -346,6 +359,9 @@ func RetrySendRich(b *tele.Bot, chat tele.Recipient, html string, o RichSendOpts
 			if FloatMarker != nil {
 				currentChatID := parseChatID(chat.Recipient())
 				FloatMarker.Mark(currentChatID, o.TopicID, time.Now())
+			}
+			if derr == nil && o.Delivery != nil {
+				*o.Delivery = RichDelivery{HTML: html}
 			}
 			return sent, derr
 		}
@@ -383,11 +399,18 @@ func RetrySendRich(b *tele.Bot, chat tele.Recipient, html string, o RichSendOpts
 			if legacyHTML == "" {
 				legacyHTML = originalHTML // E1b: pre-transform html (no <details>/<br>), not the rich-mutated html
 			}
+			if limitErr := CheckLegacyPageHTML(legacyHTML); limitErr != nil {
+				return nil, fmt.Errorf("%w: %w", limitErr, err)
+			}
 			logger.Warn(fmt.Sprintf("RICH_FALLBACK method=sendRichMessage chat=%s err=%v", chat.Recipient(), err))
 			// Thread the reserved id (M1): the legacy fallback completes ID A, not a new ID B.
-			return sendReserved(b, chat, legacyHTML, reservedID, false, &tele.SendOptions{
+			sent, err := sendReserved(b, chat, legacyHTML, reservedID, false, &tele.SendOptions{
 				ParseMode: tele.ModeHTML, ThreadID: o.TopicID, ReplyMarkup: o.Markup,
 			})
+			if err == nil && o.Delivery != nil {
+				*o.Delivery = RichDelivery{Legacy: true, HTML: legacyHTML}
+			}
+			return sent, err
 		}
 		// Fix 21: business errors (4xx) fail immediately; network/transient errors retry indefinitely.
 		if IsNonRetryable(err) {
@@ -410,16 +433,33 @@ func RetrySendRich(b *tele.Bot, chat tele.Recipient, html string, o RichSendOpts
 // On a Telegram 400 (G2 fallback): retries ONCE via the legacy HTML edit path.
 // TODO(rich-burnin): remove fallback after burn-in.
 func RetryEditRich(b *tele.Bot, msg tele.Editable, html string, o RichSendOpts) (*tele.Message, error) {
-	// Preserve pre-transform html for the empty-LegacyHTML G2 fallback (E1b) — reachable via
-	// RetryFreezeEditRich (AskUserQuestion freeze-edit passes no LegacyHTML).
-	originalHTML := html
+	if o.Delivery != nil {
+		*o.Delivery = RichDelivery{}
+	}
+	legacyHTML := o.LegacyHTML
+	if legacyHTML == "" {
+		legacyHTML = html // E1b: use the original, pre-transform HTML.
+	}
 	msgID, chatID := msg.MessageSig()
-	// Resolve the tg-cli id up front (both keys are known before the edit) so it can be injected into the
-	// header; 0 when archiving is disabled/not-applicable (numeric-recipient guard).
 	archiveID := editArchiveID(msgID, chatID, true)
-	// Apply the send-time transforms (collapse header → <br> newlines), injecting the id; RetryFreezeEditRich
-	// delegates here for non-empty html, so all rich wrappers are covered. The legacy fallback is untouched (G3).
 	html = FinalizeRichHTMLWithID(html, archiveID)
+	return retryEditRichPayload(b, msg, msgID, chatID, archiveID, html, &legacyHTML, o)
+}
+
+// RetryEditFinalizedRich edits a rich message using its already-finalized HTML and existing format.
+func RetryEditFinalizedRich(b *tele.Bot, msg tele.Editable, html string, o RichSendOpts) (*tele.Message, error) {
+	if o.Delivery != nil {
+		*o.Delivery = RichDelivery{}
+	}
+	msgID, chatID := msg.MessageSig()
+	archiveID := editArchiveID(msgID, chatID, true)
+	return retryEditRichPayload(b, msg, msgID, chatID, archiveID, html, nil, o)
+}
+
+func retryEditRichPayload(b *tele.Bot, msg tele.Editable, msgID string, chatID, archiveID int64, html string, legacyHTML *string, o RichSendOpts) (*tele.Message, error) {
+	if err := checkFinalRichHTML(html, richMaxRunes); err != nil {
+		return nil, err
+	}
 	payload := map[string]interface{}{
 		"chat_id":      chatID,
 		"message_id":   msgID,
@@ -438,6 +478,9 @@ func RetryEditRich(b *tele.Bot, msg tele.Editable, html string, o RichSendOpts) 
 				if rerr := Archive.RecordEdit(archiveID, true, html, o.CCMessageID); rerr != nil {
 					logger.Warn("message archive: RecordEdit failed: " + rerr.Error())
 				}
+			}
+			if o.Delivery != nil {
+				*o.Delivery = RichDelivery{HTML: html}
 			}
 			return edited, nil
 		}
@@ -462,16 +505,20 @@ func RetryEditRich(b *tele.Bot, msg tele.Editable, html string, o RichSendOpts) 
 			continue
 		}
 		// G2: on Telegram 400 retry ONCE via legacy HTML path
-		if isTelegram400(err) {
-			legacyHTML := o.LegacyHTML
-			if legacyHTML == "" {
-				legacyHTML = originalHTML // E1b: pre-transform html (no <details>/<br>), not the rich-mutated html
+		if legacyHTML != nil && isTelegram400(err) {
+			if limitErr := CheckLegacyPageHTML(*legacyHTML); limitErr != nil {
+				return nil, fmt.Errorf("%w: %w", limitErr, err)
 			}
 			logger.Warn(fmt.Sprintf("RICH_FALLBACK method=editMessageText chat=%v err=%v", chatID, err))
+			var opts []interface{}
 			if o.Markup != nil {
-				return RetryEdit(b, msg, legacyHTML, o.Markup, tele.ModeHTML)
+				opts = append(opts, o.Markup)
 			}
-			return RetryEdit(b, msg, legacyHTML, tele.ModeHTML)
+			edited, err := retryEdit(b, msg, *legacyHTML, o.NoFloodRetry, append(opts, tele.ModeHTML)...)
+			if err == nil && edited != nil && o.Delivery != nil {
+				*o.Delivery = RichDelivery{Legacy: true, HTML: *legacyHTML}
+			}
+			return edited, err
 		}
 		// Fix 21: business errors (4xx) fail immediately; network/transient errors retry indefinitely.
 		if IsNonRetryable(err) {
@@ -591,6 +638,10 @@ func sendReserved(b *tele.Bot, to tele.Recipient, what interface{}, reservedID i
 // Fix 21: network/transient errors retry indefinitely with capped exponential backoff; only 4xx
 // business errors fail immediately.
 func RetryEdit(b *tele.Bot, msg tele.Editable, what interface{}, opts ...interface{}) (*tele.Message, error) {
+	return retryEdit(b, msg, what, false, opts...)
+}
+
+func retryEdit(b *tele.Bot, msg tele.Editable, what interface{}, noFloodRetry bool, opts ...interface{}) (*tele.Message, error) {
 	msgIDStr, chatID := msg.MessageSig()
 	_, isText := what.(string)
 	// Resolve the tg-cli id up front so a successful edit records under it; 0 skips archiving
@@ -625,6 +676,9 @@ func RetryEdit(b *tele.Bot, msg tele.Editable, what interface{}, opts ...interfa
 			// the total retry loop).
 			wait := capFloodSleep(time.Duration(floodErr.RetryAfter) * time.Second)
 			logger.Info(floodLogMsg("edit", fmt.Sprint(chatID), msgIDStr, wait, attempt))
+			if noFloodRetry {
+				return nil, floodErr
+			}
 			time.Sleep(wait)
 			continue
 		}

@@ -7,12 +7,87 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
 	tele "gopkg.in/telebot.v3"
 )
+
+func TestPermissionPageFallbackPreservesSourcePosition(t *testing.T) {
+	server := tgfake.New(t)
+	bs := &types.BotState{
+		Bot: server.Bot(t), Pages: stores.NewPageCacheStore(), PendingWait: stores.NewPendingWaitStore(),
+		PendingMsgStore: stores.NewPendingMsgStore(), MessageQueue: stores.NewSessionEventStore(),
+	}
+	RegisterCallbackHandlers(bs)
+	const msgID, chatID, topicID, sessionID = 17, -101, 12, "permission-fallback"
+	var raw strings.Builder
+	for i := 1; i <= 36; i++ {
+		fmt.Fprintf(&raw, "Line %02d %s\n\n", i, strings.Repeat("审批&lt;&amp;", 80))
+	}
+	markup := &tele.ReplyMarkup{}
+	entry := &stores.PageEntry{
+		Event: "PermissionRequest", TopicID: topicID, CurrentPage: 1, Rich: true,
+		Source:   &stores.PageSource{Raw: raw.String()},
+		PermRows: []tele.Row{markup.Row(markup.Data("Allow", "perm", "allow"), markup.Data("Deny", "perm", "deny"))},
+	}
+	if err := helpers.BuildPermissionPages(entry, helpers.PageRich, 18000); err != nil {
+		t.Fatal(err)
+	}
+	bs.Pages.Store(chatID, msgID, sessionID, entry)
+	before, _ := bs.Pages.Get(chatID, msgID)
+	requested := 2
+	start := before.Source.Ends[requested-2]
+	want := raw.String()[start : start+len("Line 01")]
+	first, _ := helpers.PermissionPageView(before)
+	bs.PendingWait.Register(&stores.PendingWaitEntry{
+		UUID: sessionID, SessionID: sessionID, ChatID: chatID, TopicID: topicID, MsgID: msgID,
+		Rich: true, ToolName: "Bash", MsgText: first,
+	})
+	bs.PendingMsgStore.SetAndDrain(sessionID, msgID, chatID, first, topicID)
+	accept := false
+	server.On("editMessageText", func(params map[string]interface{}) tgfake.Reply {
+		if params["rich_message"] != nil {
+			return tgfake.Reply{Err: "Bad Request: can't parse rich message"}
+		}
+		if !accept {
+			return tgfake.Reply{Err: "Bad Request: message can't be edited"}
+		}
+		return tgfake.Reply{Result: map[string]interface{}{"message_id": msgID}}
+	})
+	if err := helpers.NavigatePermissionPage(bs, msgID, before, requested); err == nil {
+		t.Fatal("a rejected fallback edit reported success")
+	}
+	if current, _ := bs.Pages.Get(chatID, msgID); current != before {
+		t.Fatal("a rejected fallback edit changed the cache")
+	}
+	accept = true
+	chat := &tele.Chat{ID: chatID}
+	press(bs.Bot, chat, msgID, topicID, "p", "2")
+	after, _ := bs.Pages.Get(chatID, msgID)
+	legacy := lastCall(t, server, "editMessageText")
+	if after.Rich || after.CurrentPage <= requested || !strings.Contains(callText(legacy), want) ||
+		strings.Join(after.Chunks, "") != raw.String() {
+		t.Fatalf("fallback lost the original selected position or source (page %d, want %q)", after.CurrentPage, want)
+	}
+	press(bs.Bot, chat, msgID, topicID, "perm", "deny")
+	if err := bs.MessageQueue.Dispatch(sessionID, "test:drain", func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	frozen := lastCall(t, server, "editMessageText")
+	terminal := bs.PendingWait.PeekTerminal(sessionID)
+	if terminal == nil || terminal.Type != "answer" || !strings.Contains(string(terminal.Output), `"behavior":"deny"`) ||
+		callText(frozen) != callText(legacy) || !strings.Contains(fmt.Sprint(frozen.Params["reply_markup"]), "✅ Deny") {
+		t.Fatal("the original request was not denied on the accepted legacy page")
+	}
+	count := server.Count("editMessageText")
+	press(bs.Bot, chat, msgID, topicID, "perm", "allow")
+	if server.Count("editMessageText") != count {
+		t.Fatal("late approval edited an already completed request")
+	}
+}
 
 func TestPermissionPagesTelegramNavigateCancelAndReplay(t *testing.T) {
 	server := tgfake.New(t)
@@ -127,7 +202,7 @@ func TestPermissionPagesTelegramNavigateCancelAndReplay(t *testing.T) {
 
 func TestPageCallbacksIsolateOrdinaryMessagesAndApproval(t *testing.T) {
 	server := tgfake.New(t)
-	bs := &types.BotState{Bot: server.Bot(t), Pages: stores.NewPageCacheStore()}
+	bs := &types.BotState{Bot: server.Bot(t), Pages: stores.NewPageCacheStore(), MessageQueue: stores.NewSessionEventStore()}
 	RegisterCallbackHandlers(bs)
 	const msgID, approvalChat, approvalTopic = 17, -100101, 12
 	approvalMarkup := &tele.ReplyMarkup{}
@@ -171,8 +246,9 @@ func TestPageCallbacksIsolateOrdinaryMessagesAndApproval(t *testing.T) {
 					t.Fatalf("collapse lost the current page: %+v", page)
 				}
 				checkEdit("ce", "e", last)
-				if page.CurrentPage != 2 || page.Collapsed {
-					t.Fatalf("expand changed the current page: %+v", page)
+				expanded, _ := bs.Pages.Get(chat.ID, msgID)
+				if expanded.CurrentPage != 2 || expanded.Collapsed || !page.Collapsed {
+					t.Fatalf("expand did not publish its own snapshot: %+v", expanded)
 				}
 			}
 		})

@@ -63,23 +63,22 @@ func processTranscriptUpdates(bs *BotState, sessionID, transcriptPath string, is
 }
 
 func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) int {
-	b := bs.Bot
-	var sentMsgID int
+	sent := deliverEventNotification(bs, chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName, topicID)
+	if sent == nil {
+		return 0
+	}
+	return sent.ID
+}
+
+func deliverEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) *tele.Message {
 	backend := "cc"
 	if info := bs.SessionState.FindInfoByTarget(tmuxTarget); info != nil && info.Backend != "" {
 		backend = info.Backend
 	}
-	cliCmd := helpers.GetPaneCLICommand(tmuxTarget)
 	nd := notify.NotificationData{
-		Event:          event,
-		Project:        project,
-		CWD:            cwd,
-		TmuxTarget:     tmuxTarget,
-		ToolName:       toolName,
-		AgentName:      agentName,
-		Backend:        backend,
-		CLICommand:     cliCmd,
-		ContextUsedPct: -1,
+		Event: event, Project: project, CWD: cwd, TmuxTarget: tmuxTarget, Body: body,
+		ToolName: toolName, AgentName: agentName, Backend: backend,
+		CLICommand: helpers.GetPaneCLICommand(tmuxTarget), ContextUsedPct: -1,
 	}
 	if usedPct, usedTokens, windowSize, ok := helpers.ReadContextUsage(sessionID); ok {
 		nd.ContextUsedPct = usedPct
@@ -87,141 +86,80 @@ func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, eve
 		nd.ContextWindowSize = windowSize
 	}
 	cfg, _ := config.LoadAppConfig()
-	// useRich: send via rich Bot API path for all non-raw events (ToolUse included — body is pre-built rich HTML)
-	useRich := cfg.NotifyFormat != "raw"
-	parseMode := tele.ModeHTML
-	if cfg.NotifyFormat == "raw" {
-		// Raw mode: send body as-is without HTML conversion or table image rendering
-		parseMode = ""
+	if cfg.NotifyFormat != "raw" {
+		entry, err := helpers.BuildNotificationPages(nd, helpers.PageRich, cfg.RichMaxRunes)
+		if err != nil {
+			logger.Error(fmt.Sprintf("Failed to build notification: event=%s session=%s chat=%s: %v", event, sessionID, chatID, err))
+			return nil
+		}
+		fullBody := body
+		if len(entry.Chunks) == 1 {
+			fullBody = entry.Chunks[0]
+		} else if event != "ToolUse" {
+			fullBody = markdown.RenderRichHTML(body)
+		}
+		if logger.IsDebugMode() {
+			logger.Debug(fmt.Sprintf("TG message [%s] full_body:\n%s", event, helpers.FinalizeRichHTML(fullBody)))
+		}
+		entry.TopicID = topicID
+		sent, delivery, err := helpers.SendNotificationPage(bs.Bot, chat, entry)
+		if err != nil {
+			logger.Error(fmt.Sprintf("Failed to send notification: %v", err))
+			return nil
+		}
+		if sent == nil || sent.ID == 0 {
+			return nil
+		}
+		if len(entry.Chunks) > 1 || event == "ToolUse" {
+			bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, sessionID, entry)
+		}
+		logEventNotification(nd, chatID, sent.ID, len(entry.Chunks), fullBody, delivery.HTML)
+		return sent
 	}
-	limit := cfg.PaginationMaxRunes
-	if useRich {
-		limit = cfg.RichMaxRunes
-	}
-	budget := notify.NotificationBodyBudget(&nd, limit, useRich)
+
+	// Raw mode sends the original body without HTML conversion or parse mode.
+	budget := notify.NotificationBodyBudget(&nd, cfg.PaginationMaxRunes, false)
 	if budget == 0 {
 		logger.Error(fmt.Sprintf("Notification header exceeds transport budget: event=%s session=%s chat=%s pane_runes=%d", event, sessionID, chatID, utf8.RuneCountInString(tmuxTarget)))
-		return 0
+		return nil
 	}
-	// detailsReplacer strips <details>/<summary> tags for legacy-safe LegacyHTML fallback.
-	// <details> and <summary> are not valid in Telegram legacy HTML — inner content is preserved.
-	detailsReplacer := strings.NewReplacer(
-		"<details>", "", "</details>", "",
-		"<summary>", "", "</summary>", "",
-	)
-	if useRich {
-		// Rich path: for ToolUse body is pre-built rich HTML (with <details>); for other events render markdown.
-		var richBody, legacyBody string
-		var skipEntityDetection bool
-		if event == "ToolUse" {
-			// body is already rich HTML from BuildToolNotifyText — use as-is
-			richBody = body
-			// Legacy fallback: strip <details>/<summary> tags; inner <pre>/emoji content is legacy-valid
-			legacyBody = detailsReplacer.Replace(body)
-			skipEntityDetection = true // args are code/paths; entity detection is harmful
-		} else {
-			rawBody := body
-			richBody = markdown.RenderRichHTML(rawBody)
-			legacyBody = markdown.RenderTelegramHTML(rawBody)
-			skipEntityDetection = false
-		}
-		logger.Debug(fmt.Sprintf("TG message [%s] full_body:\n%s", event, helpers.FinalizeRichHTML(richBody)))
-		var chunks []string
-		if event == "ToolUse" {
-			chunks = helpers.SplitBody(richBody, budget)
-		} else {
-			chunks = helpers.SplitRichBody(richBody, budget)
-		}
-		legacyChunks := helpers.SplitBody(legacyBody, budget)
-		if len(chunks) <= 1 {
-			nd.Body = richBody
-			richText := notify.BuildNotificationText(nd)
-			nd.Body = legacyBody
-			legacyText := notify.BuildNotificationText(nd)
-			sent, err := helpers.RetrySendRich(b, chat, richText, helpers.RichSendOpts{
-				TopicID:             topicID,
-				SkipEntityDetection: skipEntityDetection,
-				LegacyHTML:          legacyText,
-			})
-			if err != nil {
-				logger.Error(fmt.Sprintf("Failed to send notification: %v html=%s", err, richText))
-			} else {
-				if sent != nil {
-					sentMsgID = sent.ID
-				}
-				logger.Info(fmt.Sprintf("Notification sent to chat %s: %s [%s] tmux=%s body_len=%d body=%s", chatID, event, project, tmuxTarget, len([]rune(richBody)), richBody))
-				logger.Debug(fmt.Sprintf("TG message sent [%s] full_text:\n%s", event, richText))
-			}
-		} else {
-			nd.Body = chunks[0]
-			nd.Page = 1
-			nd.TotalPages = len(chunks)
-			richText := notify.BuildNotificationText(nd)
-			legacyChunk0 := ""
-			if len(legacyChunks) > 0 {
-				legacyChunk0 = legacyChunks[0]
-			}
-			nd.Body = legacyChunk0
-			legacyText := notify.BuildNotificationText(nd)
-			kb := helpers.BuildPageKeyboard(1, len(chunks))
-			sent, err := helpers.RetrySendRich(b, chat, richText, helpers.RichSendOpts{
-				TopicID:             topicID,
-				Markup:              kb,
-				SkipEntityDetection: skipEntityDetection,
-				LegacyHTML:          legacyText,
-			})
-			if err != nil {
-				logger.Error(fmt.Sprintf("Failed to send notification: %v html=%s", err, richText))
-			} else {
-				sentMsgID = sent.ID
-				bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, sessionID, stores.NewNotificationPageEntry(nd, chunks, true))
-				logger.Info(fmt.Sprintf("Notification sent to chat %s: %s [%s] tmux=%s (%d pages, msg_id=%d) body_len=%d body=%s", chatID, event, project, tmuxTarget, len(chunks), sent.ID, len([]rune(richBody)), richBody))
-				logger.Debug(fmt.Sprintf("TG message sent [%s] page=1/%d full_text:\n%s", event, len(chunks), richText))
-			}
-		}
-	} else {
-		// Legacy path: raw mode only — send body verbatim (no HTML conversion, no table images).
-		logger.Debug(fmt.Sprintf("TG message [%s] full_body:\n%s", event, body))
-		chunks := helpers.SplitBody(body, budget)
-		var sendOpts []interface{}
-		if topicID > 0 {
-			sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
-		}
-		if parseMode != "" {
-			sendOpts = append(sendOpts, parseMode)
-		}
-		if len(chunks) <= 1 {
-			nd.Body = body
-			text := notify.BuildNotificationText(nd)
-			sent, err := helpers.RetrySend(b, chat, text, sendOpts...)
-			if err != nil {
-				logger.Error(fmt.Sprintf("Failed to send notification: %v html=%s", err, text))
-			} else {
-				if sent != nil {
-					sentMsgID = sent.ID
-				}
-				logger.Info(fmt.Sprintf("Notification sent to chat %s: %s [%s] tmux=%s body_len=%d body=%s", chatID, event, project, tmuxTarget, len([]rune(body)), body))
-				logger.Debug(fmt.Sprintf("TG message sent [%s] full_text:\n%s", event, text))
-			}
-		} else {
-			nd.Body = chunks[0]
-			nd.Page = 1
-			nd.TotalPages = len(chunks)
-			text := notify.BuildNotificationText(nd)
-			kb := helpers.BuildPageKeyboard(1, len(chunks))
-			opts := append([]interface{}{kb}, sendOpts...)
-			sent, err := helpers.RetrySend(b, chat, text, opts...)
-			if err != nil {
-				logger.Error(fmt.Sprintf("Failed to send notification: %v html=%s", err, text))
-			} else {
-				sentMsgID = sent.ID
-				bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, sessionID, stores.NewNotificationPageEntry(nd, chunks, false))
-				logger.Info(fmt.Sprintf("Notification sent to chat %s: %s [%s] tmux=%s (%d pages, msg_id=%d) body_len=%d body=%s", chatID, event, project, tmuxTarget, len(chunks), sent.ID, len([]rune(body)), body))
-				logger.Debug(fmt.Sprintf("TG message sent [%s] page=1/%d full_text:\n%s", event, len(chunks), text))
-			}
-		}
+	logger.Debug(fmt.Sprintf("TG message [%s] full_body:\n%s", event, body))
+	chunks := helpers.SplitBody(body, budget)
+	var sendOpts []interface{}
+	if topicID > 0 {
+		sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
 	}
-	return sentMsgID
+	if len(chunks) > 1 {
+		nd.Body, nd.Page, nd.TotalPages = chunks[0], 1, len(chunks)
+		sendOpts = append(sendOpts, helpers.BuildPageKeyboard(1, len(chunks)))
+	}
+	text := notify.BuildNotificationText(nd)
+	sent, err := helpers.RetrySend(bs.Bot, chat, text, sendOpts...)
+	if err != nil {
+		logger.Error(fmt.Sprintf("Failed to send notification: %v html=%s", err, text))
+		return nil
+	}
+	if sent == nil || sent.ID == 0 {
+		return nil
+	}
+	if len(chunks) > 1 || event == "ToolUse" {
+		entry := stores.NewNotificationPageEntry(nd, chunks, false)
+		entry.CurrentPage, entry.TopicID = 1, topicID
+		bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, sessionID, entry)
+	}
+	logEventNotification(nd, chatID, sent.ID, len(chunks), body, text)
+	return sent
+}
+
+func logEventNotification(data notify.NotificationData, chatID string, msgID, pages int, body, text string) {
+	bodyRunes := utf8.RuneCountInString(body)
+	if pages <= 1 {
+		logger.Info(fmt.Sprintf("Notification sent to chat %s: %s [%s] tmux=%s body_len=%d body=%s", chatID, data.Event, data.Project, data.TmuxTarget, bodyRunes, body))
+		logger.Debug(fmt.Sprintf("TG message sent [%s] full_text:\n%s", data.Event, text))
+		return
+	}
+	logger.Info(fmt.Sprintf("Notification sent to chat %s: %s [%s] tmux=%s (%d pages, msg_id=%d) body_len=%d body=%s", chatID, data.Event, data.Project, data.TmuxTarget, pages, msgID, bodyRunes, body))
+	logger.Debug(fmt.Sprintf("TG message sent [%s] page=1/%d full_text:\n%s", data.Event, pages, text))
 }
 
 var typingLogWriter io.Writer
@@ -395,16 +333,13 @@ func deliverInjectQueue(bs *BotState, tmuxTarget, toolUseID string, mode stores.
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
-	notifyMsgID, hasNotify := bs.InjectQueue.GetNotifyMsg(tmuxTarget)
-	injectID := bs.InjectQueue.GetInjectID(tmuxTarget)
 	endsBefore := bs.InjectQueue.TurnEnds(tmuxTarget)
-	items := bs.InjectQueue.Flush(tmuxTarget)
+	items, injectID, notice := bs.InjectQueue.FlushWithNotice(tmuxTarget)
 	if len(items) == 0 {
 		return
 	}
 	groups := groupInjectItems(items)
 	logger.Info(fmt.Sprintf("flushInjectQueue: merging %d items in %d groups for target=%s mode=%d", len(items), len(groups), tmuxTarget, mode))
-	chat, _, topicID := helpers.ResolveChat(bs.SessionState, tmuxTarget)
 	if injectID == "" {
 		injectID = fmt.Sprintf("%x", time.Now().UnixNano()%0xFFFFFF)
 	}
@@ -427,9 +362,8 @@ func deliverInjectQueue(bs *BotState, tmuxTarget, toolUseID string, mode stores.
 	// edit rewrites the flush notification: head is its first line, shown the items it lists, k the number of
 	// items that went in, rest the mark of the others.
 	edit := func(head string, shown []stores.InjectItem, k int, rest string) {
-		if hasNotify && chat != nil {
-			editMsg := &tele.Message{ID: notifyMsgID, Chat: chat}
-			helpers.RetryEditRich(bs.Bot, editMsg, injectNotice(head, pane, shown, k, rest), helpers.RichSendOpts{})
+		if notice.MsgID != 0 {
+			sendInjectReceipt(bs.Bot, notice, injectID, head, pane, injectNoticeSource(shown, k, rest))
 		}
 	}
 	partial := func(k int) string { return fmt.Sprintf("✅ Injected [%s] (%d of %d)", injectID, k, len(items)) }
@@ -441,6 +375,7 @@ func deliverInjectQueue(bs *BotState, tmuxTarget, toolUseID string, mode stores.
 	holdRest := func() {
 		bs.InjectQueue.ReEnqueue(tmuxTarget, items[k:])
 		edit(partial(k), items[:k], k, "")
+		chat, _, topicID := helpers.ResolveChat(bs.SessionState, tmuxTarget)
 		if chat != nil {
 			helpers.NotifyQueued(bs.Bot, bs.InjectQueue, chat, topicID, tmuxTarget, pane)
 		}
@@ -542,7 +477,7 @@ func deliverInjectQueue(bs *BotState, tmuxTarget, toolUseID string, mode stores.
 			}
 		}
 	}
-	logger.Info(fmt.Sprintf("flushInjectQueue: [%s] inject completed: target=%s notify_msg_id=%d", injectID, tmuxTarget, notifyMsgID))
+	logger.Info(fmt.Sprintf("flushInjectQueue: [%s] inject completed: target=%s notify_msg_id=%d", injectID, tmuxTarget, notice.MsgID))
 	edit(fmt.Sprintf("✅ Injected [%s] (%d)", injectID, len(items)), items, len(items), "")
 }
 
@@ -559,12 +494,12 @@ func groupInjectItems(items []stores.InjectItem) [][]stores.InjectItem {
 	return groups
 }
 
-// injectNotice renders a flush notification: head, the pane and the items between rules. When only part of the
-// flush went in (0 < k < len(items)) every item carries a mark: ✅ for the k that went in, rest for the others.
-func injectNotice(head, pane string, items []stores.InjectItem, k int, rest string) string {
+// injectNoticeSource lists the original items in queue order, marking each item
+// when only part of the flush went in (0 < k < len(items)).
+func injectNoticeSource(items []stores.InjectItem, k int, rest string) string {
 	lines := make([]string, len(items))
 	for i, it := range items {
-		lines[i] = markdown.EscapeHTML(it.Display())
+		lines[i] = it.Display()
 		if k > 0 && k < len(items) {
 			mark := rest
 			if i < k {
@@ -573,7 +508,92 @@ func injectNotice(head, pane string, items []stores.InjectItem, k int, rest stri
 			lines[i] = mark + " " + lines[i]
 		}
 	}
-	return head + "\n📟 " + pane + "\n──────\n" + strings.Join(lines, "\n") + "\n──────"
+	return strings.Join(lines, "\n")
+}
+
+func sendInjectReceipt(bot *tele.Bot, notice stores.InjectQueueNotice, injectID, head, pane, source string) {
+	cfg, _ := config.LoadAppConfig()
+	chat := &tele.Chat{ID: notice.ChatID}
+	msg := &tele.Message{ID: notice.MsgID, Chat: chat}
+	format := helpers.PageRich
+	if notice.Legacy {
+		format = helpers.PageLegacy
+	}
+	paneLine := "\n📟 " + markdown.EscapeHTML(pane)
+	wrap := func(title, body string) string {
+		return title + paneLine + "\n──────\n" + markdown.EscapeHTML(body) + "\n──────"
+	}
+	edit := func(html string) error {
+		if format == helpers.PageLegacy {
+			if err := helpers.CheckLegacyPageHTML(html); err != nil {
+				return err
+			}
+			_, err := helpers.RetryEdit(bot, msg, html, tele.ModeHTML)
+			return err
+		}
+		if err := helpers.CheckRichPageHTML(html, cfg.RichMaxRunes); err != nil {
+			return err
+		}
+		var delivery helpers.RichDelivery
+		_, err := helpers.RetryEditRich(bot, msg, html, helpers.RichSendOpts{Delivery: &delivery})
+		if delivery.Legacy || errors.Is(err, helpers.ErrLegacyPageLimit) {
+			format = helpers.PageLegacy
+		}
+		return err
+	}
+	err := edit(wrap(head, source))
+	if !errors.Is(err, helpers.ErrRichPageLimit) && !errors.Is(err, helpers.ErrLegacyPageLimit) {
+		if err != nil {
+			logger.Error(fmt.Sprintf("flushInjectQueue: [%s] receipt edit failed: msg_id=%d err=%v", injectID, msg.ID, err))
+		}
+		return
+	}
+	summary := head + paneLine
+	if format == helpers.PageRich && helpers.CheckRichPageHTML(summary, cfg.RichMaxRunes) != nil {
+		format = helpers.PageLegacy
+	}
+	if err := edit(summary); err != nil {
+		logger.Error(fmt.Sprintf("flushInjectQueue: [%s] receipt summary edit failed: msg_id=%d err=%v", injectID, msg.ID, err))
+	}
+	if err := sendInjectReceiptPages(bot, chat, notice.TopicID, source, head, wrap, format, cfg.RichMaxRunes); err != nil {
+		logger.Error(fmt.Sprintf("flushInjectQueue: [%s] receipt detail send failed: msg_id=%d err=%v", injectID, msg.ID, err))
+	}
+}
+
+func sendInjectReceiptPages(bot *tele.Bot, chat *tele.Chat, topicID int, source, head string, wrap func(string, string) string, format helpers.PageFormat, maxRunes int) error {
+	offset, sent := 0, 0
+	for {
+		pages, err := helpers.BuildSourcePagesFrom(source, offset, helpers.PagePlainText, format, maxRunes,
+			func(page helpers.SourcePage, number, _ int) string {
+				return wrap(fmt.Sprintf("%s (page %d)", head, sent+number), page.HTML)
+			})
+		if err != nil {
+			return err
+		}
+		for _, page := range pages {
+			var msg *tele.Message
+			if format == helpers.PageRich {
+				msg, err = helpers.RetrySendRich(bot, chat, page.HTML, helpers.RichSendOpts{TopicID: topicID})
+				if errors.Is(err, helpers.ErrLegacyPageLimit) {
+					// Keep accepted pages and repaginate only the original suffix.
+					format = helpers.PageLegacy
+					break
+				}
+			} else {
+				msg, err = helpers.RetrySend(bot, chat, page.HTML, &tele.SendOptions{ThreadID: topicID, ParseMode: tele.ModeHTML})
+			}
+			if err != nil {
+				return fmt.Errorf("page %d: %w", sent+1, err)
+			}
+			if msg == nil || msg.ID <= 0 {
+				return fmt.Errorf("page %d response has no message ID", sent+1)
+			}
+			offset, sent = page.End, sent+1
+		}
+		if err == nil {
+			return nil
+		}
+	}
 }
 
 // checkSessionVersion checks a single session for CC version updates.
@@ -611,7 +631,11 @@ func sendVersionNotification(bs *BotState, tmuxTarget, current, latest string) {
 	))
 	paneLabel := notify.FormatPaneID(tmuxTarget)
 	if info := bs.SessionState.FindInfoByTarget(tmuxTarget); info != nil && info.Name != "" {
-		paneLabel += " (" + info.Name + ")"
+		name := info.Name
+		if utf8.RuneCountInString(name) > 128 {
+			name = string([]rune(name)[:127]) + "…"
+		}
+		paneLabel += " (" + name + ")"
 	}
 	// Escape dynamic fields; text uses only <b> and plain content valid in both rich and legacy HTML
 	text := fmt.Sprintf("🆕 CC update available\n📟 %s\n\n<b>%s</b> → <b>%s</b>",

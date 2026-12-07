@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/internal/config"
@@ -24,151 +26,261 @@ import (
 	tele "gopkg.in/telebot.v3"
 )
 
-// mailboxBodyMaxRunes is the fixed body budget per TG message for mailbox notifications.
-// Leaves ~1000 runes headroom for the header block (from/to/timestamp/id/status/subject).
-// Using a fixed value keeps send-time and edit-time chunk splits consistent.
-const mailboxBodyMaxRunes = 3000
+const (
+	mailboxSepText   = "━━━━━━━━━━"
+	mailboxSepRich   = "<hr/>"
+	mailboxUnread    = "📫 Unread"
+	mailboxReadLead  = "📭 Read — "
+	mailboxReadStamp = "2006-01-02 15:04"
+)
 
-// buildMailboxChunks renders a mailbox notification into TG-ready rich message texts.
-// firstLine is the notification title (e.g. "📤 Mail Sent", "📥 Mail Received", or "").
-// subject and text are raw markdown; both are rendered to rich HTML.
-// status is the pre-escaped status line appended to the END of the LAST chunk.
-// Returns one or more message texts; len > 1 means multi-message delivery with "📄 i/N" markers.
-func buildMailboxChunks(firstLine, from, to, timestamp, msgID, subject, text, status string) []string {
+type mailboxSource struct {
+	mailboxMessage
+	firstLine string
+	receipt   bool
+}
+
+func (mail mailboxSource) header(format helpers.PageFormat) string {
 	esc := markdown.EscapeHTML
-	renderedSubject := markdown.RenderRichHTML(subject)
-	renderedText := markdown.RenderRichHTML(text)
-	// Use RichMaxRunes threshold for rich messages; subtract 500 runes for header headroom
-	cfg, _ := config.LoadAppConfig()
-	richMax := cfg.RichMaxRunes
-	if richMax < 500+64 {
-		richMax = 30000
+	timestamp := mail.Timestamp.Format(time.RFC3339)
+	header := mail.firstLine
+	if header != "" {
+		header += "\n"
 	}
-	return assembleMailboxChunks(true, firstLine, from, to, timestamp, msgID, esc, renderedSubject, renderedText, status, richMax-500)
+	if format == helpers.PageRich {
+		return header + "<details><summary>📬 From: " + esc(mail.From) + " → " + esc(mail.To) + "</summary>\n" +
+			"🕐 " + esc(timestamp) + "\n🔖 " + esc(mail.ID) + "\n" + helpers.ArchiveIDPlaceholder + "\n</details>\n"
+	}
+	return header + "📤 From: " + esc(mail.From) + "\n📥 To: " + esc(mail.To) +
+		"\n🕐 " + esc(timestamp) + "\n🔖 " + esc(mail.ID) + "\n" + mailboxSepText + "\n"
 }
 
-// buildMailboxChunksLegacy renders a mailbox notification using legacy Telegram HTML.
-// Used to produce LegacyHTML fallback bodies for RetrySendRich / RetryEditRich.
-func buildMailboxChunksLegacy(firstLine, from, to, timestamp, msgID, subject, text, status string) []string {
-	esc := markdown.EscapeHTML
-	renderedSubject := markdown.RenderTelegramHTML(subject)
-	renderedText := markdown.RenderTelegramHTML(text)
-	// Legacy fallback uses the fixed small budget to stay within Telegram's HTML message limits
-	return assembleMailboxChunks(false, firstLine, from, to, timestamp, msgID, esc, renderedSubject, renderedText, status, mailboxBodyMaxRunes)
-}
-
-// mailboxSepText is the legacy-HTML separator (plain Unicode line; parse_mode=HTML supports no <hr>).
-const mailboxSepText = "━━━━━━━━━━"
-
-// mailboxSepRich is the rich-message separator: <hr/> renders a gray divider (official rich-HTML dialect).
-const mailboxSepRich = "<hr/>"
-
-// assembleMailboxChunks builds the final chunk list from pre-rendered subject and text HTML.
-// bodyBudget is the max rune count for the body per chunk. When rich is true the metadata header is a
-// collapsible <details> block (summary = From → To; body = timestamp, mailbox hex ID, and an archive-ID
-// placeholder filled at send time); the bold Subject line sits directly under the block (no separator —
-// the block boundary is the divider), followed by a single <hr/> before the body. When rich is false
-// (legacy fallback), the header is flat text with ━━━ separators (legacy HTML has no <details>/<hr>),
-// and no archive-ID placeholder (the legacy path is sent verbatim, not finalized).
-func assembleMailboxChunks(rich bool, firstLine, from, to, timestamp, msgID string, esc func(string) string, renderedSubject, renderedText, status string, bodyBudget int) []string {
+// A source range counts bytes from Subject, then Text. Keep their Markdown
+// independent so a code fence or heading in the subject cannot affect the body.
+func (mail mailboxSource) assemblePage(page helpers.SourcePage, subject, body string, number, total int, format helpers.PageFormat) string {
 	sep := mailboxSepText
-	var headerParts []string
-	if firstLine != "" {
-		headerParts = append(headerParts, firstLine)
-	}
+	rich := format == helpers.PageRich
 	if rich {
 		sep = mailboxSepRich
-		// 🔖 = the mailbox system hex ID; 🆔 = the tg-cli archive ID (filled from the placeholder at send).
-		detailLines := []string{
-			"🕐 " + esc(timestamp),
-			"🔖 " + esc(msgID),
-			helpers.ArchiveIDPlaceholder,
-		}
-		details := "<details><summary>📬 From: " + esc(from) + " → " + esc(to) + "</summary>\n" + strings.Join(detailLines, "\n") + "\n</details>"
-		// Fix 1: no separator between the collapsed <details> header and Subject — the block boundary is
-		// its own visual divider. Fix 2: bold the Subject line so it stands out. The one remaining sep
-		// (<hr/>) sits between Subject and the body; RichifyNewlines drops the <br> right after it (Fix 3)
-		// so the body starts directly under the rule.
-		headerParts = append(headerParts, details, "<b>Subject: "+renderedSubject+"</b>", sep)
-	} else {
-		headerParts = append(headerParts,
-			"📤 From: "+esc(from),
-			"📥 To: "+esc(to),
-			"🕐 "+esc(timestamp),
-			"🔖 "+esc(msgID),
-			sep,
-			"Subject: "+renderedSubject,
-			sep,
-		)
 	}
-	header := strings.Join(headerParts, "\n") + "\n"
-	statusSuffix := ""
-	if status != "" {
-		statusSuffix = "\n" + sep + "\n" + status
+	var out strings.Builder
+	first := page.Start == 0
+	if first {
+		out.WriteString(mail.header(format))
 	}
-	chunks := helpers.SplitBody(renderedText, bodyBudget)
-	if len(chunks) <= 1 {
-		body := ""
-		if len(chunks) == 1 {
-			body = chunks[0]
+	subjectEnd := len(mail.Subject)
+	if first || page.Start < subjectEnd {
+		if rich {
+			out.WriteString("<b>")
 		}
-		return []string{header + body + statusSuffix}
+		if first {
+			out.WriteString("Subject: ")
+		}
+		out.WriteString(subject)
+		if rich {
+			out.WriteString("</b>")
+		}
+		out.WriteByte('\n')
+		if page.End >= subjectEnd {
+			out.WriteString(sep + "\n")
+		}
 	}
-	result := make([]string, 0, len(chunks))
-	for i, chunk := range chunks {
-		marker := fmt.Sprintf("📄 %d/%d", i+1, len(chunks))
-		var msg string
-		if i == 0 {
-			msg = header + marker + "\n" + chunk
-		} else {
-			msg = marker + "\n" + chunk
-		}
-		if i == len(chunks)-1 {
-			msg += statusSuffix
-		}
-		result = append(result, msg)
+	if total > 1 {
+		fmt.Fprintf(&out, "📄 %d/%d\n", number, total)
 	}
-	return result
+	out.WriteString(body)
+	if mail.receipt && page.End == subjectEnd+len(mail.Text) {
+		if rich && !first {
+			out.WriteString("\n" + helpers.ArchiveIDPlaceholder)
+		}
+		// The longer Read state has the same markup as Unread. Sizing it
+		// reserves space for both states before the initial send.
+		out.WriteString("\n" + sep + "\n" + mailboxReadLead + mailboxReadStamp)
+	}
+	return out.String()
 }
 
-// sendMailboxChunks sends a slice of rich pre-built chunks as separate TG messages.
-// legacyChunks must be the same length as chunks and contains the legacy-HTML fallback bodies.
-// topicID is the forum thread ID (0 = no thread).
-// Returns the full slice of sent messages (in send order) so callers can record
-// every chunk's msg ID — stored into mailboxMessage.TGMsgIDs so editTGReadReceipt
-// can edit the LAST chunk (which holds the status line at its end).
-func sendMailboxChunks(bot *tele.Bot, target tele.Recipient, chunks, legacyChunks []string, topicID int) ([]*tele.Message, error) {
-	sentMsgs := make([]*tele.Message, 0, len(chunks))
-	for i, chunk := range chunks {
-		legacy := ""
-		if i < len(legacyChunks) {
-			legacy = legacyChunks[i]
-		}
-		sent, err := helpers.RetrySendRich(bot, target, chunk, helpers.RichSendOpts{
-			TopicID:             topicID,
-			SkipEntityDetection: false,
-			LegacyHTML:          legacy,
-		})
+func (mail mailboxSource) renderPage(page helpers.SourcePage, number, total int, format helpers.PageFormat) (string, error) {
+	subjectEnd := len(mail.Subject)
+	var subject, body string
+	if page.Start < subjectEnd {
+		var err error
+		subject, err = helpers.RenderSourceRange(mail.Subject, helpers.PageMarkdown, format, page.Start, min(page.End, subjectEnd))
 		if err != nil {
-			return sentMsgs, err
+			return "", err
 		}
-		sentMsgs = append(sentMsgs, sent)
 	}
-	return sentMsgs, nil
+	if page.End > subjectEnd {
+		var err error
+		body, err = helpers.RenderSourceRange(mail.Text, helpers.PageMarkdown, format, max(0, page.Start-subjectEnd), page.End-subjectEnd)
+		if err != nil {
+			return "", err
+		}
+	}
+	return mail.assemblePage(page, subject, body, number, total, format), nil
+}
+
+func (mail mailboxSource) pages(start, sent int, format helpers.PageFormat, maxRunes int) ([]helpers.SourcePage, error) {
+	subjectEnd := len(mail.Subject)
+	buildBody := func(offset int, includeSubject bool, first, total int) ([]helpers.SourcePage, error) {
+		subject := ""
+		if includeSubject {
+			subject, _ = helpers.RenderSourceRange(mail.Subject, helpers.PageMarkdown, format, 0, subjectEnd)
+		}
+		pages, err := helpers.BuildSourcePagesFrom(mail.Text, offset, helpers.PageMarkdown, format, maxRunes,
+			func(page helpers.SourcePage, number, count int) string {
+				part := ""
+				page.Start, page.End = page.Start+subjectEnd, page.End+subjectEnd
+				if includeSubject && page.Start == subjectEnd {
+					page.Start, part = 0, subject
+				}
+				if total != 0 {
+					number, count = total, total
+				}
+				return mail.assemblePage(page, part, page.HTML, number+first, count+first, format)
+			})
+		for i := range pages {
+			pages[i].Start += subjectEnd
+			pages[i].End += subjectEnd
+		}
+		if includeSubject && len(pages) > 0 {
+			pages[0].Start = 0
+		}
+		return pages, err
+	}
+	if start == 0 || start >= subjectEnd {
+		pages, err := buildBody(max(0, start-subjectEnd), start == 0, sent, 0)
+		if err == nil || start != 0 || subjectEnd == 0 {
+			return pages, err
+		}
+	}
+
+	// The first unconsumed page cannot fit the remaining subject together
+	// with body text. Pack the subject itself, then continue with the body.
+	// Reserve room for the combined page numbers while packing both parts.
+	upper := sent + utf8.RuneCountInString(mail.Subject[start:]) + utf8.RuneCountInString(mail.Text)
+	pages, err := helpers.BuildSourcePagesFrom(mail.Subject, start, helpers.PageMarkdown, format, maxRunes,
+		func(page helpers.SourcePage, _, _ int) string {
+			return mail.assemblePage(page, page.HTML, "", upper, upper, format)
+		})
+	if err != nil {
+		return nil, err
+	}
+	if mail.Text != "" {
+		body, err := buildBody(0, false, 0, upper)
+		if err != nil {
+			return nil, err
+		}
+		pages = append(pages, body...)
+	}
+	for i := range pages {
+		pages[i].HTML, err = mail.renderPage(pages[i], sent+i+1, sent+len(pages), format)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return pages, nil
+}
+
+func mailboxUnreadHTML(html string) string {
+	if prefix, ok := strings.CutSuffix(html, mailboxReadLead+mailboxReadStamp); ok {
+		return prefix + mailboxUnread
+	}
+	return html
+}
+
+type mailboxReadPage struct {
+	ChatID     int64  `json:"chat_id"`
+	MessageID  int    `json:"message_id"`
+	Legacy     bool   `json:"legacy,omitempty"`
+	HTMLPrefix string `json:"html_prefix"`
+}
+
+// sendMailboxChunks keeps the accepted prefix when a G2 fallback needs
+// smaller ordinary HTML pages. Receipt coordinates come from the last response.
+func sendMailboxChunks(bot *tele.Bot, channel *tele.Chat, mail mailboxSource, topicID int) ([]int, *mailboxReadPage, error) {
+	cfg, _ := config.LoadAppConfig()
+	format := helpers.PageRich
+	pages, err := mail.pages(0, 0, format, cfg.RichMaxRunes)
+	if err != nil {
+		return nil, nil, err
+	}
+	ids := make([]int, 0, len(pages))
+	for len(pages) > 0 {
+		page := pages[0]
+		html := page.HTML
+		isReceipt := mail.receipt && len(pages) == 1
+		if isReceipt {
+			html = mailboxUnreadHTML(html)
+		}
+		var sent *tele.Message
+		var delivery helpers.RichDelivery
+		if format == helpers.PageRich {
+			legacy, err := mail.renderPage(page, len(ids)+1, len(ids)+len(pages), helpers.PageLegacy)
+			if err != nil {
+				return ids, nil, err
+			}
+			if isReceipt && helpers.CheckLegacyPageHTML(legacy) == nil {
+				legacy = mailboxUnreadHTML(legacy)
+			}
+			// If even the reserved Read state is too large, the G2 guard
+			// rejects that candidate without issuing an ordinary HTML request.
+			sent, err = helpers.RetrySendRich(bot, channel, html, helpers.RichSendOpts{
+				TopicID: topicID, LegacyHTML: legacy, Delivery: &delivery,
+			})
+			if errors.Is(err, helpers.ErrLegacyPageLimit) {
+				format = helpers.PageLegacy
+				pages, err = mail.pages(page.Start, len(ids), format, cfg.RichMaxRunes)
+				if err != nil {
+					return ids, nil, err
+				}
+				continue
+			}
+			if err != nil {
+				return ids, nil, err
+			}
+		} else {
+			sent, err = helpers.RetrySend(bot, channel, html, &tele.SendOptions{ParseMode: tele.ModeHTML, ThreadID: topicID})
+			if err != nil {
+				return ids, nil, err
+			}
+			delivery = helpers.RichDelivery{Legacy: true, HTML: html}
+		}
+		if sent == nil || sent.ID <= 0 {
+			return ids, nil, fmt.Errorf("mailbox page %d response has no message ID", len(ids)+1)
+		}
+		ids = append(ids, sent.ID)
+		if mail.receipt && len(ids) == 1 {
+			logger.Info(fmt.Sprintf("Mailbox notification body: id=%s body=%s", mail.ID, delivery.HTML))
+		}
+		if isReceipt {
+			sep := mailboxSepRich
+			if delivery.Legacy {
+				sep = "\n" + mailboxSepText + "\n"
+			}
+			prefix, hasStatus := strings.CutSuffix(delivery.HTML, mailboxUnread)
+			if chatID := helpers.MessageChatID(sent, channel); chatID != 0 && hasStatus && strings.HasSuffix(prefix, sep) {
+				return ids, &mailboxReadPage{ChatID: chatID, MessageID: sent.ID, Legacy: delivery.Legacy, HTMLPrefix: prefix}, nil
+			}
+		}
+		pages = pages[1:]
+	}
+	return ids, nil, nil
 }
 
 type mailboxMessage struct {
-	ID        string    `json:"id"`
-	From      string    `json:"from"`
-	To        string    `json:"to"`
-	Subject   string    `json:"subject"`
-	Text      string    `json:"text"`
-	FileName  string    `json:"file_name,omitempty"`
-	FileID    string    `json:"file_id,omitempty"`
-	Timestamp time.Time `json:"timestamp"`
-	Read      bool      `json:"read"`
-	Rich      bool      `json:"rich,omitempty"` // true = TG messages sent via rich path (Bot API 10.1)
-	TGMsgIDs  []int     `json:"tg_msg_ids,omitempty"`
+	ID        string           `json:"id"`
+	From      string           `json:"from"`
+	To        string           `json:"to"`
+	Subject   string           `json:"subject"`
+	Text      string           `json:"text"`
+	FileName  string           `json:"file_name,omitempty"`
+	FileID    string           `json:"file_id,omitempty"`
+	Timestamp time.Time        `json:"timestamp"`
+	Read      bool             `json:"read"`
+	Rich      bool             `json:"rich,omitempty"`
+	TGMsgIDs  []int            `json:"tg_msg_ids,omitempty"`
+	ReadPage  *mailboxReadPage `json:"read_page,omitempty"`
 }
 
 type mailboxStore struct {
@@ -465,23 +577,13 @@ func (ms *mailboxStore) send(bot *tele.Bot, from, to, subject, text string, file
 					}
 				}
 			} else {
-				chunks := buildMailboxChunks("", from, to, timestampStr, id, subject, text, "📫 Unread")
-				legacyChunks := buildMailboxChunksLegacy("", from, to, timestampStr, id, subject, text, "📫 Unread")
-				sentMsgs, sendErr := sendMailboxChunks(bot, channel, chunks, legacyChunks, 0)
+				ids, readPage, sendErr := sendMailboxChunks(bot, channel, mailboxSource{mailboxMessage: msg, receipt: true}, 0)
 				if sendErr != nil {
 					logger.Error(fmt.Sprintf("Mailbox TG send failed: %v", sendErr))
 				}
-				if len(sentMsgs) > 0 {
-					msg.TGMsgIDs = make([]int, len(sentMsgs))
-					for i, m := range sentMsgs {
-						msg.TGMsgIDs[i] = m.ID
-					}
-					msg.Rich = true
-				}
-				logger.Info(fmt.Sprintf("Mailbox channel post: id=%s chunks=%d sent=%d tg_msg_ids=%v", id, len(chunks), len(sentMsgs), msg.TGMsgIDs))
-				if len(chunks) > 0 {
-					logger.Info(fmt.Sprintf("Mailbox notification body: id=%s body=%s", id, chunks[0]))
-				}
+				msg.TGMsgIDs, msg.ReadPage = ids, readPage
+				msg.Rich = readPage != nil && !readPage.Legacy
+				logger.Info(fmt.Sprintf("Mailbox channel post: id=%s sent=%d tg_msg_ids=%v", id, len(ids), ids))
 			}
 		}
 	}
@@ -504,19 +606,17 @@ func (ms *mailboxStore) send(bot *tele.Bot, from, to, subject, text string, file
 	return id
 }
 
-// editTGReadReceipt edits the LAST TG message of a mailbox notification to mark it as read.
-// status is appended to the end of the last chunk (at body bottom), so multi-chunk messages
-// only need the final message rewritten; earlier chunks contain no status and stay unchanged.
-// The edit API must match the era the message was sent in (msg.Rich = true → rich edit, false → legacy).
+// editTGReadReceipt edits the last delivered text page or the attachment caption.
 func editTGReadReceipt(bot *tele.Bot, msg mailboxMessage, chatID int64) {
-	if len(msg.TGMsgIDs) == 0 {
+	if bot == nil {
 		return
 	}
-	readTime := time.Now().Format("2006-01-02 15:04")
-	status := "📭 Read — " + readTime
-	lastMsgID := msg.TGMsgIDs[len(msg.TGMsgIDs)-1]
-	editMsg := &tele.Message{ID: lastMsgID, Chat: &tele.Chat{ID: chatID}}
+	status := mailboxReadLead + time.Now().Format(mailboxReadStamp)
 	if msg.FileName != "" {
+		if len(msg.TGMsgIDs) == 0 || chatID == 0 {
+			return
+		}
+		editMsg := &tele.Message{ID: msg.TGMsgIDs[len(msg.TGMsgIDs)-1], Chat: &tele.Chat{ID: chatID}}
 		// Attachment path: plain-text caption with status at body end, truncated to 1024. Unchanged.
 		caption := fmt.Sprintf("📤 From: %s\n📥 To: %s\n🕐 %s\n🔖 %s\n━━━━━━━━━━\nSubject: %s\n━━━━━━━━━━\n%s\n━━━━━━━━━━\n%s",
 			msg.From, msg.To, msg.Timestamp.Format(time.RFC3339), msg.ID, msg.Subject, msg.Text, status)
@@ -526,23 +626,23 @@ func editTGReadReceipt(bot *tele.Bot, msg mailboxMessage, chatID int64) {
 		bot.EditCaption(editMsg, caption)
 		return
 	}
-	ts := msg.Timestamp.Format(time.RFC3339)
-	if msg.Rich {
-		chunks := buildMailboxChunks("", msg.From, msg.To, ts, msg.ID, msg.Subject, msg.Text, status)
-		legacyChunks := buildMailboxChunksLegacy("", msg.From, msg.To, ts, msg.ID, msg.Subject, msg.Text, status)
-		lastChunk := chunks[len(chunks)-1]
-		lastLegacy := legacyChunks[len(legacyChunks)-1]
-		if _, err := helpers.RetryEditRich(bot, editMsg, lastChunk, helpers.RichSendOpts{
-			SkipEntityDetection: false,
-			LegacyHTML:          lastLegacy,
-		}); err != nil {
-			logger.Error(fmt.Sprintf("editTGReadReceipt(rich) failed: msg_id=%d err=%v", lastMsgID, err))
-		}
+	page := msg.ReadPage
+	if page == nil || page.MessageID <= 0 || page.ChatID == 0 || page.HTMLPrefix == "" {
 		return
 	}
-	chunks := buildMailboxChunksLegacy("", msg.From, msg.To, ts, msg.ID, msg.Subject, msg.Text, status)
-	if _, err := helpers.RetryEdit(bot, editMsg, chunks[len(chunks)-1], tele.ModeHTML); err != nil {
-		logger.Error(fmt.Sprintf("editTGReadReceipt failed: msg_id=%d err=%v", lastMsgID, err))
+	editMsg := &tele.Message{ID: page.MessageID, Chat: &tele.Chat{ID: page.ChatID}}
+	html := page.HTMLPrefix + status
+	var err error
+	if page.Legacy {
+		err = helpers.CheckLegacyPageHTML(html)
+		if err == nil {
+			_, err = helpers.RetryEdit(bot, editMsg, html, tele.ModeHTML)
+		}
+	} else {
+		_, err = helpers.RetryEditFinalizedRich(bot, editMsg, html, helpers.RichSendOpts{})
+	}
+	if err != nil {
+		logger.Error(fmt.Sprintf("editTGReadReceipt failed: msg_id=%d err=%v", page.MessageID, err))
 	}
 }
 
@@ -587,18 +687,20 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 		}
 		msgID := mailbox.send(bot, from, to, subject, text, fileData, fileName)
 		logger.Info(fmt.Sprintf("Mailbox send: from=%s to=%s subject=%s text=%s", from, to, subject, text))
+		notification := mailboxSource{mailboxMessage: mailboxMessage{
+			ID: msgID, From: from, To: to, Subject: subject, Text: text, Timestamp: time.Now(),
+		}}
 		// Send TG notification to target agent's chat
 		targetInfo := bs.SessionState.FindByName(to)
 		if targetInfo != nil {
 			chat, _, topicID := helpers.ResolveChat(bs.SessionState, targetInfo.TmuxTarget)
 			if chat != nil {
-				timestampStr := time.Now().Format(time.RFC3339)
-				chunks := buildMailboxChunks("📥 Mail Received", from, to, timestampStr, msgID, subject, text, "")
-				legacyChunks := buildMailboxChunksLegacy("📥 Mail Received", from, to, timestampStr, msgID, subject, text, "")
-				if _, err := sendMailboxChunks(bot, chat, chunks, legacyChunks, topicID); err != nil {
+				notification.firstLine = "📥 Mail Received"
+				ids, _, err := sendMailboxChunks(bot, chat, notification, topicID)
+				if err != nil {
 					logger.Error(fmt.Sprintf("Mailbox receiver notify failed: to=%s id=%s err=%v", to, msgID, err))
 				}
-				logger.Info(fmt.Sprintf("Mailbox receiver notify: to=%s id=%s chunks=%d", to, msgID, len(chunks)))
+				logger.Info(fmt.Sprintf("Mailbox receiver notify: to=%s id=%s chunks=%d", to, msgID, len(ids)))
 			}
 		}
 		// Notify sender's chat
@@ -606,13 +708,12 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 		if fromInfo != nil {
 			fromChat, _, fromTopicID := helpers.ResolveChat(bs.SessionState, fromInfo.TmuxTarget)
 			if fromChat != nil {
-				timestampStr := time.Now().Format(time.RFC3339)
-				chunks := buildMailboxChunks("📤 Mail Sent", from, to, timestampStr, msgID, subject, text, "")
-				legacyChunks := buildMailboxChunksLegacy("📤 Mail Sent", from, to, timestampStr, msgID, subject, text, "")
-				if _, err := sendMailboxChunks(bot, fromChat, chunks, legacyChunks, fromTopicID); err != nil {
+				notification.firstLine = "📤 Mail Sent"
+				ids, _, err := sendMailboxChunks(bot, fromChat, notification, fromTopicID)
+				if err != nil {
 					logger.Error(fmt.Sprintf("Mailbox sender notify failed: from=%s id=%s err=%v", from, msgID, err))
 				}
-				logger.Info(fmt.Sprintf("Mailbox sender notify: from=%s id=%s chunks=%d", from, msgID, len(chunks)))
+				logger.Info(fmt.Sprintf("Mailbox sender notify: from=%s id=%s chunks=%d", from, msgID, len(ids)))
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -633,10 +734,8 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 		case msgs := <-ch:
 			// Edit TG messages with read receipts
 			mailboxRoutes, _ := config.LoadRoutes()
-			if mailboxRoutes.MailboxChatID != 0 {
-				for _, msg := range msgs {
-					editTGReadReceipt(bot, msg, mailboxRoutes.MailboxChatID)
-				}
+			for _, msg := range msgs {
+				editTGReadReceipt(bot, msg, mailboxRoutes.MailboxChatID)
 			}
 			// Move messages from unread to read
 			mailbox.receiveAll(name)

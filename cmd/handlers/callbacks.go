@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,46 +61,211 @@ func ParseMergeItems(text string) []string {
 	return items
 }
 
-// CollapseEntry collapses a collapsible PageEntry; returns the text to display: the stored collapsed text of a pane capture (CollapsedText, its last lines), else the header first line.
-func CollapseEntry(entry *stores.PageEntry) string {
-	entry.Collapsed = true
-	if entry.CollapsedText != "" {
-		return entry.CollapsedText
-	}
-	return strings.SplitN(entry.Header, "\n", 2)[0]
-}
+var (
+	ErrPageExpired    = errors.New("page expired")
+	ErrPageOutOfRange = errors.New("page out of range")
+)
 
-// collapsibleBody returns the display text for one chunk of a collapsible capture/@forward entry.
-// A pane-capture rich entry (CaptureHeader) is rendered WITHOUT a <pre> block — its chunks are already
-// HTML-escaped at send time, so they display as rich text. An @forward rich entry wraps its raw chunk
-// in an escaped <pre> block. A legacy (RawMode) entry shows the chunk as plain text. The header is
-// stored already-safe for the entry's format.
-func collapsibleBody(entry *stores.PageEntry, chunk string) string {
-	if entry.Rich {
-		if entry.Header == CaptureHeader {
-			return entry.Header + chunk
+// buildPageView renders the selected page in both formats using the same boundaries.
+func buildPageView(entry *stores.PageEntry) (rich, legacy string, markup *tele.ReplyMarkup) {
+	page, total := entry.CurrentPage, len(entry.Chunks)
+	if entry.Header != "" {
+		var text string
+		if entry.Collapsed {
+			text = entry.CollapsedText
+			if text == "" {
+				text, _, _ = strings.Cut(entry.Header, "\n")
+			}
+		} else {
+			text = helpers.CollapsiblePageHTML(entry, entry.Chunks[page-1])
 		}
-		return entry.Header + helpers.WrapRichPre(chunk)
+		return text, text, helpers.CollapsiblePageMarkup(entry)
 	}
-	return entry.Header + chunk
+	if entry.IsPermissionPage() {
+		text, markup := helpers.PermissionPageView(entry)
+		return text, text, markup
+	}
+	if entry.PermRows != nil {
+		text := entry.Chunks[page-1] + fmt.Sprintf("\n\n📄 %d/%d", page, total)
+		return text, text, helpers.BuildPageKeyboardWithExtra(page, total, entry.PermRows)
+	}
+	nd := notify.NotificationData{
+		Event: entry.Event, Project: entry.Project, CWD: entry.CWD,
+		Body: entry.Chunks[page-1], TmuxTarget: entry.TmuxTarget, ToolName: entry.ToolName,
+		CLICommand: entry.CLICommand, AgentName: entry.AgentName, Backend: entry.Backend,
+		ContextUsedPct: -1, Page: page, TotalPages: total,
+		CronJobID: entry.CronJobID, CronName: entry.CronName, CronNoHeader: entry.CronNoHeader,
+		SendFrom: entry.SendFrom, SendNoHeader: entry.SendNoHeader, DeliveryStatus: entry.DeliveryStatus,
+	}
+	if entry.ContextWindowSize > 0 {
+		nd.ContextUsedPct = entry.ContextUsedPct
+		nd.ContextUsedTokens = entry.ContextUsedTokens
+		nd.ContextWindowSize = entry.ContextWindowSize
+	}
+	rich = notify.BuildNotificationText(nd)
+	legacy = rich
+	if len(entry.LegacyChunks) == total {
+		nd.Body = entry.LegacyChunks[page-1]
+		legacy = notify.BuildNotificationText(nd)
+	}
+	if entry.Event == "Cron" || entry.Event == "SessionSend" {
+		rich = helpers.InsertRichHr(rich)
+	}
+	return rich, legacy, helpers.BuildPageKeyboardWithExtra(page, total, entry.PermRows)
 }
 
-// ExpandEntry expands a collapsible PageEntry to its last-viewed page (CurrentPage, bounds-checked);
-// returns the text to display and the page number used.
-func ExpandEntry(entry *stores.PageEntry) (string, int) {
-	entry.Collapsed = false
-	page := entry.CurrentPage
+// repageLegacy preserves the selected raw position while replacing the page boundaries.
+func repageLegacy(entry *stores.PageEntry) error {
+	page, total := entry.CurrentPage, len(entry.Chunks)
+	source := entry.Source
+	var err error
+	if entry.Header == CaptureHeader {
+		err = rebuildCapturePages(entry, helpers.PageLegacy, 0)
+	} else {
+		err = helpers.BuildCollapsiblePages(entry, helpers.PageLegacy, 0)
+	}
+	if err != nil {
+		return err
+	}
+	switch {
+	case page == total && (page > 1 || entry.Header == CaptureHeader):
+		entry.CurrentPage = len(entry.Chunks)
+	case page == 1:
+		entry.CurrentPage = 1
+	default:
+		start := source.Ends[page-2]
+		entry.CurrentPage = sort.Search(len(entry.Source.Ends), func(i int) bool {
+			return entry.Source.Ends[i] > start
+		}) + 1
+	}
+	return nil
+}
+
+// PreviewPage renders the requested page or collapse view without editing the message or its cache.
+func PreviewPage(entry *stores.PageEntry, page int, collapsed bool) (string, *tele.ReplyMarkup, int, int, error) {
 	if page < 1 || page > len(entry.Chunks) {
-		page = 1
+		return "", nil, 0, 0, ErrPageOutOfRange
 	}
-	return collapsibleBody(entry, entry.Chunks[page-1]), page
+	next := *entry
+	next.CurrentPage, next.Collapsed = page, collapsed
+	if next.Source != nil && next.Header == "" && !next.IsPermissionPage() {
+		if !next.Rich {
+			text, markup, err := helpers.LegacyNotificationPageView(&next)
+			return text, markup, next.CurrentPage, len(next.Chunks), err
+		}
+		text, markup, err := helpers.NotificationPageView(&next, helpers.PageRich)
+		return text, markup, next.CurrentPage, len(next.Chunks), err
+	}
+	text, legacy, markup := buildPageView(&next)
+	if next.RawMode || next.Rich {
+		return text, markup, page, len(next.Chunks), nil
+	}
+	var err error
+	if next.IsPermissionPage() {
+		text, markup, err = helpers.LegacyPermissionPageView(&next)
+	} else {
+		text, markup, err = legacyPageView(&next, legacy, markup)
+	}
+	if err != nil {
+		return "", nil, 0, 0, err
+	}
+	return text, markup, next.CurrentPage, len(next.Chunks), nil
 }
 
-// NavigateEntry records page navigation on a collapsible PageEntry (sets CurrentPage)
-// and returns the text to display for that page. Caller must validate pageNum range first.
-func NavigateEntry(entry *stores.PageEntry, pageNum int) string {
-	entry.CurrentPage = pageNum
-	return collapsibleBody(entry, entry.Chunks[pageNum-1])
+func legacyPageView(entry *stores.PageEntry, text string, markup *tele.ReplyMarkup) (string, *tele.ReplyMarkup, error) {
+	err := helpers.CheckLegacyPageHTML(text)
+	if err == nil || entry.Source == nil {
+		return text, markup, err
+	}
+	if err := repageLegacy(entry); err != nil {
+		return "", nil, err
+	}
+	_, text, markup = buildPageView(entry)
+	return text, markup, nil
+}
+
+// EditPage sends a page turn from Telegram or the HTTP callback.
+func EditPage(bs *types.BotState, msg *tele.Message, entry *stores.PageEntry, page int) error {
+	if msg == nil || msg.Chat == nil || msg.Chat.ID != entry.ChatID {
+		return ErrPageExpired
+	}
+	if page < 1 || page > len(entry.Chunks) {
+		return ErrPageOutOfRange
+	}
+	if entry.IsPermissionPage() {
+		if !entry.MatchesPermissionPage(msg.Chat.ID, msg.ThreadID, entry.SessionID) {
+			return ErrPageExpired
+		}
+		return helpers.NavigatePermissionPage(bs, msg.ID, entry, page)
+	}
+	return editPageQueued(bs, msg, entry, page, false)
+}
+
+func editPageQueued(bs *types.BotState, msg *tele.Message, entry *stores.PageEntry, page int, collapsed bool) error {
+	key := entry.SessionID
+	if key == "" {
+		key = fmt.Sprintf("page-chat:%d", entry.ChatID)
+	}
+	return bs.MessageQueue.Dispatch(key, "msg:page", func() error {
+		current, ok := bs.Pages.Get(msg.Chat.ID, msg.ID)
+		if !ok || current.IsPermissionPage() || current.SessionID != entry.SessionID || current.TopicID != entry.TopicID {
+			return ErrPageExpired
+		}
+		next := *current
+		if page == 0 {
+			if current.Header == "" {
+				return ErrPageExpired
+			}
+			page = current.CurrentPage
+			if page < 1 || page > len(current.Chunks) {
+				page = 1
+			}
+		}
+		if page < 1 || page > len(current.Chunks) {
+			return ErrPageOutOfRange
+		}
+		next.CurrentPage, next.Collapsed = page, collapsed
+		if err := deliverPageEdit(bs.Bot, msg, &next); err != nil {
+			return err
+		}
+		bs.Pages.Replace(msg.Chat.ID, msg.ID, current, &next)
+		return nil
+	})
+}
+
+func deliverPageEdit(bot *tele.Bot, msg tele.Editable, entry *stores.PageEntry) error {
+	if entry.Source != nil && entry.Header == "" {
+		_, err := helpers.EditNotificationPage(bot, msg, entry, false)
+		return err
+	}
+	rich, legacy, markup := buildPageView(entry)
+	if entry.RawMode {
+		_, err := helpers.RetryEdit(bot, msg, rich, markup)
+		return err
+	}
+	if entry.Rich {
+		var delivery helpers.RichDelivery
+		_, err := helpers.RetryEditRich(bot, msg, rich, helpers.RichSendOpts{
+			Markup: markup, SkipEntityDetection: entry.PermRows != nil || entry.Header != "",
+			LegacyHTML: legacy, Delivery: &delivery,
+		})
+		if err == nil {
+			entry.Rich = !delivery.Legacy
+			return nil
+		}
+		if !errors.Is(err, helpers.ErrLegacyPageLimit) {
+			return err
+		}
+	}
+	legacy, markup, err := legacyPageView(entry, legacy, markup)
+	if err != nil {
+		return err
+	}
+	if _, err := helpers.RetryEdit(bot, msg, legacy, markup, tele.ModeHTML); err != nil {
+		return err
+	}
+	entry.Rich = false
+	return nil
 }
 
 // askMarkupLabels flattens an inline keyboard's button labels (row-major). Used to inspect the ✅
@@ -114,20 +280,18 @@ func askMarkupLabels(m *tele.ReplyMarkup) []string {
 	return labels
 }
 
-// ToggleAskAndReedit toggles a multiSelect AskUserQuestion option in the store, rebuilds the inline
-// markup (with a ✅ on selected options), and re-edits the message via the format-aware freeze helper.
-// Fix 15: a rich AskUserQuestion has an empty .Text, so a plain RetryEdit with empty text fails to
-// update the buttons — RetryFreezeEditAuto uses the stored MsgText/Rich instead. Returns the resulting
-// button labels (nil only when the store toggle itself failed, i.e. the entry expired) and the re-edit
-// error (nil on success). Shared by the "tool" callback and the /test/callback endpoint so tests
-// exercise the exact production re-edit path.
+// ToggleAskAndReedit toggles an option and updates only the delivered action card's keyboard.
+// It returns the displayed labels and any error from editing the keyboard.
 func ToggleAskAndReedit(bs *types.BotState, editMsg tele.Editable, snap stores.EntrySnapshot, qIdx, optIdx int) ([]string, error) {
+	if qIdx < 0 || qIdx >= len(snap.Questions) || optIdx < 0 || optIdx >= len(snap.Questions[qIdx].OptionLabels) {
+		return nil, errors.New("invalid question option")
+	}
 	questions, err := bs.PendingWait.ToggleQuestionOption(snap.UUID, qIdx, optIdx)
 	if err != nil {
 		return nil, err
 	}
-	newMarkup := helpers.RebuildAskMarkup(questions)
-	_, editErr := helpers.RetryFreezeEditAuto(bs.Bot, editMsg, snap.Rich, snap.MsgText, newMarkup)
+	newMarkup := helpers.RebuildAskMarkup(questions, snap.MsgText)
+	_, editErr := helpers.RetryEdit(bs.Bot, editMsg, newMarkup)
 	return askMarkupLabels(newMarkup), editErr
 }
 
@@ -162,135 +326,30 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		if !ok {
 			return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
 		}
-		if pageNum < 1 || pageNum > len(entry.Chunks) {
-			return c.Respond()
-		}
-		if entry.IsPermissionPage() {
-			if !entry.MatchesPermissionPage(msg.Chat.ID, msg.ThreadID, entry.SessionID) {
-				return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
-			}
-			if err := helpers.NavigatePermissionPage(bs, msg.ID, entry, pageNum); err != nil {
-				if errors.Is(err, helpers.ErrPermissionPageExpired) {
-					return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
-				}
-				logger.Debug(fmt.Sprintf("edit page error: %v", err))
-			}
-			return c.Respond()
-		}
-		logger.Info(fmt.Sprintf("p callback: page=%d msgID=%d hasHeader=%v", pageNum, c.Message().ID, entry.Header != ""))
-		var text, legacyText string
-		var kb *tele.ReplyMarkup
-		if entry.Header != "" {
-			// @ forward message or pane capture: show header + chunk with collapse button
-			text = NavigateEntry(entry, pageNum)
-			kb = helpers.BuildPageKeyboardWithExtra(pageNum, len(entry.Chunks), []tele.Row{CaptureExtraRow(entry.Header == CaptureHeader, true)})
-		} else if entry.PermRows != nil {
-			text = entry.Chunks[pageNum-1] + fmt.Sprintf("\n\n📄 %d/%d", pageNum, len(entry.Chunks))
-			kb = helpers.BuildPageKeyboardWithExtra(pageNum, len(entry.Chunks), entry.PermRows)
-		} else {
-			// S12b: Chunks/LegacyChunks are BODY chunks — re-wrap via BuildNotificationText. The rich
-			// payload gets the <hr/> boundary for Cron/SessionSend; the legacy payload never does.
-			nd := notify.NotificationData{
-				Event:          entry.Event,
-				Project:        entry.Project,
-				CWD:            entry.CWD,
-				Body:           entry.Chunks[pageNum-1],
-				TmuxTarget:     entry.TmuxTarget,
-				ToolName:       entry.ToolName,
-				CLICommand:     entry.CLICommand,
-				AgentName:      entry.AgentName,
-				Backend:        entry.Backend,
-				ContextUsedPct: -1,
-				Page:           pageNum,
-				TotalPages:     len(entry.Chunks),
-				CronJobID:      entry.CronJobID,
-				CronName:       entry.CronName,
-				CronNoHeader:   entry.CronNoHeader,
-				SendFrom:       entry.SendFrom,
-				SendNoHeader:   entry.SendNoHeader,
-				DeliveryStatus: entry.DeliveryStatus,
-			}
-			if entry.ContextWindowSize > 0 {
-				nd.ContextUsedPct = entry.ContextUsedPct
-				nd.ContextUsedTokens = entry.ContextUsedTokens
-				nd.ContextWindowSize = entry.ContextWindowSize
-			}
-			text = notify.BuildNotificationText(nd)
-			if len(entry.LegacyChunks) == len(entry.Chunks) {
-				nd.Body = entry.LegacyChunks[pageNum-1]
-				legacyText = notify.BuildNotificationText(nd)
-			}
-			if entry.Event == "Cron" || entry.Event == "SessionSend" {
-				text = helpers.InsertRichHr(text)
-			}
-			kb = helpers.BuildPageKeyboardWithExtra(pageNum, len(entry.Chunks), entry.PermRows)
-		}
-		if legacyText == "" {
-			legacyText = text
-		}
-		if entry.RawMode {
-			_, err = helpers.RetryEdit(bot, c.Message(), text, kb)
-		} else if entry.Rich {
-			// G1 mixed-era: a rich-sent message is re-rendered rich. Permission/capture/forward
-			// content is code/raw → skip entity detection; standard notifications are prose (C3).
-			_, err = helpers.RetryEditRich(bot, c.Message(), text, helpers.RichSendOpts{
-				Markup:              kb,
-				SkipEntityDetection: entry.PermRows != nil || entry.Header != "",
-				LegacyHTML:          legacyText,
-			})
-		} else {
-			_, err = helpers.RetryEdit(bot, c.Message(), text, kb, tele.ModeHTML)
-		}
-		if err != nil {
+		err = EditPage(bs, msg, entry, pageNum)
+		switch {
+		case errors.Is(err, ErrPageExpired), errors.Is(err, helpers.ErrPermissionPageExpired):
+			return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
+		case err != nil && !errors.Is(err, ErrPageOutOfRange):
 			logger.Debug(fmt.Sprintf("edit page error: %v", err))
 		}
 		return c.Respond()
 	})
 
-	// "ce" callback: collapse/expand collapsible messages (@ forward, pane capture, etc.)
+	// "ce" callback: collapse or expand a capture or forward.
 	bot.Handle(&tele.Btn{Unique: "ce"}, func(c tele.Context) error {
 		msg := c.Message()
 		if msg == nil || msg.Chat == nil {
 			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 		}
 		entry, ok := bs.Pages.Get(msg.Chat.ID, msg.ID)
-		logger.Info(fmt.Sprintf("ce callback: data=%s msgID=%d hasEntry=%v", c.Data(), msg.ID, entry != nil))
-		if !ok || entry.IsPermissionPage() {
+		if !ok || entry.IsPermissionPage() || entry.Header == "" {
 			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 		}
-		var text string
-		var kb *tele.ReplyMarkup
-		if c.Data() == "c" {
-			// Collapse: a pane capture shows its last lines (CollapsedText), any other entry the first line of the header (the link line)
-			text = CollapseEntry(entry)
-			kb = &tele.ReplyMarkup{}
-			kb.Inline(CaptureExtraRow(entry.Header == CaptureHeader, false))
-		} else {
-			var page int
-			text, page = ExpandEntry(entry)
-			extraRow := CaptureExtraRow(entry.Header == CaptureHeader, true)
-			if len(entry.Chunks) > 1 {
-				kb = helpers.BuildPageKeyboardWithExtra(page, len(entry.Chunks), []tele.Row{extraRow})
-			} else {
-				kb = &tele.ReplyMarkup{}
-				kb.Inline(extraRow)
-			}
+		err := editPageQueued(bs, msg, entry, 0, c.Data() == "c")
+		if errors.Is(err, ErrPageExpired) {
+			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 		}
-		var err error
-		if entry.Rich {
-			// Rich collapsible (capture/@forward): edit via editMessageText rich_message; the raw
-			// pane/forward content is code-like → skip entity detection (C3).
-			_, err = helpers.RetryEditRich(bot, c.Message(), text, helpers.RichSendOpts{
-				Markup:              kb,
-				SkipEntityDetection: entry.Header != "",
-				LegacyHTML:          text,
-			})
-		} else if entry.RawMode {
-			_, err = helpers.RetryEdit(bot, c.Message(), text, kb)
-		} else {
-			_, err = helpers.RetryEdit(bot, c.Message(), text, kb, tele.ModeHTML)
-		}
-		logger.Info(fmt.Sprintf("ce edit: collapsed=%v err=%v", entry.Collapsed, err))
 		if err != nil {
 			logger.Debug(fmt.Sprintf("ce edit error: %v", err))
 		}
@@ -356,13 +415,12 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		toolName := parts[0]
 		switch toolName {
 		case "AskUserQuestion":
-			// Use FindByMsgIDSnapshot — safe because msgID comes from real TG callback
-			snap, ok := bs.PendingWait.FindByMsgIDSnapshot(c.Message().ID)
-			if !ok {
+			msg := c.Message()
+			if msg == nil || msg.Chat == nil {
 				return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 			}
-			// Only handle AskUserQuestion entries here
-			if snap.ToolName != "AskUserQuestion" {
+			snap, ok := bs.PendingWait.FindByMessageSnapshot(msg.ID, msg.Chat.ID, msg.ThreadID)
+			if !ok || snap.ToolName != "AskUserQuestion" {
 				return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 			}
 			// Check session alive before processing tool response
@@ -373,10 +431,10 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				return c.Respond(&tele.CallbackResponse{Text: "Already answered"})
 			}
 			if parts[1] == "cancel" {
-				doCancelAsk(bs, c.Message().ID)
+				helpers.DoCancelAsk(bot, bs.PendingWait, bs.PendingMsgStore, snap)
 				return c.Respond(&tele.CallbackResponse{Text: "❌ Cancelled"})
 			} else if parts[1] == "chat" {
-				if err := doChatAsk(bs, c.Message().ID); err != nil {
+				if err := helpers.DoChatAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap); err != nil {
 					return c.Respond(&tele.CallbackResponse{Text: "❌ " + err.Error()})
 				}
 				return c.Respond(&tele.CallbackResponse{Text: "Chat mode"})
@@ -386,16 +444,20 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				if !hasQ {
 					return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 				}
-				if err := doRespondAsk(bs, c.Message().ID, helpers.BuildAnswers(questions), ""); err != nil {
+				snap.Questions = questions
+				if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap, helpers.BuildAnswers(questions), ""); err != nil {
 					return c.Respond(&tele.CallbackResponse{Text: "❌ " + err.Error()})
 				}
 				return c.Respond(&tele.CallbackResponse{Text: "✅ Submitted"})
 			} else {
-				split := strings.SplitN(parts[1], ":", 2)
-				qIdx, _ := strconv.Atoi(split[0])
-				optIdx, _ := strconv.Atoi(split[1])
-				if qIdx >= len(snap.Questions) {
+				question, option, found := strings.Cut(parts[1], ":")
+				qIdx, qErr := strconv.Atoi(question)
+				optIdx, optErr := strconv.Atoi(option)
+				if !found || qErr != nil || qIdx < 0 || qIdx >= len(snap.Questions) {
 					return c.Respond(&tele.CallbackResponse{Text: "Invalid question"})
+				}
+				if optErr != nil || optIdx < 0 || optIdx >= len(snap.Questions[qIdx].OptionLabels) {
+					return c.Respond(&tele.CallbackResponse{Text: "Invalid option"})
 				}
 				if snap.Questions[qIdx].MultiSelect {
 					// Toggle option + rich-aware re-edit (Fix 15). Shared with /test/callback via
@@ -403,7 +465,7 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 					logger.Info(fmt.Sprintf("AskUserQuestion multiSelect toggle: msg_id=%d q=%d opt=%d label=%s", c.Message().ID, qIdx, optIdx, snap.Questions[qIdx].OptionLabels[optIdx]))
 					// labels==nil only when the store toggle failed (entry expired); a transient re-edit error
 					// is non-fatal (matches the pre-refactor behavior of ignoring the edit error).
-					if labels, _ := ToggleAskAndReedit(bs, c.Message(), snap, qIdx, optIdx); labels == nil {
+					if labels, _ := ToggleAskAndReedit(bs, msg, snap, qIdx, optIdx); labels == nil {
 						return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 					}
 					return c.Respond(&tele.CallbackResponse{Text: "Toggled"})
@@ -413,24 +475,16 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 					if err != nil {
 						return c.Respond(&tele.CallbackResponse{Text: "Expired"})
 					}
-					hasSubmit := len(questions) > 1
-					for _, q := range questions {
-						if q.MultiSelect {
-							hasSubmit = true
-						}
-					}
-					if !hasSubmit {
-						if err := doRespondAsk(bs, c.Message().ID, helpers.BuildAnswers(questions), ""); err != nil {
+					if len(questions) == 1 {
+						snap.Questions = questions
+						if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap, helpers.BuildAnswers(questions), ""); err != nil {
 							return c.Respond(&tele.CallbackResponse{Text: "❌ " + err.Error()})
 						}
 						return c.Respond(&tele.CallbackResponse{Text: "✅ Selected"})
 					}
 					logger.Info(fmt.Sprintf("AskUserQuestion option selected: msg_id=%d q=%d opt=%d label=%s", c.Message().ID, qIdx, optIdx, snap.Questions[qIdx].OptionLabels[optIdx]))
-					newMarkup := helpers.RebuildAskMarkup(questions)
-					// Fix 15: the AskUserQuestion message may have been sent rich, in which case c.Message().Text
-					// is empty and a plain RetryEdit with empty text fails to update the button markup (the ✅
-					// never appears). Re-edit via the format-aware freeze helper using the stored MsgText/Rich.
-					helpers.RetryFreezeEditAuto(bot, c.Message(), snap.Rich, snap.MsgText, newMarkup)
+					newMarkup := helpers.RebuildAskMarkup(questions, snap.MsgText)
+					helpers.RetryEdit(bot, msg, newMarkup)
 					return c.Respond(&tele.CallbackResponse{Text: "Selected"})
 				}
 			}

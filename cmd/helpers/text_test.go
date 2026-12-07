@@ -190,7 +190,7 @@ func TestSplitBodyBlockCountTable(t *testing.T) {
 // 600 <li> items under 32768 chars → splits by block count.
 func TestSplitBodyBlockCountList(t *testing.T) {
 	// Each item: "<li>item NNN</li>" ~16 chars; 600*16 = ~9600 < 32768
-	// But <ul>+<li> blocks: <ul>=1, 600*<li>=600, total 601 > 500.
+	// The generic splitter counts explicit <ul> and <li> tags, for 601 blocks.
 	var sb strings.Builder
 	sb.WriteString("<ul>")
 	for i := 0; i < 600; i++ {
@@ -214,27 +214,30 @@ func TestSplitBodyBlockCountList(t *testing.T) {
 			len(chunks), runeLen, blockCount)
 	}
 	for i, c := range chunks {
-		cb := countBlocks(c)
+		cb := countHTMLBlocks(c, false)
 		if cb > richBlockLimit {
 			t.Errorf("chunk %d still has %d blocks > limit %d", i, cb, richBlockLimit)
 		}
 	}
 }
 
-// TestCountBlocksBasic verifies countBlocks counts block-level opening tags correctly.
+// TestCountBlocksBasic verifies the block structure of the final rich HTML.
 func TestCountBlocksBasic(t *testing.T) {
 	cases := []struct {
 		html string
 		want int
 	}{
-		{"<li>item</li>", 1},
-		{"<tr><td>x</td></tr>", 1},           // only <tr> is a block tag, not <td>
-		{"<ul><li>a</li><li>b</li></ul>", 3}, // <ul> + 2 <li>
-		{"<blockquote>q</blockquote>", 1},
+		{"<li>item</li>", 2},
+		{"<tr><td>x</td></tr>", 1},           // table cell text is inline
+		{"<ul><li>a</li><li>b</li></ul>", 5}, // list, two items, two paragraphs
+		{"<blockquote>q</blockquote>", 2},
 		{"<details><summary>s</summary></details>", 1}, // only <details> is a block tag
+		{"before<details><summary>s</summary>a<br>b</details>after", 4},
+		{"<p>before<!-- <hr> --><a href=\"a><hr>b\">after</a></p>", 1},
+		{"<hr/><tg-math-block>a\nb</tg-math-block><hr>", 3},
 		{"<pre>code</pre>", 1},
-		{"no tags here", 0},
-		{"<b>bold</b>", 0}, // inline tag, not counted
+		{"no tags here", 1},
+		{"<b>bold</b>", 1}, // inline text is grouped into a paragraph
 	}
 	for _, c := range cases {
 		got := countBlocks(c.html)

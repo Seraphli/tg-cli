@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
@@ -21,22 +23,18 @@ import (
 var ErrInjectNotConfirmed = fmt.Errorf("inject not confirmed")
 
 // DoRespondAsk responds to AskUserQuestion: resolve via ResolveIfUnresolved + EditOrDefer.
-// Uses FindByMsgIDSnapshot (TG-button path — safe because msgID is real Telegram callback ID).
+// Uses the snapshot of the resolved action card.
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
 func DoRespondAsk(
 	bot *tele.Bot,
 	pendingWait *stores.PendingWaitStore,
 	reactionTracker *stores.ReactionTrackerStore,
 	pendingMsgStore *stores.PendingMsgStore,
-	msgID int,
+	snap stores.EntrySnapshot,
 	answers map[string]string,
 	frozenLabel string,
 ) error {
-	snap, ok := pendingWait.FindByMsgIDSnapshot(msgID)
-	if !ok {
-		return fmt.Errorf("pending entry not found")
-	}
-	uuid := snap.UUID
+	uuid, msgID := snap.UUID, snap.MsgID
 	waitEntry, wok := pendingWait.Get(uuid)
 	if !wok {
 		cleanupAskState(bot, pendingWait, msgID, uuid, "wait entry missing")
@@ -45,10 +43,8 @@ func DoRespondAsk(
 	ccOutput := BuildAskCCOutput(waitEntry.Payload, answers)
 	// Pre-build frozen markup before CAS using snap.Questions
 	var frozenMarkup *tele.ReplyMarkup
-	var msgText string
 	if len(snap.Questions) > 0 {
-		frozenMarkup = BuildFrozenMarkup(snap.Questions, frozenLabel)
-		msgText = snap.MsgText
+		frozenMarkup = BuildFrozenMarkup(snap.Questions, frozenLabel, snap.MsgText)
 		reactionTracker.RecordPending(bot, snap.TmuxTarget, snap.ChatID, msgID)
 	}
 	won, _, _ := pendingWait.ResolveIfUnresolved(uuid, stores.WaitEvent{
@@ -61,10 +57,9 @@ func DoRespondAsk(
 	if frozenMarkup != nil && pendingMsgStore != nil {
 		capturedMarkup := frozenMarkup
 		capturedLabel := frozenLabel
-		capturedRich := snap.Rich
-		pendingMsgStore.EditOrDefer(uuid, func(eID int, chatID int64, editMsgText string, topicID int) {
+		pendingMsgStore.EditOrDefer(uuid, func(eID int, chatID int64, _ string, _ int) {
 			editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: chatID}}
-			_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+			_, err := RetryEdit(bot, editMsg, capturedMarkup)
 			if err != nil {
 				logger.Error(fmt.Sprintf("DoRespondAsk: EDIT failed msg_id=%d label=%s err=%v", eID, capturedLabel, err))
 			} else {
@@ -74,46 +69,41 @@ func DoRespondAsk(
 	} else if frozenMarkup != nil {
 		// Fallback: direct edit using snap coordinates
 		editMsg := &tele.Message{ID: snap.MsgID, Chat: &tele.Chat{ID: snap.ChatID}}
-		RetryFreezeEditAuto(bot, editMsg, snap.Rich, msgText, frozenMarkup)
+		RetryEdit(bot, editMsg, frozenMarkup)
 	}
 	logger.Info(fmt.Sprintf("AskUserQuestion responded: msg_id=%d uuid=%s answers=%v", msgID, uuid, answers))
 	return nil
 }
 
 // DoCancelAsk cancels an AskUserQuestion: ResolveIfUnresolved + ESC + EditOrDefer.
-// Uses FindByMsgIDSnapshot (TG-button path — safe because msgID is real Telegram callback ID).
+// Uses the snapshot of the resolved action card.
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
 func DoCancelAsk(
 	bot *tele.Bot,
 	pendingWait *stores.PendingWaitStore,
 	pendingMsgStore *stores.PendingMsgStore,
-	extractTarget func(string) (*injector.TmuxTarget, error),
-	msgID int,
+	snap stores.EntrySnapshot,
 ) string {
-	snap, ok := pendingWait.FindByMsgIDSnapshot(msgID)
-	if !ok {
-		return ""
-	}
-	uuid := snap.UUID
+	uuid, msgID := snap.UUID, snap.MsgID
 	// Pre-build frozen markup before CAS using snap.Questions
 	var frozenMarkup *tele.ReplyMarkup
-	var msgText string
 	if len(snap.Questions) > 0 {
-		frozenMarkup = BuildFrozenMarkup(snap.Questions, "❌ Cancelled")
-		msgText = snap.MsgText
-		targetPtr, err := extractTarget(snap.MsgText)
-		if err == nil && targetPtr != nil {
-			injector.SendKeys(*targetPtr, "Escape")
+		frozenMarkup = BuildFrozenMarkup(snap.Questions, "❌ Cancelled", snap.MsgText)
+		if snap.TmuxTarget != "" {
+			if target, err := injector.ParseTarget(snap.TmuxTarget); err == nil {
+				injector.SendKeys(target, "Escape")
+			}
+		} else if target, err := ExtractTmuxTargetFromText(snap.MsgText); err == nil {
+			injector.SendKeys(*target, "Escape")
 		}
 	}
 	won, _, _ := pendingWait.ResolveIfUnresolved(uuid, stores.WaitEvent{Type: "cancel"})
 	if won && frozenMarkup != nil {
 		if pendingMsgStore != nil {
 			capturedMarkup := frozenMarkup
-			capturedRich := snap.Rich
-			pendingMsgStore.EditOrDefer(uuid, func(eID int, eChatID int64, editMsgText string, topicID int) {
+			pendingMsgStore.EditOrDefer(uuid, func(eID int, eChatID int64, _ string, _ int) {
 				editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-				_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+				_, err := RetryEdit(bot, editMsg, capturedMarkup)
 				if err != nil {
 					logger.Error(fmt.Sprintf("DoCancelAsk: EDIT failed msg_id=%d err=%v", eID, err))
 				} else {
@@ -122,7 +112,7 @@ func DoCancelAsk(
 			})
 		} else {
 			editMsg := &tele.Message{ID: snap.MsgID, Chat: &tele.Chat{ID: snap.ChatID}}
-			RetryFreezeEditAuto(bot, editMsg, snap.Rich, msgText, frozenMarkup)
+			RetryEdit(bot, editMsg, frozenMarkup)
 		}
 	}
 	logger.Info(fmt.Sprintf("AskUserQuestion cancelled: msg_id=%d uuid=%s", msgID, uuid))
@@ -130,20 +120,16 @@ func DoCancelAsk(
 }
 
 // DoChatAsk handles chat mode for AskUserQuestion: ResolveIfUnresolved + EditOrDefer.
-// Uses FindByMsgIDSnapshot (TG-button path — safe because msgID is real Telegram callback ID).
+// Uses the snapshot of the resolved action card.
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
 func DoChatAsk(
 	bot *tele.Bot,
 	pendingWait *stores.PendingWaitStore,
 	reactionTracker *stores.ReactionTrackerStore,
 	pendingMsgStore *stores.PendingMsgStore,
-	msgID int,
+	snap stores.EntrySnapshot,
 ) error {
-	snap, ok := pendingWait.FindByMsgIDSnapshot(msgID)
-	if !ok {
-		return fmt.Errorf("pending entry not found")
-	}
-	uuid := snap.UUID
+	uuid, msgID := snap.UUID, snap.MsgID
 	waitEntry, wok := pendingWait.Get(uuid)
 	if !wok {
 		cleanupAskState(bot, pendingWait, msgID, uuid, "wait entry missing on chat button")
@@ -153,10 +139,8 @@ func DoChatAsk(
 	ccOutput := BuildAskCCOutput(waitEntry.Payload, answers)
 	// Pre-build frozen markup before CAS using snap.Questions
 	var frozenMarkup *tele.ReplyMarkup
-	var msgText string
 	if len(snap.Questions) > 0 {
-		frozenMarkup = BuildFrozenMarkup(snap.Questions, "💬 Chat mode selected")
-		msgText = snap.MsgText
+		frozenMarkup = BuildFrozenMarkup(snap.Questions, "💬 Chat mode selected", snap.MsgText)
 		reactionTracker.RecordPending(bot, snap.TmuxTarget, snap.ChatID, msgID)
 	}
 	won, _, _ := pendingWait.ResolveIfUnresolved(uuid, stores.WaitEvent{
@@ -168,10 +152,9 @@ func DoChatAsk(
 	}
 	if frozenMarkup != nil && pendingMsgStore != nil {
 		capturedMarkup := frozenMarkup
-		capturedRich := snap.Rich
-		pendingMsgStore.EditOrDefer(uuid, func(eID int, chatID int64, editMsgText string, topicID int) {
+		pendingMsgStore.EditOrDefer(uuid, func(eID int, chatID int64, _ string, _ int) {
 			editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: chatID}}
-			_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+			_, err := RetryEdit(bot, editMsg, capturedMarkup)
 			if err != nil {
 				logger.Error(fmt.Sprintf("DoChatAsk: EDIT failed msg_id=%d err=%v", eID, err))
 			} else {
@@ -181,7 +164,7 @@ func DoChatAsk(
 	} else if frozenMarkup != nil {
 		// Fallback: direct edit using snap coordinates
 		editMsg := &tele.Message{ID: snap.MsgID, Chat: &tele.Chat{ID: snap.ChatID}}
-		RetryFreezeEditAuto(bot, editMsg, snap.Rich, msgText, frozenMarkup)
+		RetryEdit(bot, editMsg, frozenMarkup)
 	}
 	logger.Info(fmt.Sprintf("AskUserQuestion chat mode: msg_id=%d uuid=%s", msgID, uuid))
 	return nil
@@ -375,20 +358,83 @@ func piCaptureConfirms(pane, snippet, altSnippet string) bool {
 	return piComposerHasText(pane, snippet) || (altSnippet != "" && piComposerHasText(pane, altSnippet))
 }
 
-// NotifyQueued shows what waits in the target's inject queue in the target's one "⏳ Queued" message: it edits
-// that message when the target has one, else it sends one and stores its id. Fix 19: rich notification
-// (RetrySendRich/RetryEditRich) so long queued content is not truncated by the 4096 plain-text cap; the user text
-// is HTML-escaped for correct rich rendering.
+// NotifyQueued updates the preview of the target's current queue in the requested topic.
 func NotifyQueued(bot *tele.Bot, iq *stores.InjectQueueStore, chat *tele.Chat, topicID int, tmuxTarget, pane string) {
-	texts := iq.GetTexts(tmuxTarget)
-	notifyText := fmt.Sprintf("⏳ Queued [%s] (%d)\n📟 %s\n──────\n%s\n──────", iq.GetInjectID(tmuxTarget), len(texts), pane, markdown.EscapeHTML(truncateQueueTexts(texts, 3500)))
-	if msgID, ok := iq.GetNotifyMsg(tmuxTarget); ok {
-		RetryEditRich(bot, &tele.Message{ID: msgID, Chat: chat}, notifyText, RichSendOpts{})
+	notifyQueued(bot, iq, chat, topicID, tmuxTarget, pane, "")
+}
+
+func notifyQueued(bot *tele.Bot, iq *stores.InjectQueueStore, chat *tele.Chat, topicID int, tmuxTarget, pane, status string) {
+	texts, injectID, notice := iq.Preview(tmuxTarget)
+	if len(texts) == 0 {
 		return
 	}
-	if sent, _ := RetrySendRich(bot, chat, notifyText, RichSendOpts{TopicID: topicID}); sent != nil {
-		iq.SetNotifyMsg(tmuxTarget, sent.ID)
+	sameTopic := notice.MsgID != 0 && notice.ChatID == chat.ID && notice.TopicID == topicID
+	head := fmt.Sprintf("⏳ Queued [%s] (%d)\n📟 %s%s", injectID, len(texts), markdown.EscapeHTML(pane), status)
+	source := []rune(strings.Join(texts, "\n"))
+	legacy, err := fitQueuePreview(head, source, len(texts), CheckLegacyPageHTML)
+	if err != nil {
+		logger.Error(fmt.Sprintf("notifyQueued: [%s] preview failed: %v", injectID, err))
+		return
 	}
+	useLegacy := sameTopic && notice.Legacy
+	var rich string
+	if !useLegacy {
+		cfg, _ := config.LoadAppConfig()
+		rich, err = fitQueuePreview(head, source, len(texts), func(html string) error {
+			return CheckRichPageHTML(html, cfg.RichMaxRunes)
+		})
+		useLegacy = err != nil
+	}
+	var sent *tele.Message
+	var delivery RichDelivery
+	if sameTopic {
+		msg := &tele.Message{ID: notice.MsgID, Chat: chat}
+		if useLegacy {
+			sent, err = RetryEdit(bot, msg, legacy, tele.ModeHTML)
+		} else {
+			sent, err = RetryEditRich(bot, msg, rich, RichSendOpts{LegacyHTML: legacy, Delivery: &delivery})
+		}
+	} else if useLegacy {
+		sent, err = RetrySend(bot, chat, legacy, &tele.SendOptions{ThreadID: topicID, ParseMode: tele.ModeHTML})
+	} else {
+		sent, err = RetrySendRich(bot, chat, rich, RichSendOpts{TopicID: topicID, LegacyHTML: legacy, Delivery: &delivery})
+	}
+	if err != nil {
+		logger.Error(fmt.Sprintf("notifyQueued: [%s] preview failed: %v", injectID, err))
+		return
+	}
+	if useLegacy && sent != nil {
+		delivery = RichDelivery{Legacy: true, HTML: legacy}
+	}
+	if sameTopic && delivery.HTML != "" {
+		notice.Legacy = delivery.Legacy
+		iq.SetNotifyMsg(tmuxTarget, injectID, notice)
+	} else if !sameTopic && sent != nil && sent.ID > 0 {
+		if sent.ThreadID > 0 {
+			topicID = sent.ThreadID
+		}
+		iq.SetNotifyMsg(tmuxTarget, injectID, stores.InjectQueueNotice{
+			ChatID: MessageChatID(sent, chat), TopicID: topicID, MsgID: sent.ID, Legacy: delivery.Legacy,
+		})
+	}
+}
+
+// fitQueuePreview preserves the original rune cap and truncation marker,
+// checking the final wrapper with the budget for the requested format.
+func fitQueuePreview(head string, source []rune, count int, check func(string) error) (string, error) {
+	build := func(limit int) string {
+		return head + "\n──────\n" + markdown.EscapeHTML(truncateQueueTexts(source, count, limit)) + "\n──────"
+	}
+	maxRunes := min(len(source), 3500)
+	html := build(maxRunes)
+	if err := check(html); err == nil {
+		return html, nil
+	}
+	firstTooLong := sort.Search(maxRunes, func(limit int) bool {
+		return check(build(limit)) != nil
+	})
+	html = build(max(0, firstTooLong-1))
+	return html, check(html)
 }
 
 // SafeInjectText checks for pending AskUserQuestion/PermissionRequest on the target pane.
@@ -464,15 +510,13 @@ func InjectPaths(p SafeInjectTextParams, tmuxTarget string, item stores.InjectIt
 	return injector.InjectTextAppend(target, "\n"+text)
 }
 
-// truncateQueueTexts joins queued texts and truncates to maxRunes if needed.
+// truncateQueueTexts truncates joined queue text to maxRunes if needed.
 // Appends a truncation marker showing item count when truncated.
-func truncateQueueTexts(texts []string, maxRunes int) string {
-	joined := strings.Join(texts, "\n")
-	r := []rune(joined)
-	if len(r) <= maxRunes {
-		return joined
+func truncateQueueTexts(text []rune, count, maxRunes int) string {
+	if len(text) <= maxRunes {
+		return string(text)
 	}
-	return string(r[:maxRunes]) + fmt.Sprintf("\n… (%d items, truncated)", len(texts))
+	return string(text[:maxRunes]) + fmt.Sprintf("\n… (%d items, truncated)", count)
 }
 
 // safeInjectPhase1 handles state check + inject/answer/queue.
@@ -620,15 +664,14 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 				if p.PendingMsgStore != nil {
 					var frozenMarkup *tele.ReplyMarkup
 					if len(pwSnap.Questions) > 0 {
-						frozenMarkup = BuildFrozenMarkup(pwSnap.Questions, "✅ Custom reply")
+						frozenMarkup = BuildFrozenMarkup(pwSnap.Questions, "✅ Custom reply", pwSnap.MsgText)
 					}
 					if frozenMarkup != nil {
 						capturedMarkup := frozenMarkup
 						capturedUUID := pwSnap.UUID
-						capturedRich := pwSnap.Rich
-						p.PendingMsgStore.EditOrDefer(capturedUUID, func(msgID int, chatID int64, editMsgText string, topicID int) {
+						p.PendingMsgStore.EditOrDefer(capturedUUID, func(msgID int, chatID int64, _ string, _ int) {
 							editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-							_, err := RetryFreezeEditAuto(p.Bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+							_, err := RetryEdit(p.Bot, editMsg, capturedMarkup)
 							if err != nil {
 								logger.Error(fmt.Sprintf("safeInjectText: AskQ EDIT failed msg_id=%d err=%v", msgID, err))
 							} else {
@@ -640,7 +683,7 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 					// Fallback: direct edit using snap coordinates
 					if len(pwSnap.Questions) > 0 {
 						editMsg := &tele.Message{ID: pwSnap.MsgID, Chat: &tele.Chat{ID: pwSnap.ChatID}}
-						RetryFreezeEditAuto(p.Bot, editMsg, pwSnap.Rich, pwSnap.MsgText, BuildFrozenMarkup(pwSnap.Questions, "✅ Custom reply"))
+						RetryEdit(p.Bot, editMsg, BuildFrozenMarkup(pwSnap.Questions, "✅ Custom reply", pwSnap.MsgText))
 					}
 				}
 				logger.Info(fmt.Sprintf("safeInjectText: answered AskUserQuestion uuid=%s text=%s", pwSnap.UUID, text))
@@ -667,20 +710,7 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 		count := p.InjectQueue.ItemCount(tmuxTarget)
 		logger.Info(fmt.Sprintf("safeInjectText: PermissionRequest pending, queued for target=%s count=%d text=%s", tmuxTarget, count, text))
 		if chat != nil {
-			allTexts := p.InjectQueue.GetTexts(tmuxTarget)
-			queueID := p.InjectQueue.GetInjectID(tmuxTarget)
-			// Fix 19: rich notification (RetrySendRich/RetryEditRich) so long queued content is not
-			// truncated by the 4096 plain-text cap; HTML-escape the user text for correct rich rendering.
-			notifyText := fmt.Sprintf("⏳ Queued [%s] (%d)\n📟 %s\n🔒 PermissionRequest pending\n──────\n%s\n──────", queueID, count, p.FormatPaneID(tmuxTarget), markdown.EscapeHTML(truncateQueueTexts(allTexts, 3500)))
-			if existingMsgID, ok := p.InjectQueue.GetNotifyMsg(tmuxTarget); ok {
-				editMsg := &tele.Message{ID: existingMsgID, Chat: chat}
-				RetryEditRich(p.Bot, editMsg, notifyText, RichSendOpts{})
-			} else {
-				sent, _ := RetrySendRich(p.Bot, chat, notifyText, RichSendOpts{TopicID: topicID})
-				if sent != nil {
-					p.InjectQueue.SetNotifyMsg(tmuxTarget, sent.ID)
-				}
-			}
+			notifyQueued(p.Bot, p.InjectQueue, chat, topicID, tmuxTarget, p.FormatPaneID(tmuxTarget), "\n🔒 PermissionRequest pending")
 		}
 		if sessionMu != nil {
 			sessionMu.Unlock()
@@ -1000,7 +1030,7 @@ func cleanupAskState(
 	}
 	if !snap.Resolved && len(snap.Questions) > 0 {
 		editMsg := &tele.Message{ID: snap.MsgID, Chat: &tele.Chat{ID: snap.ChatID}}
-		RetryFreezeEditAuto(bot, editMsg, snap.Rich, snap.MsgText, BuildFrozenMarkup(snap.Questions, "❌ Cancelled"))
+		RetryEdit(bot, editMsg, BuildFrozenMarkup(snap.Questions, "❌ Cancelled", snap.MsgText))
 	}
 	logger.Info(fmt.Sprintf("Stale pending cleanup: msg_id=%d uuid=%s reason=%s", msgID, uuid, reason))
 }

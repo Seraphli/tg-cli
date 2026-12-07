@@ -57,7 +57,7 @@ func FreezeWaitEntryOnDesktop(bs *types.BotState, snap stores.EntrySnapshot, lab
 		}
 		return
 	}
-	frozenMarkup := BuildFrozenMarkup(snap.Questions, label)
+	frozenMarkup := BuildFrozenMarkup(snap.Questions, label, snap.MsgText)
 	if frozenMarkup == nil {
 		return
 	}
@@ -67,15 +67,13 @@ func FreezeWaitEntryOnDesktop(bs *types.BotState, snap stores.EntrySnapshot, lab
 	}
 	capturedLabel := label
 	capturedMarkup := frozenMarkup
-	capturedRich := snap.Rich
 	capturedSession := snap.SessionID
-	pendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, editMsgText string, topicID int) {
+	pendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, _ string, _ int) {
 		// I/O-only callback: capture the resolved coords and enqueue msg:freeze-edit onto the Message FIFO
 		// (INV2). Fire-and-forget — no returned msg_id is reused, so DispatchAsync in Hook-FIFO order.
-		editMsgTextCaptured := editMsgText
 		messageQueue.DispatchAsync(capturedSession, "msg:freeze-edit", func() error {
 			editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-			_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgTextCaptured, capturedMarkup)
+			_, err := RetryEdit(bot, editMsg, capturedMarkup)
 			if err != nil {
 				logger.Error(fmt.Sprintf("FreezeWaitEntry: EDIT failed msg_id=%d label=%s err=%v", msgID, capturedLabel, err))
 			} else {
@@ -115,10 +113,11 @@ func FreezePermissionEdit(bs *types.BotState, snap stores.EntrySnapshot, label s
 					return ErrPermissionPageExpired
 				}
 				rows := frozenPermRows(label, suggestionLabel)
-				if !bs.Pages.UpdatePermissionPage(chatID, msgID, entry, entry.CurrentPage, rows) {
-					return ErrPermissionPageExpired
+				err = editPermissionPage(bs, msgID, entry, entry.CurrentPage, rows)
+				if err != nil {
+					// Keep the current text and format, and use frozen controls on the next page turn.
+					bs.Pages.UpdatePermissionPage(chatID, msgID, entry, entry.CurrentPage, rows)
 				}
-				err = editPermissionPage(bs.Bot, msgID, entry, entry.CurrentPage, rows)
 			} else {
 				msg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
 				_, err = RetryFreezeEditAuto(bs.Bot, msg, rich, body, BuildFrozenPermMarkup(label, suggestionLabel))

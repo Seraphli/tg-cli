@@ -47,9 +47,15 @@ var CCBuiltinCommands = map[string]string{
 	"terminal_setup": "Configure terminal",
 }
 
+// PageSource preserves the original text and each page's exclusive UTF-8 byte end.
+type PageSource struct {
+	Raw  string
+	Ends []int
+}
+
 // PageEntry holds the paginated content and metadata for a sent message.
 type PageEntry struct {
-	Chunks            []string // rich BODY chunks (re-wrapped via BuildNotificationText on page turn)
+	Chunks            []string // rich body chunks, or raw chunks for literal captures and forwards
 	LegacyChunks      []string // legacy BODY chunks paired 1:1 with Chunks; empty = fall back to rich
 	Event             string
 	Project           string
@@ -74,11 +80,12 @@ type PageEntry struct {
 	CronNoHeader   bool
 	SendFrom       string
 	SendNoHeader   bool
-	DeliveryStatus string // SessionSend soft-delivery annotation: "" | "unconfirmed" | "submit_failed"
-	Header         string // non-empty = collapsible message; stores the header prefix (@ forward, pane capture, etc.)
-	Collapsed      bool   // current collapse state
-	CurrentPage    int    // last viewed page (1-based); used to restore on expand
-	CollapsedText  string // pane capture: the text shown while collapsed (header and last lines, HTML-escaped); "" = the first line of Header
+	DeliveryStatus string      // SessionSend soft-delivery annotation: "" | "unconfirmed" | "submit_failed"
+	Header         string      // non-empty = collapsible message; stores the header prefix (@ forward, pane capture, etc.)
+	Collapsed      bool        // current collapse state
+	CurrentPage    int         // last viewed page (1-based); used to restore on expand
+	CollapsedText  string      // pane capture: the text shown while collapsed (header and last lines, HTML-escaped); "" = the first line of Header
+	Source         *PageSource // immutable source and boundaries for format changes
 }
 
 // IsPermissionPage identifies the shared approval card among paginated messages.
@@ -123,7 +130,7 @@ func NewPageCacheStore() *PageCacheStore {
 }
 
 // Store publishes a snapshot for the given chat and message ID and optional session ID.
-// Callers must leave rows and chunks immutable.
+// Callers must leave rows, chunks and source immutable.
 func (pc *PageCacheStore) Store(chatID int64, msgID int, sessionID string, entry *PageEntry) {
 	if chatID == 0 || msgID == 0 {
 		return
@@ -166,20 +173,31 @@ func (pc *PageCacheStore) FindUniqueMessage(msgID int) (entry *PageEntry, ambigu
 	return entry, false
 }
 
-// UpdatePermissionPage publishes a copy when the approval page still occupies the cache slot.
-// Callers must leave existing rows and chunks immutable.
-func (pc *PageCacheStore) UpdatePermissionPage(chatID int64, msgID int, previous *PageEntry, page int, rows []tele.Row) bool {
+// Replace publishes a copy only while the previous snapshot still occupies the cache slot.
+// Callers must leave rows, chunks and source immutable.
+func (pc *PageCacheStore) Replace(chatID int64, msgID int, previous, next *PageEntry) bool {
 	key := pageKey{chatID: chatID, msgID: msgID}
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	if previous == nil || pc.entries[key] != previous {
 		return false
 	}
+	snapshot := *next
+	snapshot.ChatID = previous.ChatID
+	snapshot.SessionID = previous.SessionID
+	pc.entries[key] = &snapshot
+	return true
+}
+
+// UpdatePermissionPage publishes a copy when the approval page still occupies the cache slot.
+func (pc *PageCacheStore) UpdatePermissionPage(chatID int64, msgID int, previous *PageEntry, page int, rows []tele.Row) bool {
+	if previous == nil {
+		return false
+	}
 	next := *previous
 	next.CurrentPage = page
 	next.PermRows = rows
-	pc.entries[key] = &next
-	return true
+	return pc.Replace(chatID, msgID, previous, &next)
 }
 
 // CleanupSession removes all entries associated with a session ID.

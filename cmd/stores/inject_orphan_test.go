@@ -16,12 +16,13 @@ func TestInjectQueue_ClearTarget(t *testing.T) {
 	// Set up target A with 2 items + notify msg
 	iq.Enqueue(targetA, InjectItem{Text: "item-a-1"})
 	iq.Enqueue(targetA, InjectItem{Text: "item-a-2"})
-	// SetNotifyMsg requires queued items (guard introduced in 3c)
-	iq.SetNotifyMsg(targetA, 42)
+	noticeA := InjectQueueNotice{ChatID: 1, TopicID: 7, MsgID: 42}
+	iq.SetNotifyMsg(targetA, iq.GetInjectID(targetA), noticeA)
 
 	// Set up target B with 1 item + notify msg
 	iq.Enqueue(targetB, InjectItem{Text: "item-b-1"})
-	iq.SetNotifyMsg(targetB, 99)
+	noticeB := InjectQueueNotice{ChatID: 2, TopicID: 8, MsgID: 99, Legacy: true}
+	iq.SetNotifyMsg(targetB, iq.GetInjectID(targetB), noticeB)
 
 	// ClearTarget(A) must return 2 (items dropped)
 	if n := iq.ClearTarget(targetA); n != 2 {
@@ -35,8 +36,8 @@ func TestInjectQueue_ClearTarget(t *testing.T) {
 	if iq.HasItems(targetA) {
 		t.Errorf("HasItems(A) expected false after ClearTarget")
 	}
-	if _, ok := iq.GetNotifyMsg(targetA); ok {
-		t.Errorf("GetNotifyMsg(A) expected not-found after ClearTarget")
+	if _, _, notice := iq.Preview(targetA); notice != (InjectQueueNotice{}) {
+		t.Errorf("preview notice for A after ClearTarget = %+v", notice)
 	}
 	if iq.GetInjectID(targetA) != "" {
 		t.Errorf("GetInjectID(A) expected empty after ClearTarget")
@@ -46,8 +47,8 @@ func TestInjectQueue_ClearTarget(t *testing.T) {
 	if iq.ItemCount(targetB) == 0 {
 		t.Errorf("ItemCount(B) expected >0 — B must survive ClearTarget(A)")
 	}
-	if _, ok := iq.GetNotifyMsg(targetB); !ok {
-		t.Errorf("GetNotifyMsg(B) expected found — B must survive ClearTarget(A)")
+	if _, _, notice := iq.Preview(targetB); notice != noticeB {
+		t.Errorf("preview notice for B after ClearTarget(A) = %+v, want %+v", notice, noticeB)
 	}
 	if iq.GetInjectID(targetB) == "" {
 		t.Errorf("GetInjectID(B) expected non-empty — B must survive ClearTarget(A)")
@@ -94,5 +95,28 @@ func TestInjectQueue_ClearDeadTargets(t *testing.T) {
 	}
 	if !iq.HasItems(live) {
 		t.Errorf("live target must still have items after ClearDeadTargets")
+	}
+}
+
+func TestInjectQueue_FlushWithNotice(t *testing.T) {
+	iq := NewInjectQueueStore(t.TempDir())
+	const target = "%10"
+	iq.Enqueue(target, InjectItem{Text: "old item"})
+	id := iq.GetInjectID(target)
+	wantNotice := InjectQueueNotice{ChatID: 1, TopicID: 7, MsgID: 42, Legacy: true}
+	iq.SetNotifyMsg(target, id, wantNotice)
+	items, flushedID, notice := iq.FlushWithNotice(target)
+	if len(items) != 1 || items[0].Text != "old item" || flushedID != id || notice != wantNotice {
+		t.Fatalf("flush returned items %+v, ID %q, notice %+v", items, flushedID, notice)
+	}
+	iq.SetNotifyMsg(target, id, wantNotice)
+	if _, id, notice := iq.Preview(target); id != "" || notice != (InjectQueueNotice{}) {
+		t.Fatalf("late delivery restored empty queue metadata: %q %+v", id, notice)
+	}
+	iq.Enqueue(target, InjectItem{Text: "new item"})
+	currentID := iq.GetInjectID(target)
+	iq.SetNotifyMsg(target, currentID+"-stale", wantNotice)
+	if texts, id, notice := iq.Preview(target); len(texts) != 1 || id != currentID || notice != (InjectQueueNotice{}) {
+		t.Fatalf("another batch's delivery altered the preview: %q %q %+v", texts, id, notice)
 	}
 }

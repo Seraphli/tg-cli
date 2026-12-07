@@ -174,7 +174,8 @@ func TestFinalizeRichHTMLWithID(t *testing.T) {
 // FinalizeRichHTMLWithID fills the ArchiveIDPlaceholder with 🆔 #<id> (id>0), and removes it plus a
 // leading newline when there is no id — for non-session headers (e.g. mailbox) to carry the archive ID.
 func TestFinalizeRichHTMLWithID_Placeholder(t *testing.T) {
-	in := "<details><summary>📬 From: a → b</summary>\n🔖 hex123\n" + ArchiveIDPlaceholder + "\n</details>\nSubject: x"
+	const literal = "begin tgcli-archive-id end"
+	in := "<details><summary>📬 From: a → b</summary>\n🔖 hex123\n" + ArchiveIDPlaceholder + "\n</details>\nSubject: " + literal
 	withID := FinalizeRichHTMLWithID(in, 7)
 	if !strings.Contains(withID, "🆔 #7") {
 		t.Errorf("expected 🆔 #7 from placeholder, got %q", withID)
@@ -182,9 +183,15 @@ func TestFinalizeRichHTMLWithID_Placeholder(t *testing.T) {
 	if strings.Contains(withID, ArchiveIDPlaceholder) {
 		t.Errorf("placeholder must be replaced, got %q", withID)
 	}
+	if !strings.Contains(withID, literal) {
+		t.Errorf("positive ID must preserve the literal text, got %q", withID)
+	}
 	noID := FinalizeRichHTMLWithID(in, 0)
 	if strings.Contains(noID, ArchiveIDPlaceholder) || strings.Contains(noID, "🆔") {
 		t.Errorf("id 0 must drop the placeholder line and add no 🆔, got %q", noID)
+	}
+	if !strings.Contains(noID, literal) {
+		t.Errorf("id 0 must preserve the literal text, got %q", noID)
 	}
 	// The dropped placeholder must not leave a stray blank line inside the details block.
 	if strings.Contains(noID, "🔖 hex123<br><br>") {
@@ -266,6 +273,9 @@ func TestRetryTelegramFloodHTTP(t *testing.T) {
 	editRichNoRetry := func(b *tele.Bot) (*tele.Message, error) {
 		return RetryEditRich(b, msg, "<b>hello</b>", RichSendOpts{NoFloodRetry: true})
 	}
+	editFinalizedRich := func(b *tele.Bot) (*tele.Message, error) {
+		return RetryEditFinalizedRich(b, msg, "<b>hello</b>", RichSendOpts{})
+	}
 	for _, tc := range []struct {
 		name         string
 		method       string
@@ -279,6 +289,7 @@ func TestRetryTelegramFloodHTTP(t *testing.T) {
 		{"edit", "editMessageText", 1, false, false, edit},
 		{"edit_rich", "editMessageText", 1, false, true, editRich},
 		{"consecutive_floods", "sendRichMessage", 2, false, true, sendRich},
+		{"finalized_edit_floods", "editMessageText", 2, false, true, editFinalizedRich},
 		{"no_flood_retry", "editMessageText", 1, true, true, editRichNoRetry},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
