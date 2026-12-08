@@ -72,18 +72,21 @@ func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, eve
 
 func deliverEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) *tele.Message {
 	backend := "cc"
-	if info := bs.SessionState.FindInfoByTarget(tmuxTarget); info != nil && info.Backend != "" {
-		backend = info.Backend
+	info := bs.SessionState.FindInfoByID(sessionID)
+	backendInfo := info
+	if backendInfo == nil {
+		backendInfo = bs.SessionState.FindInfoByTarget(tmuxTarget)
+	}
+	if backendInfo != nil && backendInfo.Backend != "" {
+		backend = backendInfo.Backend
 	}
 	nd := notify.NotificationData{
 		Event: event, Project: project, CWD: cwd, TmuxTarget: tmuxTarget, Body: body,
 		ToolName: toolName, AgentName: agentName, Backend: backend,
 		CLICommand: helpers.GetPaneCLICommand(tmuxTarget), ContextUsedPct: -1,
 	}
-	if usedPct, usedTokens, windowSize, ok := helpers.ReadContextUsage(sessionID); ok {
-		nd.ContextUsedPct = usedPct
-		nd.ContextUsedTokens = usedTokens
-		nd.ContextWindowSize = windowSize
+	if usage, ok := helpers.ReadSessionContextUsage(sessionID, info); ok {
+		nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
 	}
 	cfg, _ := config.LoadAppConfig()
 	if cfg.NotifyFormat != "raw" {

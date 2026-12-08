@@ -37,12 +37,15 @@ type AGYView struct {
 	Selection  string
 	ToolAction string
 	Media      bool
+
+	managedContextFooter bool
 }
 
 var agyID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-var agyTitle = regexp.MustCompile(`\[tg-cli-agy:([a-z_]+):([0-9a-fA-F-]*)\]$`)
+var agyTitle = regexp.MustCompile(`(?:(?:^| )\[tg-cli-agy-mode:(plan|accept-edits|default)\] )?\[tg-cli-agy:([a-z_]+):([0-9a-fA-F-]*)\]$`)
 var agyRule = regexp.MustCompile(`^─{12,}$`)
 var agyTaskRow = regexp.MustCompile(`^● \[[0-9]{2}:[0-9]{2}:[0-9]{2}\] .+`)
+var agyContextFooter = regexp.MustCompile(`^\S.* · Context (?:[0-9]+(?:\.[0-9])?%|—)$`)
 
 const agyElapsed = `[0-9]+[hms](?:[ \x{00a0}]*[0-9]+[hms])*`
 
@@ -62,7 +65,16 @@ func AGYTitleState(title string) (state, id string) {
 	if len(match) == 0 {
 		return "", ""
 	}
-	return match[1], match[2]
+	return match[2], match[3]
+}
+
+// AGYTitleMode returns the optional native mode preceding the AGY identity marker.
+func AGYTitleMode(title string) string {
+	match := agyTitle.FindStringSubmatch(strings.TrimSpace(title))
+	if len(match) == 0 {
+		return ""
+	}
+	return match[1]
 }
 
 var ErrAGYLogin = errors.New("Sign in to Antigravity on the host, then retry.")
@@ -214,7 +226,9 @@ func ParseAGYView(content string) AGYView {
 			}
 		case strings.HasPrefix(line, "Allow ") || strings.HasPrefix(line, "Run this command"):
 			tail := strings.Join(lines[i+1:], "\n")
-			if !strings.Contains(tail, "esc to cancel") || !strings.Contains(tail, "1. Yes") || !strings.Contains(tail, "2. No") {
+			nativeCancel := strings.Contains(tail, "esc to cancel")
+			if !strings.Contains(tail, "1. Yes") || !strings.Contains(tail, "2. No") ||
+				(!nativeCancel && !agyContextApproval(lines[i+1:])) {
 				continue
 			}
 			start := i
@@ -222,6 +236,9 @@ func ParseAGYView(content string) AGYView {
 				start--
 			}
 			action := strings.TrimSpace(strings.Join(lines[start:i], "\n"))
+			if !nativeCancel && (start == 0 || action == "") {
+				continue
+			}
 			return AGYView{State: AGYPermission, ToolAction: action, Selection: agySelected(lines[i+1:])}
 		}
 	}
@@ -247,7 +264,7 @@ func ParseAGYView(content string) AGYView {
 				}
 				below := lines[end+1:]
 				if len(below) > 2 || slices.ContainsFunc(below, isRule) ||
-					!strings.Contains(strings.Join(below, " "), "task(s) · /tasks") ||
+					(!agyHasContextFooter(below) && !strings.Contains(strings.Join(below, " "), "task(s) · /tasks")) ||
 					slices.ContainsFunc(lines[i+1:end], func(row string) bool {
 						return !agyTaskRow.MatchString(strings.TrimSpace(row))
 					}) {
@@ -266,6 +283,7 @@ func ParseAGYView(content string) AGYView {
 			draft := strings.TrimSpace(strings.TrimPrefix(first, ">"))
 			mode := "default"
 			footer := strings.Join(footerLines, " ")
+			contextFooter := agyHasContextFooter(footerLines)
 			if len(footerLines) > 2 && !(strings.HasPrefix(draft, "/") && strings.Contains(footer, "tab Complete")) {
 				break
 			}
@@ -277,16 +295,18 @@ func ParseAGYView(content string) AGYView {
 			if spinner >= 0 && strings.HasPrefix(strings.TrimSpace(lines[spinner]), "└ Tip:") {
 				spinner--
 			}
-			if spinner >= 0 && footerCancels && agySpinner.MatchString(strings.TrimSpace(lines[spinner])) {
+			if spinner >= 0 && (footerCancels || contextFooter) && agySpinner.MatchString(strings.TrimSpace(lines[spinner])) {
 				return AGYView{State: AGYWorking}
 			}
 			switch {
-			case strings.Contains(footer, "accept-edits ·"):
+			case strings.Contains(footer, "accept-edits ·") ||
+				(contextFooter && end == i+2 && draft == "Accept-edits mode: file edits auto-approved (shift+tab to cycle)"):
 				mode = "acceptEdits"
 				if draft == "Accept-edits mode: file edits auto-approved (shift+tab to cycle)" {
 					draft = ""
 				}
-			case strings.Contains(footer, "plan ·"):
+			case strings.Contains(footer, "plan ·") ||
+				(contextFooter && end == i+2 && draft == "Plan mode: research & plan only (shift+tab to cycle)"):
 				mode = "plan"
 				if draft == "Plan mode: research & plan only (shift+tab to cycle)" {
 					draft = ""
@@ -295,18 +315,50 @@ func ParseAGYView(content string) AGYView {
 			if end > i+2 {
 				draft = strings.TrimSpace(draft + "\n" + strings.Join(lines[i+2:end], "\n"))
 			}
-			if mode == "default" && strings.Contains(footer, "? for shortcuts") &&
+			if mode == "default" && (contextFooter || strings.Contains(footer, "? for shortcuts")) &&
 				draft == "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)" {
 				draft = ""
 			}
 			media := i > 0 && strings.Contains(lines[i-1], "media attached (")
 			if draft != "" || media {
-				return AGYView{State: AGYDraft, Mode: mode, Draft: draft, Media: media}
+				return AGYView{State: AGYDraft, Mode: mode, Draft: draft, Media: media, managedContextFooter: contextFooter}
 			}
-			return AGYView{State: AGYEmpty, Mode: mode}
+			return AGYView{State: AGYEmpty, Mode: mode, managedContextFooter: contextFooter}
 		}
 	}
 	return AGYView{}
+}
+
+func agyHasContextFooter(lines []string) bool {
+	return len(lines) == 1 && agyContextFooter.MatchString(strings.TrimSpace(lines[0]))
+}
+
+func agyPermMode(target injector.TmuxTarget, view AGYView) string {
+	if view.managedContextFooter {
+		title, _ := injector.GetPaneTitle(target)
+		switch mode := AGYTitleMode(title); mode {
+		case "accept-edits":
+			return "acceptEdits"
+		case "plan", "default":
+			return mode
+		}
+	}
+	return view.Mode
+}
+
+func agyContextApproval(lines []string) bool {
+	var rows []string
+	for _, line := range lines {
+		if row := strings.TrimSpace(line); row != "" {
+			rows = append(rows, row)
+		}
+	}
+	if len(rows) != 4 || rows[2] != "↑/↓ Navigate" || !agyHasContextFooter(rows[3:]) {
+		return false
+	}
+	yes, yesSelected := strings.CutPrefix(rows[0], "> ")
+	no, noSelected := strings.CutPrefix(rows[1], "> ")
+	return yesSelected != noSelected && strings.HasPrefix(yes, "1. Yes,") && strings.HasPrefix(no, "2. No,")
 }
 
 func agyCompactingAboveComposer(lines []string, footerCancels bool) bool {
@@ -413,7 +465,7 @@ func SwitchAGYMode(target injector.TmuxTarget, desired string) (string, error) {
 			if view.State != AGYEmpty {
 				return fmt.Errorf("wait for an empty Antigravity input box and resolve any open approval before switching")
 			}
-			mode = view.Mode
+			mode = agyPermMode(target, view)
 			if mode == desired {
 				return nil
 			}
@@ -425,7 +477,7 @@ func SwitchAGYMode(target injector.TmuxTarget, desired string) (string, error) {
 			}
 			if _, changed := pollViewport(target, time.Second, func(pane string) bool {
 				next := ParseAGYView(pane)
-				return next.State == AGYEmpty && next.Mode != mode
+				return next.State == AGYEmpty && agyPermMode(target, next) != mode
 			}); !changed {
 				return fmt.Errorf("Antigravity did not change from mode %s", mode)
 			}

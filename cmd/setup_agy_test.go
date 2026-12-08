@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -92,7 +93,7 @@ func TestConfigureAGYTitleMigration(t *testing.T) {
 					}
 					if operation == "upgrade" {
 						before := read(settingsPath)
-						if err := migrateAGYTitle(home, binary); err != nil {
+						if err := migrateAGYSettings(home, binary); err != nil {
 							t.Fatal(err)
 						}
 						assertTitle(test.upgraded)
@@ -100,25 +101,25 @@ func TestConfigureAGYTitleMigration(t *testing.T) {
 						if test.upgraded == test.before && !bytes.Equal(before, after) {
 							t.Fatal("migration rewrote settings without an owned legacy wrapper")
 						}
-						if err := migrateAGYTitle(home, "/ignored binary"); err != nil {
+						if err := migrateAGYSettings(home, "/ignored binary"); err != nil {
 							t.Fatal(err)
 						}
 						if !bytes.Equal(after, read(settingsPath)) || string(read(hooksPath)) != foreignHooks || string(read(onboardingPath)) != onboarding {
 							t.Fatal("migration changed settings on repeat or touched hooks or onboarding")
 						}
 					}
-					if err := configureAGY(home, binary, 12500, false); err != nil {
+					if err := configureAGY(home, binary, 12500, false, false); err != nil {
 						t.Fatal(err)
 					}
 					assertTitle(test.installed)
 					after := read(settingsPath)
-					if err := configureAGY(home, "/ignored binary", 12500, false); err != nil {
+					if err := configureAGY(home, "/ignored binary", 12500, false, false); err != nil {
 						t.Fatal(err)
 					}
 					if !bytes.Equal(after, read(settingsPath)) {
 						t.Fatal("reinstall rewrote existing title wrapper")
 					}
-					if err := configureAGY(home, binary, 12500, true); err != nil {
+					if err := configureAGY(home, binary, 12500, true, false); err != nil {
 						t.Fatal(err)
 					}
 					assertTitle(test.uninstalled)
@@ -132,12 +133,68 @@ func TestConfigureAGYTitleMigration(t *testing.T) {
 	}
 }
 
-func TestMigrateAGYTitleMissingSettings(t *testing.T) {
+func TestMigrateAGYSettingsMissingSettings(t *testing.T) {
 	home := t.TempDir()
-	if err := migrateAGYTitle(home, "/unused"); err != nil {
+	if err := migrateAGYSettings(home, "/unused"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(helpers.AGYConfigDir(home)); !os.IsNotExist(err) {
 		t.Fatalf("migration unexpectedly created AGY configuration: %v", err)
+	}
+}
+
+func TestConfigureAGYFooterOwnership(t *testing.T) {
+	originalConfigDir := config.ConfigDir
+	config.ConfigDir = t.TempDir()
+	t.Cleanup(func() { config.ConfigDir = originalConfigDir })
+	home := t.TempDir()
+	settingsPath := filepath.Join(helpers.AGYConfigDir(home), "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	configure := func(binary string, uninstall bool) {
+		t.Helper()
+		if err := configureAGY(home, binary, 12500, uninstall, !uninstall); err != nil {
+			t.Fatal(err)
+		}
+	}
+	footer := func() json.RawMessage {
+		t.Helper()
+		settings, err := readAGYConfig(settingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return settings["statusLine"]
+	}
+	checkManaged := func(binary string) {
+		t.Helper()
+		var value struct{ Command string }
+		want := agyShellArg(binary) + " statusline --backend agy-footer -- " + agyInstallGroup()
+		if err := json.Unmarshal(footer(), &value); err != nil || value.Command != want {
+			t.Fatalf("footer command = %q, want %q: %v", value.Command, want, err)
+		}
+	}
+	const original, updated = "/first binary/tg-cli", "/new path/tg-cli's"
+	configure(original, false)
+	checkManaged(original)
+	if err := migrateAGYSettings(home, updated); err != nil {
+		t.Fatal(err)
+	}
+	checkManaged(updated)
+	configure(updated, true)
+	if raw := footer(); raw != nil {
+		t.Fatalf("uninstall left the managed footer: %s", raw)
+	}
+
+	foreign := json.RawMessage(`{"type":"command","command":"'/other' statusline --backend agy-footer -- tg-cli-fedcba9876543210","enabled":false,"foreign":1}`)
+	if err := writeAGYConfig(settingsPath, map[string]json.RawMessage{"statusLine": foreign}); err != nil {
+		t.Fatal(err)
+	}
+	before := footer()
+	for _, uninstall := range []bool{false, true} {
+		configure(updated, uninstall)
+		if got := footer(); !bytes.Equal(got, before) {
+			t.Fatalf("operation with uninstall=%t changed the foreign footer: %s", uninstall, got)
+		}
 	}
 }

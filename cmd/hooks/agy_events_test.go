@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -133,6 +134,29 @@ func TestAGYEventStopWithBackgroundTask(t *testing.T) {
 		t.Errorf("turn ends = %d, want 1", ends)
 	}
 	h.checkNotices(t, agyEventNotice{"Stop", "foreground complete"})
+}
+
+func TestAGYEventStopRefreshesContextOnce(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	h := newAGYEventTest(t)
+	h.payload.SessionID = "43892565-378f-472d-b69b-7f3c9e6224ef"
+	started := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	h.append(t, fmt.Sprintf(`{"step_index":4,"created_at":%q,"type":"USER_INPUT","content":"prompt"}
+{"step_index":5,"type":"PLANNER_RESPONSE","content":"complete"}`, started))
+	reads := 0
+	original := readNativeAGYContext
+	t.Cleanup(func() { readNativeAGYContext = original })
+	readNativeAGYContext = func(string, string, int) (helpers.ContextUsage, error) {
+		reads++
+		return helpers.ContextUsage{}, context.DeadlineExceeded
+	}
+	h.event("PreInvocation")
+	h.event("Stop")
+	h.event("Stop")
+	h.checkNotices(t, agyEventNotice{"Stop", "complete"})
+	if reads != 1 {
+		t.Errorf("native context lookups = %d, want one", reads)
+	}
 }
 
 func TestAGYEventSystemWake(t *testing.T) {

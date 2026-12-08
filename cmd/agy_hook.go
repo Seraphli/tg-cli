@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -58,6 +59,10 @@ func forwardAGYHook(data []byte, target string, port int) error {
 		HookEventName: raw.Event, Backend: "agy", SessionID: raw.ConversationID, TmuxTarget: target,
 		CWD: cwd, Project: filepath.Base(cwd), TranscriptPath: raw.Transcript,
 		Prompt: raw.UserInput, StopReason: raw.Termination, Error: raw.Error, Final: raw.FullyIdle, Index: raw.Step,
+	}
+	if raw.Event == "Stop" {
+		// This hook inherits the environment of the Antigravity session that invoked it.
+		payload.AGYAutoCompactOverride = strings.TrimSpace(os.Getenv(agyAutoCompactOverride))
 	}
 	if turn, _, err := helpers.ReadAGYTurn(raw.Transcript); err == nil && turn.Kind != "" {
 		payload.TurnID = turn.Identity()

@@ -903,14 +903,22 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 	})
 }
 
+func readHookContextUsage(bs *types.BotState, p *helpers.HookPayload) (helpers.ContextUsage, bool) {
+	info := bs.SessionState.FindInfoByID(p.SessionID)
+	if (info == nil || info.Backend == "" || info.TranscriptPath == "") && p.Backend == "codex" && p.TranscriptPath != "" {
+		info = &stores.SessionInfo{Backend: p.Backend, TmuxTarget: p.TmuxTarget, TranscriptPath: p.TranscriptPath}
+	}
+	return helpers.ReadSessionContextUsage(p.SessionID, info)
+}
+
 func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat *tele.Chat, chatID string, topicID int, cwd, agentName string, cfg config.AppConfig) {
 	line := notify.BuildCompactToolDetails(p.ToolName, p.ToolInput, cwd, cfg.CompactToolMaxLen)
 	nd := notify.NotificationData{
 		Event: "CompactTool", Project: p.Project, CWD: cwd, TmuxTarget: p.TmuxTarget, AgentName: agentName,
 		CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget), ContextUsedPct: -1, Body: line,
 	}
-	if usedPct, usedTokens, windowSize, ok := helpers.ReadContextUsage(p.SessionID); ok {
-		nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = usedPct, usedTokens, windowSize
+	if usage, ok := readHookContextUsage(bs, p); ok {
+		nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
 	}
 	if existing, ok := bs.CompactTools.Get(p.SessionID); ok {
 		combined := nd
@@ -1270,8 +1278,8 @@ func applyToolResultEditAt(bs *types.BotState, sessionID, project, cwd, tmuxTarg
 			AgentName: agentName, Backend: backend, CLICommand: helpers.GetPaneCLICommand(tmuxTarget),
 			ContextUsedPct: -1,
 		}
-		if usedPct, usedTokens, windowSize, ok := helpers.ReadContextUsage(sessionID); ok {
-			nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = usedPct, usedTokens, windowSize
+		if usage, ok := helpers.ReadSessionContextUsage(sessionID, bs.SessionState.FindInfoByID(sessionID)); ok {
+			nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
 		}
 	}
 	// Keep the result inside the expandable tool details alongside its arguments.

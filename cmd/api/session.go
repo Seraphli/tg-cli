@@ -214,27 +214,20 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			return
 		}
 
-		// Build context usage strings
-		ctxPct := 0
-		ctxUsed := ""
-		ctxTotal := ""
-		if usedPct, usedTokens, windowSize, ok := helpers.ReadContextUsage(sessionID); ok {
-			ctxPct = usedPct
-			formatK := func(n int) string {
-				return fmt.Sprintf("%.1fk", float64(n)/1000)
-			}
-			ctxUsed = formatK(usedTokens)
-			ctxTotal = formatK(windowSize)
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		response := map[string]interface{}{
 			"target":        info.TmuxTarget,
-			"context_pct":   ctxPct,
-			"context_used":  ctxUsed,
-			"context_total": ctxTotal,
+			"context_pct":   0,
+			"context_used":  "",
+			"context_total": "",
 			"messages":      result,
-		})
+		}
+		if usage, ok := helpers.ReadSessionContextUsage(sessionID, info); ok {
+			response["context_pct"] = int(usage.Percent)
+			response["context_used"] = fmt.Sprintf("%.1fk", float64(usage.UsedTokens)/1000)
+			response["context_total"] = fmt.Sprintf("%.1fk", float64(usage.WindowSize)/1000)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(response)
 	})
 	mux.HandleFunc("/session/send", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

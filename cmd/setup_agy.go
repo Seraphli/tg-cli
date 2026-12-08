@@ -19,6 +19,7 @@ import (
 
 var agyEvents = []string{"SessionStart", "PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop"}
 var agyTitleWrapper = regexp.MustCompile(`^.+ (agy-title|statusline --backend agy) -- (` + agyTitleGroupPattern + `) "(` + agyTitleHexPattern + `)"$`)
+var agyFooterWrapper = regexp.MustCompile(`^'(?:[^']|'\\'')+' statusline --backend agy-footer -- (` + agyTitleGroupPattern + `)$`)
 
 func agyInstallGroup() string {
 	digest := sha256.Sum256([]byte(filepath.Clean(config.GetConfigDir())))
@@ -81,7 +82,7 @@ func agyJSON(value interface{}) json.RawMessage {
 	return data
 }
 
-func configureAGY(home, binary string, port int, uninstall bool) error {
+func configureAGY(home, binary string, port int, uninstall, enableFooter bool) error {
 	dir := helpers.AGYConfigDir(home)
 	if _, err := exec.LookPath("agy"); err != nil {
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
@@ -109,6 +110,7 @@ func configureAGY(home, binary string, port int, uninstall bool) error {
 	}
 	group := agyInstallGroup()
 	wrapped := agyTitleWrapper.FindStringSubmatch(original)
+	footerChanged := updateAGYFooter(settings, binary, group, enableFooter, uninstall)
 	if uninstall {
 		if _, ownsHooks := hooks[group]; ownsHooks {
 			delete(hooks, group)
@@ -116,24 +118,27 @@ func configureAGY(home, binary string, port int, uninstall bool) error {
 				return err
 			}
 		}
-		if len(wrapped) == 0 || wrapped[2] != group {
-			return nil
+		if len(wrapped) != 0 && wrapped[2] == group {
+			decoded, err := hex.DecodeString(wrapped[3])
+			if err != nil {
+				return err
+			}
+			if len(decoded) == 0 {
+				delete(title, "command")
+			} else {
+				title["command"] = agyJSON(string(decoded))
+			}
+			if len(title) == 0 {
+				delete(settings, "title")
+			} else {
+				settings["title"] = agyJSON(title)
+			}
+			return writeAGYConfig(settingsFile, settings)
 		}
-		decoded, err := hex.DecodeString(wrapped[3])
-		if err != nil {
-			return err
+		if footerChanged {
+			return writeAGYConfig(settingsFile, settings)
 		}
-		if len(decoded) == 0 {
-			delete(title, "command")
-		} else {
-			title["command"] = agyJSON(string(decoded))
-		}
-		if len(title) == 0 {
-			delete(settings, "title")
-		} else {
-			settings["title"] = agyJSON(title)
-		}
-		return writeAGYConfig(settingsFile, settings)
+		return nil
 	}
 
 	onboarding, err := readAGYConfig(onboardingFile)
@@ -171,7 +176,39 @@ func configureAGY(home, binary string, port int, uninstall bool) error {
 	if wrapped[1] == "agy-title" && wrapped[2] == group {
 		return writeAGYTitle(settingsFile, settings, title, agyStatuslineCommand(binary, group, wrapped[3]))
 	}
+	if footerChanged {
+		return writeAGYConfig(settingsFile, settings)
+	}
 	return nil
+}
+
+func updateAGYFooter(settings map[string]json.RawMessage, binary, group string, enable, uninstall bool) bool {
+	footer := make(map[string]json.RawMessage)
+	var prior string
+	if raw, exists := settings["statusLine"]; exists {
+		if json.Unmarshal(raw, &footer) != nil || json.Unmarshal(footer["command"], &prior) != nil {
+			return false
+		}
+		match := agyFooterWrapper.FindStringSubmatch(prior)
+		if len(match) == 0 || match[1] != group {
+			return false
+		}
+		if uninstall {
+			delete(settings, "statusLine")
+			return true
+		}
+	} else if !enable || uninstall {
+		return false
+	} else {
+		footer["type"] = agyJSON("command")
+	}
+	command := fmt.Sprintf("%s statusline --backend agy-footer -- %s", agyShellArg(binary), group)
+	if command == prior {
+		return false
+	}
+	footer["command"] = agyJSON(command)
+	settings["statusLine"] = agyJSON(footer)
+	return true
 }
 
 func readAGYTitle(settingsFile string, settings map[string]json.RawMessage) (map[string]json.RawMessage, string, error) {
@@ -196,7 +233,7 @@ func writeAGYTitle(settingsFile string, settings, title map[string]json.RawMessa
 	return writeAGYConfig(settingsFile, settings)
 }
 
-func migrateAGYTitle(home, binary string) error {
+func migrateAGYSettings(home, binary string) error {
 	settingsFile := filepath.Join(helpers.AGYConfigDir(home), "settings.json")
 	settings, err := readAGYConfig(settingsFile)
 	if err != nil {
@@ -208,8 +245,12 @@ func migrateAGYTitle(home, binary string) error {
 	}
 	wrapped := agyTitleWrapper.FindStringSubmatch(original)
 	group := agyInstallGroup()
-	if len(wrapped) == 0 || wrapped[1] != "agy-title" || wrapped[2] != group {
-		return nil
+	footerChanged := updateAGYFooter(settings, binary, group, false, false)
+	if len(wrapped) != 0 && wrapped[1] == "agy-title" && wrapped[2] == group {
+		return writeAGYTitle(settingsFile, settings, title, agyStatuslineCommand(binary, group, wrapped[3]))
 	}
-	return writeAGYTitle(settingsFile, settings, title, agyStatuslineCommand(binary, group, wrapped[3]))
+	if footerChanged {
+		return writeAGYConfig(settingsFile, settings)
+	}
+	return nil
 }

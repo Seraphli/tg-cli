@@ -77,7 +77,7 @@ func GetPaneLabel(tmuxTarget string, formatPaneID func(string) string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// DetectPermMode captures pane content and detects the current CC permission mode.
+// DetectPermMode reads the current permission mode from an agent pane.
 // Returns (mode, rawContent, error). Mode is one of: "default", "plan", "auto", "acceptEdits", "bypass", "question".
 func DetectPermMode(t injector.TmuxTarget) (string, string, error) {
 	if GetPaneCommand(injector.FormatTarget(t)) == "agy" {
@@ -88,7 +88,7 @@ func DetectPermMode(t injector.TmuxTarget) (string, string, error) {
 		if view.Mode == "" {
 			return "", "", fmt.Errorf("Antigravity mode is unavailable while its input box is closed")
 		}
-		return view.Mode, "", nil
+		return agyPermMode(t, view), "", nil
 	}
 	content, err := injector.CapturePane(t)
 	if err != nil {

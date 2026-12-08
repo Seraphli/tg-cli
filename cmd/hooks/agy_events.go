@@ -5,13 +5,27 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
+	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	tele "gopkg.in/telebot.v3"
 )
+
+var readNativeAGYContext = func(tmuxTarget, sessionID string, anchorStep int) (helpers.ContextUsage, error) {
+	target, err := injector.ParseTarget(tmuxTarget)
+	if err != nil {
+		return helpers.ContextUsage{}, err
+	}
+	client, _, err := helpers.OpenAGYClient(target)
+	if err != nil {
+		return helpers.ContextUsage{}, err
+	}
+	return client.ContextUsage(sessionID, anchorStep)
+}
 
 // handleAGYEvent runs on the Hook FIFO. Only events shared with the tool
 // notification path fall through after consuming any visible transcript text.
@@ -53,13 +67,21 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 			bs.InjectConfirm.NotifyUserPromptSubmit(p.TmuxTarget, p.Prompt)
 		}
 	}
-	send := func(kind, text string) {
-		if chat == nil || text == "" {
+	send := func(kind, text string, refreshContext bool) {
+		notify := chat != nil && text != ""
+		if !notify && !refreshContext {
 			return
 		}
-		resetCompactAndScheduleDelete(bs, p.SessionID)
+		if notify {
+			resetCompactAndScheduleDelete(bs, p.SessionID)
+		}
 		bs.MessageQueue.DispatchAsync(p.SessionID, "msg:agy-"+kind, func() error {
-			cb.SendEventNotification(bs, chat, chatID, p.SessionID, kind, p.Project, cwd, p.TmuxTarget, text, "", name, topic)
+			if refreshContext {
+				refreshAGYContext(p.SessionID, p.TmuxTarget, p.TranscriptPath, anchor, p.AGYAutoCompactOverride)
+			}
+			if notify {
+				cb.SendEventNotification(bs, chat, chatID, p.SessionID, kind, p.Project, cwd, p.TmuxTarget, text, "", name, topic)
+			}
 			return nil
 		})
 	}
@@ -103,7 +125,7 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 		cb.TypingLog("state: event=PreInvocation target=%s state=running", p.TmuxTarget)
 	case "PreToolUse":
 		if !progress.Stopped {
-			send("PreToolUse", visible())
+			send("PreToolUse", visible(), false)
 			watchAGYPermission(bs, p, chat, topic)
 		}
 		return progress.Stopped
@@ -132,22 +154,50 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 		body := visible()
 		if p.Error != "" || p.StopReason == "ERROR" {
 			if body != "" {
-				send("Stop", body)
+				send("Stop", body, false)
 			}
 			detail := p.Error
 			if detail == "" {
 				detail = p.StopReason
 			}
-			send("AgentError", "⚠️ Antigravity run error\n\n"+detail)
+			send("AgentError", "⚠️ Antigravity run error\n\n"+detail, false)
 		} else if compactTurn && p.StopReason != "USER_CANCELED" && progress.LastText == anchor.Step &&
 			slices.ContainsFunc(records, func(record helpers.AGYRecord) bool {
 				return record.Step > anchor.Step && record.Source == "SYSTEM" && record.Kind == "CHECKPOINT" && record.Status == "DONE"
 			}) {
-			send("Stop", "Conversation compacted.")
+			send("Stop", "Conversation compacted.", false)
 		} else {
-			send("Stop", body)
+			refreshContext := !compactAnchor && p.StopReason != "USER_CANCELED" && progress.LastText > anchor.Step
+			send("Stop", body, refreshContext)
 		}
 		bs.SessionWatch.Notify(name, stores.WatchEvent{Event: event, Agent: name, Summary: "Task completed", Detail: body})
 	}
 	return true
+}
+
+func refreshAGYContext(sessionID, tmuxTarget, transcriptPath string, anchor helpers.AGYRecord, override string) {
+	since, err := time.Parse(time.RFC3339Nano, anchor.Timestamp)
+	if err != nil || !helpers.ValidAGYID(sessionID) {
+		return
+	}
+	// Even if the transcript's timestamp is ahead of the local clock, keep official
+	// data recorded after this read starts.
+	if readStarted := time.Now(); since.After(readStarted) {
+		since = readStarted
+	}
+	if helpers.HasAGYOfficialContextSince(sessionID, since) {
+		return
+	}
+	usage, err := readNativeAGYContext(tmuxTarget, sessionID, anchor.Step)
+	if err != nil {
+		return
+	}
+	if threshold := helpers.AGYOverrideThreshold(override, usage.WindowSize); threshold > 0 {
+		usage.Percent = 100 * float64(usage.UsedTokens) / float64(threshold)
+		usage.WindowSize = threshold
+	}
+	latest, _, err := helpers.ReadAGYTurn(transcriptPath)
+	if err == nil && latest.Identity() == anchor.Identity() {
+		_ = helpers.WriteAGYContextEstimate(sessionID, usage, since)
+	}
 }

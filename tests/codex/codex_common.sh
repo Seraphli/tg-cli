@@ -19,11 +19,12 @@ codex_api_idle() {
 # it emits the default launch. The API key is NEVER placed on the command line — Codex reads it from the
 # inherited environment via env_key. Every token is printf %q-quoted so the inner TOML quotes survive the
 # send-keys -> pane-shell -> codex boundary intact (mirrors cc_common.sh's printf %q approach).
-# Both branches end with `--disable shell_snapshot`: codex 0.153.4 has that feature on by default and would
-# copy the shell environment, including CODEX_API_KEY, into $CODEX_HOME/shell_snapshots/*.sh.
+# Disable shell snapshots to keep CODEX_API_KEY out of $CODEX_HOME/shell_snapshots/*.sh.
 build_codex_launch() {
   local q
-  if [ -n "${CODEX_MODEL:-}" ] && [ -n "${CODEX_BASE_URL:-}" ] && [ -n "${CODEX_API_KEY:-}" ]; then
+  if [ "${1:-}" = config ]; then
+    printf -v q '%q ' env -u OPENAI_API_KEY -u OPENAI_BASE_URL codex --no-daemon --yolo --enable hooks --disable shell_snapshot
+  elif [ -n "${CODEX_MODEL:-}" ] && [ -n "${CODEX_BASE_URL:-}" ] && [ -n "${CODEX_API_KEY:-}" ]; then
     # JSON-encode the dynamic base_url: a JSON string is a valid TOML basic string, so the URL is preserved
     # byte-exact regardless of metacharacters.
     local base_url_toml
@@ -50,15 +51,18 @@ build_codex_launch() {
 start_codex() {
   local session_name="${1:-$E2E_SESSION}"
   local install_trap="${2:-true}"
+  local mode="${3:-}"
+  local -a pane_dir=()
+  if [ "$mode" = config ]; then pane_dir=(-c "$CC_WORKDIR"); fi
   E2E_SESSION="$session_name"
   export E2E_SESSION
   # Clean stale session state so bot doesn't confuse Codex pane with prior CC session
   rm -f "$TEST_CONFIG_DIR/sessions.json" 2>/dev/null || true
   $TMUX_TEST kill-session -t "=$E2E_SESSION" 2>/dev/null || true
-  $TMUX_TEST new-session -d -s "$E2E_SESSION" -e DISABLE_AUTOUPDATER=1
+  $TMUX_TEST new-session -d -s "$E2E_SESSION" -e DISABLE_AUTOUPDATER=1 "${pane_dir[@]}"
   E2E_PANE=$($TMUX_TEST list-panes -t "$E2E_SESSION" -F '#{pane_id}@#{socket_path}')
   export E2E_PANE
-  $TMUX_TEST send-keys -t "$E2E_SESSION" "$(build_codex_launch)"
+  $TMUX_TEST send-keys -t "$E2E_SESSION" "$(build_codex_launch "$mode")"
   sleep 1
   $TMUX_TEST send-keys -t "$E2E_SESSION" Enter
   echo "Waiting for Codex to start..."
@@ -85,12 +89,22 @@ start_codex() {
     echo "$PANE_CONTENT" | grep -qi "2\. Skip"
     _ps_update_skip=("${PIPESTATUS[@]}")
     set -eo pipefail
+    local trust_visible=false
+    if [ "$mode" = config ]; then
+      if [[ "$PANE_CONTENT" == *'Folder access'* && "$PANE_CONTENT" == *'1. Trust and continue'* ]]; then
+        [[ "$($TMUX_TEST display-message -p -t "${E2E_PANE%@*}" '#{pane_current_path}')" == "$CC_WORKDIR" ]] ||
+          fail 'Codex folder access dialog is outside the test workspace'
+        trust_visible=true
+      fi
+    elif [ "${_ps_trust[1]}" -eq 0 ]; then
+      trust_visible=true
+    fi
     local title api_idle stage
     title=$($TMUX_TEST display-message -t "${E2E_PANE%@*}" -p '#{pane_title}' 2>/dev/null || true)
     api_idle=$(codex_api_idle)
     # Determine which startup stage this snapshot is in (the loop handles 2 dialogs, then waits for idle).
     if   [ "$update_handled" = false ] && [ "${_ps_update_now[1]}" -eq 0 ] && [ "${_ps_update_skip[1]}" -eq 0 ]; then stage="update-dialog (about to skip 'Update available')"
-    elif [ "${_ps_trust[1]}" -eq 0 ]; then stage="trust-dialog (about to confirm 'Do you trust')"
+    elif [ "$trust_visible" = true ]; then stage="trust-dialog (about to confirm folder access)"
     elif [ "${_ps_hooks[1]}" -eq 0 ]; then stage="hooks-dialog (about to select 'Trust all and continue')"
     elif [ "$api_idle" = "True" ]; then stage="idle (codex ready -> will inject warmup)"
     else stage="wait-idle (booted, /session/idle=False, codex still busy)"
@@ -126,8 +140,8 @@ start_codex() {
       elapsed=$((elapsed + 2))
       continue
     fi
-    # "Do you trust the contents of this directory?" dialog: default option is "Yes, continue"; confirm.
-    if [ "$trust_handled" = false ] && [ "${_ps_trust[1]}" -eq 0 ]; then
+    # In both folder trust dialogs, the first option confirms trust.
+    if [ "$trust_handled" = false ] && [ "$trust_visible" = true ]; then
       $TMUX_TEST send-keys -t "$E2E_SESSION" C-m
       trust_handled=true
       echo "Codex trust dialog detected and confirmed at t=$elapsed"
@@ -143,7 +157,7 @@ start_codex() {
     # Guard: require a nonempty viewport with no visible dialog and idle==True for several consecutive
     # checks so any pending dialog has time to render and be handled first.
     local dialog_visible=false
-    if [ "${_ps_trust[1]}" -eq 0 ] || [ "${_ps_hooks[1]}" -eq 0 ] || { [ "${_ps_update_now[1]}" -eq 0 ] && [ "${_ps_update_skip[1]}" -eq 0 ]; }; then
+    if [ "$trust_visible" = true ] || [ "${_ps_hooks[1]}" -eq 0 ] || { [ "${_ps_update_now[1]}" -eq 0 ] && [ "${_ps_update_skip[1]}" -eq 0 ]; }; then
       dialog_visible=true
     fi
     if [ "$api_idle" = "True" ] && [ -n "$PANE_CONTENT" ] && [ "$dialog_visible" = false ]; then
@@ -215,7 +229,7 @@ stop_codex() {
 }
 
 _codex_phase_cleanup() {
-  local rc=$?
+  local rc="${1:-$?}"
   if [ -z "${_CODEX_PHASE_SESSION:-}" ]; then
     if [ "${E2E_ORCHESTRATED:-}" != "1" ]; then
       cleanup_sessions 2>/dev/null || true

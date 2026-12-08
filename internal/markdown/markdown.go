@@ -853,9 +853,8 @@ func stripBrAroundDetails(html string) string {
 // pen (🖊️ = U+1F58A U+FE0F) still matches via strings.HasPrefix (the bare rune is a prefix of both forms).
 var notificationLeadEmojis = []string{"🟢", "🔴", "💬", "🔧", "✅", "🔐", "❓", "🔔", "📨", "\U0001F58A"}
 
-// locationLeads are the metadata lines buildHeader emits at line 1+ (order-preserving), before the
-// optional 📊 Context line. They are the run-CONTINUATION set; the collapse ANCHOR (line 1) is NARROWER
-// — see CollapseSessionMetaWithID.
+// locationLeads continue the metadata run before the optional 📊 Context line. The run includes 🖥
+// for headers that place it before Context or omit Context. See CollapseSessionMetaWithID for the anchor.
 var locationLeads = []string{"📂 ", "👤 ", "🏷 ", "📟 ", "🖥 "}
 
 func isLocationLine(s string) bool {
@@ -867,18 +866,17 @@ func isLocationLine(s string) bool {
 	return false
 }
 
-// CollapseSessionMeta wraps the header metadata block (👤 sender, 📂 CWD, 📟 tmux, 🖥 CLI command, 📊
-// Context) of a rich notification in a default-collapsed <details> block, to save vertical space.
+// CollapseSessionMeta wraps the header metadata block (📂 CWD, 👤 sender, 🏷 kind, 📟 tmux, 📊 Context,
+// 🖥 CLI command) of a rich notification in a default-collapsed <details> block, to save vertical space.
 // Rich-path only: it is applied in the rich sender wrappers and never to the legacy fallback. It anchors
 // to HEADER POSITION — the block is wrapped ONLY when line 0 starts with a notification lead emoji AND
 // line 1 starts with "📂 " OR "👤 " (f29: a folder or sender line — the two lines buildHeader emits first;
 // a 📟 pane/🖥 CLI line at index 1 is NOT an anchor so a non-header notification like
 // "✅ Injected …\n📟 …" is never collapsed). The <summary> is a COMPACT context status
 // (📋 C:<pct> (<used>/<total>)) extracted from the 📊 Context line — falling back to the fixed 📋 Session
-// label when no context line is present. ALL metadata (the 👤/📂/📟/🖥 location lines first, then the full
-// 📊 Context line) lives INSIDE the block; only the body stays OUTSIDE. No-op for anything else
-// (stream/tool bodies, <pre> captures, pane-lead notifications), so a location-emoji lookalike deeper in
-// the body is never matched.
+// label when no context line is present. The block preserves the original metadata order and leaves
+// the body outside. The anchor keeps stream/tool bodies, <pre> captures, and pane-lead notifications
+// intact, including metadata-like text deeper in the body.
 func CollapseSessionMeta(text string) string {
 	return CollapseSessionMetaWithID(text, 0)
 }
@@ -905,36 +903,23 @@ func CollapseSessionMetaWithID(text string, msgID int64) string {
 	if !lead {
 		return text
 	}
-	// Contiguous metadata run from line 1: the location lines (📂/👤/📟/🖥 in buildHeader emission order),
-	// then an optional 📊 Context line.
-	metaEnd := 1
-	for metaEnd < len(lines) && isLocationLine(lines[metaEnd]) {
-		metaEnd++
-	}
-	locationLines := lines[1:metaEnd] // 📂/👤/📟/🖥 in emission order
-	end := metaEnd
-	contextLine := ""
-	if end < len(lines) && strings.HasPrefix(lines[end], "📊 Context: ") {
-		contextLine = lines[end]
+	end := 1
+	for end < len(lines) && isLocationLine(lines[end]) {
 		end++
 	}
-	// Summary = compact context status (📋 C:<pct> (<used>/<total>)) when the 📊 Context line is present,
-	// else the fixed 📋 Session label. The detail block holds the 📂/📟/🖥 location lines first, then the
-	// full 📊 Context line last (if any), matching the original unfolded header order. Only the body
-	// (lines[end:]) stays outside.
 	summary := "📋 Session"
-	detailLines := make([]string, 0, len(locationLines)+2)
-	if contextLine != "" {
-		summary = "📋 C:" + strings.TrimPrefix(contextLine, "📊 Context: ")
+	if end < len(lines) && strings.HasPrefix(lines[end], "📊 Context: ") {
+		summary = "📋 C:" + strings.TrimPrefix(lines[end], "📊 Context: ")
+		end++
+		if end < len(lines) && strings.HasPrefix(lines[end], "🖥 ") {
+			end++
+		}
 	}
-	// 🆔 message ID first (Feature 2), then the 📂/📟/🖥 location lines, then the 📊 Context line.
+	detailLines := make([]string, 0, end)
 	if msgID > 0 {
 		detailLines = append(detailLines, "🆔 #"+strconv.FormatInt(msgID, 10))
 	}
-	detailLines = append(detailLines, locationLines...)
-	if contextLine != "" {
-		detailLines = append(detailLines, contextLine)
-	}
+	detailLines = append(detailLines, lines[1:end]...)
 	block := "<details><summary>" + summary + "</summary>\n" + strings.Join(detailLines, "\n") + "\n</details>"
 	body := lines[end:]
 	// The collapsed <details> header replaces the old unfolded header, so the blank line that used to

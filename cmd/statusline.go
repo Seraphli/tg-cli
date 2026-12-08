@@ -42,12 +42,14 @@ func newStatuslineCommand() *cobra.Command {
 				return runStatusline(cmd, args)
 			case "agy":
 				return runAGYStatusline(cmd, args)
+			case "agy-footer":
+				return runAGYFooter(cmd, args)
 			default:
-				return fmt.Errorf("unknown statusline backend %q (expected cc or agy)", backend)
+				return fmt.Errorf("unknown statusline backend %q (expected cc, agy or agy-footer)", backend)
 			}
 		},
 	}
-	command.Flags().StringVar(&backend, "backend", "cc", "Statusline backend (cc or agy)")
+	command.Flags().StringVar(&backend, "backend", "cc", "Statusline backend (cc, agy or agy-footer)")
 	return command
 }
 
@@ -70,14 +72,13 @@ func runStatusline(cmd *cobra.Command, args []string) error {
 
 	var payload struct {
 		SessionID     string          `json:"session_id"`
-		Version       string          `json:"version"`
 		ContextWindow json.RawMessage `json:"context_window"`
 		RateLimits    json.RawMessage `json:"rate_limits"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil
 	}
-	if payload.SessionID == "" || payload.ContextWindow == nil {
+	if payload.SessionID == "" {
 		return nil
 	}
 
@@ -87,10 +88,10 @@ func runStatusline(cmd *cobra.Command, args []string) error {
 	}
 	saveData := map[string]interface{}{}
 	if payload.ContextWindow != nil {
-		json.Unmarshal(payload.ContextWindow, &saveData)
-	}
-	if payload.Version != "" {
-		saveData["cc_version"] = payload.Version
+		var fields map[string]interface{}
+		if json.Unmarshal(payload.ContextWindow, &fields) == nil && fields != nil {
+			saveData = fields
+		}
 	}
 	if len(payload.RateLimits) > 0 && string(payload.RateLimits) != "null" {
 		var rl map[string]interface{}
@@ -113,13 +114,12 @@ func runAGYStatusline(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	var state struct {
-		State string `json:"agent_state"`
-		ID    string `json:"conversation_id"`
-	}
-	if err := json.Unmarshal(data, &state); err != nil {
+	var payload agyStatuslinePayload
+	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
 	}
+	payload.publishContext()
+
 	prior, _ := hex.DecodeString(args[1])
 	title := "Antigravity"
 	if len(prior) != 0 {
@@ -131,12 +131,39 @@ func runAGYStatusline(cmd *cobra.Command, args []string) error {
 			title = strings.Join(strings.Fields(string(out)), " ")
 		}
 	}
-	if !helpers.ValidAGYID(state.ID) {
-		state.ID = ""
+	if mode := payload.titleMode(); mode != "" {
+		title += " [tg-cli-agy-mode:" + mode + "]"
 	}
-	if !agyTitleState.MatchString(state.State) {
-		state.State = "unknown"
+	if !helpers.ValidAGYID(payload.ConversationID) {
+		payload.ConversationID = ""
 	}
-	fmt.Fprintf(cmd.OutOrStdout(), "%s [tg-cli-agy:%s:%s]\n", title, state.State, state.ID)
+	if !agyTitleState.MatchString(payload.AgentState) {
+		payload.AgentState = "unknown"
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "%s [tg-cli-agy:%s:%s]\n", title, payload.AgentState, payload.ConversationID)
 	return nil
+}
+
+func (p agyStatuslinePayload) titleMode() string {
+	if len(p.CycleMode) != 0 {
+		var mode string
+		if err := json.Unmarshal(p.CycleMode, &mode); err == nil {
+			switch mode {
+			case "plan", "accept-edits", "default":
+				return mode
+			}
+		}
+		return ""
+	}
+	if p.AgentState == "idle" {
+		return "default"
+	}
+	if !helpers.ValidAGYID(p.ConversationID) {
+		return ""
+	}
+	title := helpers.GetPaneTitle(detectTmuxTarget())
+	if _, id := helpers.AGYTitleState(title); id == p.ConversationID {
+		return helpers.AGYTitleMode(title)
+	}
+	return ""
 }

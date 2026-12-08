@@ -34,6 +34,8 @@ type HookPayload struct {
 	Index                int             `json:"index"`
 	Final                bool            `json:"final"`
 	Delta                string          `json:"delta"`
+
+	AGYAutoCompactOverride string `json:"agy_auto_compact_override,omitempty"`
 }
 
 // ParseHookPayload reads and parses the hook payload from an HTTP request body.

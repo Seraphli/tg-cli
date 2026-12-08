@@ -213,6 +213,37 @@ These are set by `e2e_common.sh` and available in all phase files:
 
 ---
 
+## Live context usage checks
+
+Run each phase with the dedicated test bot and `E2E_FORUM_CHAT_ID` set to its test forum.
+Supply the endpoint, credentials, and model for each backend through the environment.
+Use a new private evidence directory for each run. It retains the native CLI data, the `session log`
+JSON, and the Telegram request and response after the temporary profile is cleaned up.
+
+CC, Codex, and Pi need builds that emit the native context data used by their phases. If the
+shared E2E pins lack those capabilities, set `PINNED_VERSIONS_ENV` to your own pins file.
+Use `PINNED_PREFIX` to select a separate tool directory. Make a compatible AGY build available
+on `PATH`.
+
+```bash
+export E2E_CONTEXT_CHECK=1
+SHELL=/bin/bash E2E_CONTEXT_EVIDENCE="$(mktemp -d)" tests/e2e.sh --backend cc --phase 21
+SHELL=/bin/bash E2E_CONTEXT_EVIDENCE="$(mktemp -d)" tests/e2e.sh --backend codex --phase 1
+E2E_CONTEXT_EVIDENCE="$(mktemp -d)" tests/e2e.sh --backend pi --phase 10
+E2E_CONTEXT_EVIDENCE="$(mktemp -d)" tests/e2e.sh --backend agy --phase 1
+```
+
+- CC uses `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, and `ANTHROPIC_MODEL`.
+- Codex uses a Responses endpoint through `CODEX_BASE_URL`, `CODEX_API_KEY`, and `CODEX_MODEL`.
+  The context check uses the standalone TUI (`--no-daemon`). After warmup, it uses the native
+  rollout's `last_token_usage.total_tokens` and `model_context_window` to verify the session log
+  and Telegram footer.
+- Pi uses `PI_E2E_BASE_URL`, `NEWAPI_E2E_KEY`, and `PI_E2E_MODEL`.
+- AGY uses `E2E_AGY_GEMINI_BASE_URL` and `E2E_AGY_GEMINI_API_KEY` for the isolated loopback Gemini relay.
+  Set `E2E_AGY_MODEL` to the model served by that relay.
+
+---
+
 ## How to Add a New Phase
 
 1. **Pick the next available integer** (currently: 20 for the next new phase)

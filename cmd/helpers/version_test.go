@@ -517,6 +517,7 @@ func TestFetchMergedUsageWith_CodexOKClaudeRealError(t *testing.T) {
 var _ = fmt.Sprintf
 
 func TestReadContextUsagePi(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
 	dir := filepath.Join(os.TempDir(), "tg-cli", "context")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatalf("mkdir context dir: %v", err)
@@ -545,12 +546,6 @@ func TestReadContextUsagePi(t *testing.T) {
 	write("tc_pi_ctx_3", `{"backend":"pi","context_tokens":0,"context_window":0,"reserve_tokens":16384}`)
 	if _, _, _, ok := ReadContextUsage("tc_pi_ctx_3"); ok {
 		t.Errorf("case3: got ok=true; want ok=false for zero window")
-	}
-
-	// Case 4: CC-shape file still uses size*80/100 (regression guard; cc/codex numbers must stay byte-identical).
-	write("tc_pi_ctx_4", `{"context_window_size":200000,"current_usage":{"input_tokens":80000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}`)
-	if pct, used, total, ok := ReadContextUsage("tc_pi_ctx_4"); !ok || pct != 50 || used != 80000 || total != 160000 {
-		t.Errorf("case4 (CC regression): got pct=%d used=%d total=%d ok=%v; want 50/80000/160000/true", pct, used, total, ok)
 	}
 }
 

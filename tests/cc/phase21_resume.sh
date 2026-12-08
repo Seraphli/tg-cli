@@ -10,7 +10,28 @@ ensure_infrastructure
 
 # Step A: Start CC, inject a prompt to create history
 LOG_BEFORE=$(wc -l < "$LOG_FILE")
+if [ "${E2E_CONTEXT_CHECK:-}" = 1 ]; then
+  source "${SCRIPT_DIR}/../common/context_usage.sh"
+  CC_NATIVE="$CONTEXT_EVIDENCE/cc-native.json"
+  ORIGINAL_STATUS=$(jq -er '.statusLine.command' "$TEST_SETTINGS")
+  printf -v CAPTURE_STATUS 'tee %q | %s' "$CC_NATIVE" "$ORIGINAL_STATUS"
+  jq --arg cmd "$CAPTURE_STATUS" '.statusLine.command = $cmd' "$TEST_SETTINGS" > "$TEST_SETTINGS.context"
+  mv "$TEST_SETTINGS.context" "$TEST_SETTINGS"
+fi
 start_claude "e2e-cc-21"
+
+if [ "${E2E_CONTEXT_CHECK:-}" = 1 ]; then
+  [[ -s "$CC_NATIVE" ]] || fail 'CC did not send native startup statusline data'
+  cp "$CC_NATIVE" "$CONTEXT_EVIDENCE/cc-startup-native.json"
+  jq -e '.context_window | .used_percentage == null and
+    .current_usage == null and (.total_input_tokens // 0) == 0' "$CC_NATIVE" >/dev/null || fail 'CC startup did not have an empty window'
+  e2e_tg_receipts_since "$LOG_BEFORE" | jq -ces --arg chat "$DEFAULT_CHAT_ID" '
+    map(select(.http == 200 and .ok and (.result.chat.id | tostring) == $chat and
+      (.request.rich_message.html // "" | contains("🟢 Session Started")))) | last |
+    select(.result.rich_message.blocks[1].summary == "📋 Session" and
+      (.request.rich_message.html | contains("📊 Context:") | not))' > "$CONTEXT_EVIDENCE/cc-startup-receipt.json" ||
+    fail 'CC startup notification did not show missing usage'
+fi
 
 pane_log "[resume] BEFORE warmup inject"
 inject_prompt "say hello"
@@ -35,6 +56,32 @@ if [ -z "$TEST_SID" ]; then
   exit 1
 fi
 echo "  Test session ID: $TEST_SID"
+
+if [ "${E2E_CONTEXT_CHECK:-}" = 1 ]; then
+  trap 'rc=$?; context_close || true; (exit "$rc") && _cc_phase_cleanup || _cc_phase_cleanup' EXIT
+  context_route "$TEST_SID" e2e-cc-ctx
+  cc_native_usage() {
+    jq -er --arg id "$TEST_SID" 'select(.session_id == $id) |
+      .context_window | select(.used_percentage != null and .total_input_tokens > 0 and .context_window_size > 0) |
+      [.used_percentage | floor] + [.total_input_tokens, .context_window_size] | @tsv' "$1"
+  }
+  BEFORE_NATIVE="$CONTEXT_EVIDENCE/cc-before-reply-native.json"
+  cp "$CC_NATIVE" "$BEFORE_NATIVE"
+  CONTEXT_BEFORE_USAGE=$(cc_native_usage "$BEFORE_NATIVE") || fail 'CC warmup lacks native usage fields'
+  ./tg-cli --config-dir "$TEST_CONFIG_DIR" session log --name e2e-cc-ctx --port "$TEST_PORT" \
+    --lines 5 --format json > "$CONTEXT_EVIDENCE/e2e-cc-ctx-CC_CONTEXT_READY-before-log.json"
+  LOG_BEFORE=$(wc -l < "$LOG_FILE")
+  inject_prompt "Reply with exactly CC_CONTEXT_READY. Do not use any tools."
+  wait_for_idle "$TIMEOUT" "$E2E_PANE"
+  VALUES=$(cc_native_usage "$CC_NATIVE") || fail 'CC reply lacks native usage fields'
+  read -r pct used total <<< "$VALUES"
+  context_verify "$LOG_BEFORE" e2e-cc-ctx CC_CONTEXT_READY "$pct" "$used" "$total"
+  jq --arg cmd "$ORIGINAL_STATUS" '.statusLine.command = $cmd' "$TEST_SETTINGS" > "$TEST_SETTINGS.context"
+  mv "$TEST_SETTINGS.context" "$TEST_SETTINGS"
+  context_close
+  trap '_cc_phase_cleanup' EXIT
+  exit 0
+fi
 
 # Step B: Exit CC
 LOG_BEFORE_EXIT=$(wc -l < "$LOG_FILE")

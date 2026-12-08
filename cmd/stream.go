@@ -302,6 +302,10 @@ func flushSession(bs *BotState, sessionID string, stop, force bool, mode flushDi
 	renderable := jobs[:0]
 	for _, j := range jobs {
 		if j.intent.Header.Event == "" {
+			var info *stores.SessionInfo
+			if bs.SessionState != nil {
+				info = bs.SessionState.FindInfoByID(sessionID)
+			}
 			j.intent.Header = notify.NotificationData{
 				Event:          "Message",
 				Project:        j.e.Project,
@@ -312,8 +316,10 @@ func flushSession(bs *BotState, sessionID string, stop, force bool, mode flushDi
 				CLICommand:     helpers.GetPaneCLICommand(j.e.TmuxTarget),
 				ContextUsedPct: -1,
 			}
-			if pct, used, win, ok := helpers.ReadContextUsage(sessionID); ok {
-				j.intent.Header.ContextUsedPct, j.intent.Header.ContextUsedTokens, j.intent.Header.ContextWindowSize = pct, used, win
+			if usage, ok := helpers.ReadSessionContextUsage(sessionID, info); ok {
+				j.intent.Header.ContextUsedPct = int(usage.Percent)
+				j.intent.Header.ContextUsedTokens = usage.UsedTokens
+				j.intent.Header.ContextWindowSize = usage.WindowSize
 			}
 		}
 		pages, err := buildStreamPages(j.intent, 0, 0, helpers.PageRich)

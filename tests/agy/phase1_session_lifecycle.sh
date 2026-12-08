@@ -2,6 +2,7 @@
 set -euo pipefail
 source "$(dirname "$0")/../e2e_common.sh"
 source "$(dirname "$0")/agy_common.sh"
+if [ "${E2E_CONTEXT_CHECK:-0}" = 1 ]; then source "$(dirname "$0")/../common/context_usage.sh"; fi
 
 [ -z "${ANTIGRAVITY_SERVER_CSRF_TOKEN:-}" ] || fail "TC1: the runner must not seed the native API credential"
 
@@ -69,6 +70,92 @@ print(json.dumps({"pid": pid, "log": str(log), "port": port, "credential_fingerp
                   "pane": pane, "shell_pid": shell_pid, "startup_files_consumed": True,
                   "native_foreground": True, "listener_owned": True}))
 PY
+}
+
+agy_context_check() {
+  local name=lifecycle-first marker=AGY_CONTEXT_BEGIN TIMEOUT=80
+  local id estimate pct used total anchor first_page page_count
+  jq -e '.statusLine.type == "command" and (.statusLine.command | contains("--backend agy-footer"))' \
+    "$AGY_CONFIG/settings.json" >/dev/null || fail "Antigravity managed footer was not installed"
+  agy_wait 10 "empty managed footer" agy_view_has 'Context —$'
+  agy_capture context-empty-footer
+  agy_turn "Start your reply with $marker. Then write 20 separate sentences of at least 12 words about lighthouse maintenance. Use the word lighthouse in every sentence. Do not use tools." "$marker"
+  id="$(agy_conversation)"
+  agy_bootstrap_check context
+  anchor="$(jq -ers --arg marker "$marker" 'first(.[] | select(.type == "USER_INPUT" and (.content | contains($marker)))).step_index' "$(agy_transcript "$id")")"
+  python3 - "$AGY_EVIDENCE/bootstrap-context.json" "$id" <<'PY' | jq -e --arg id "$id" --argjson anchor "$anchor" '
+    .trajectory | select(.cascadeId == $id) | .generatorMetadata
+    | map(select(.chatModel != null and any(.stepIndices[]?; . > $anchor))) | last
+    | .chatModel.chatStartMetadata.contextWindowMetadata
+    | select(.estimatedTokensUsed > 0 and .maxContextTokens > 0)
+    | {used:.estimatedTokensUsed, total:.maxContextTokens, pct:(100 * .estimatedTokensUsed / .maxContextTokens | floor)}
+  ' > "$AGY_EVIDENCE/native-context.json"
+import http.client
+import json
+from pathlib import Path
+import sys
+
+owner = json.loads(Path(sys.argv[1]).read_text())
+environment = dict(item.split(b"=", 1) for item in Path(f"/proc/{owner['pid']}/environ").read_bytes().split(b"\0") if b"=" in item)
+connection = http.client.HTTPConnection("127.0.0.1", owner["port"], timeout=3)
+connection.request("POST", "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory",
+                   json.dumps({"cascadeId": sys.argv[2]}),
+                   {"Content-Type": "application/json", "x-codeium-csrf-token": environment[b"ANTIGRAVITY_SERVER_CSRF_TOKEN"]})
+response = connection.getresponse()
+assert response.status == 200, f"Native trajectory HTTP status {response.status}"
+sys.stdout.buffer.write(response.read())
+PY
+  estimate="$AGY_EVIDENCE/native-context.json"
+  read -r pct used total < <(jq -r '[.pct, .used, .total] | @tsv' "$estimate")
+  agy_capture context-idle-footer
+  context_verify "$AGY_BEGIN" "$name" "$marker" "$pct" "$used" "$total" "$AGY_CHAT" "$AGY_TOPIC"
+
+  first_page="$(agy_tg "sendRichMessage.*Task Completed.*$marker")"
+  page_count="$(jq -er '[.result.reply_markup.inline_keyboard[][]?.text | capture("^1/(?<count>[0-9]+)$").count | tonumber | select(. > 1)][0]' <<< "$first_page")" ||
+    fail "Antigravity context reply did not paginate"
+  printf '%s\n' "$first_page" > "$AGY_EVIDENCE/context-page-1.json"
+  agy_mark
+  agy_click "$first_page" '▶️'
+  agy_expect_tg 'editMessageText.*Task Completed'
+  agy_tg 'editMessageText.*Task Completed' > "$AGY_EVIDENCE/context-page-2.json"
+  jq -e --argjson sent "$first_page" --arg label "2/$page_count" --arg marker "$marker" '
+    def blocks: .result.rich_message.blocks;
+    def details: blocks | map(select(.type == "details"));
+    def body: [blocks[2:][] | .. | objects | .text? | strings] | join("\n");
+    ($sent | body) as $first_body | body as $next_body |
+    .http == 200 and .ok and .result.message_id == $sent.result.message_id and .result.chat.id == $sent.result.chat.id
+    and any(.result.reply_markup.inline_keyboard[][]?; .text == $label)
+    and (details | length) == 1 and details == ($sent | details)
+    and ($first_body | contains($marker)) and ($next_body | contains($marker) | not)
+    and $next_body != $first_body and ($next_body | ascii_downcase | contains("lighthouse"))
+  ' "$AGY_EVIDENCE/context-page-2.json" >/dev/null || fail "Antigravity pagination lost the current reply or its context fold"
+  pass "Antigravity native trajectory, Telegram context and its next page, and session log agree"
+
+  agy_mark
+  agy_update '/bot_perm_plan'
+  agy_expect_tg 'Switched to plan mode'
+  $TMUX_TEST send-keys -t "$AGY_PANE" -l -- 'Context permission draft'
+  agy_wait 6 "native permission draft" agy_view_has '> Context permission draft'
+  agy_wait 10 "integer managed footer with draft" agy_view_has "Context $pct%$"
+  agy_capture context-filled-footer
+  agy_mark
+  agy_update '/bot_perm_status'
+  agy_expect_tg 'Current mode: plan'
+  agy_tg 'Current mode: plan' > "$AGY_EVIDENCE/context-plan-mode.json"
+  agy_view_has '> Context permission draft' || fail "Checking Plan disturbed the native draft"
+  agy_capture context-plan-draft
+  $TMUX_TEST send-keys -t "$AGY_PANE" C-u
+  agy_idle
+  agy_mark
+  agy_update '/bot_perm_default'
+  agy_expect_tg 'Switched to default mode'
+  agy_update '/bot_perm_status'
+  agy_expect_tg 'Current mode: default'
+  agy_tg_window > "$AGY_EVIDENCE/context-default-mode.jsonl"
+  [ "$(agy_session_pane "$name")" = "$AGY_PANE" ] && [ "$(agy_conversation)" = "$id" ] &&
+    [ "$(agy_pid)" = "$(jq -r .pid "$AGY_EVIDENCE/bootstrap-context.json")" ] ||
+    fail "Changing the Antigravity mode replaced the native pane, process or conversation"
+  pass "Antigravity shows integer context and reports Plan with a native draft, then switches to Default in the same pane"
 }
 
 agy_recovery_turn() {
@@ -200,6 +287,11 @@ jq -e '[to_entries[] | select(.key|startswith("tg-cli-"))]|length==1' "$AGY_CONF
   fail "TC1: repeated install added more than one hook group"
 
 agy_launch lifecycle-first "$first"
+if [ "${E2E_CONTEXT_CHECK:-0}" = 1 ]; then
+  agy_context_check
+  agy_close
+  exit 0
+fi
 agy_turn $'Reply with exactly AGY_LIFECYCLE_FIRST.\nDo not use any tools.' 'AGY_LIFECYCLE_FIRST'
 first_id="$(agy_conversation)"
 first_pid="$(agy_pid)"

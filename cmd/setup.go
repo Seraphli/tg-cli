@@ -353,6 +353,7 @@ func init() {
 	SetupCmd.Flags().IntVar(&setupPortFlag, "port", 0, "HTTP server port (overrides config)")
 	SetupCmd.Flags().BoolVar(&setupUninstallFlag, "uninstall", false, "Remove hooks for this instance")
 	SetupCmd.Flags().StringVar(&setupSettingsFlag, "settings", "", "Target settings file path (default: ~/.claude/settings.json)")
+	SetupCmd.Flags().Bool("agy-statusline", false, "Enable the Antigravity statusline when no custom statusline is configured")
 	SetupCmd.Flags().Bool("skip-tmux", false, "Skip tmux hook registration")
 	SetupCmd.Flags().String("tmux-server", "", "Tmux server socket name (for -L flag)")
 	SetupCmd.Flags().String("tmux-conf", "", "Custom tmux.conf path (default: ~/.tmux.conf)")
@@ -585,7 +586,8 @@ func runSetup(cmd *cobra.Command, args []string) {
 	} else {
 		fmt.Printf("Skill doc installed: %s\n", agentDocPath)
 	}
-	if err := configureAGY(home, hookBin, port, setupUninstallFlag); err != nil {
+	agyStatusline, _ := cmd.Flags().GetBool("agy-statusline")
+	if err := configureAGY(home, hookBin, port, setupUninstallFlag, agyStatusline); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: Antigravity setup failed: %v\n", err)
 	}
 	// Register Codex hooks (write to ~/.codex/hooks.json)

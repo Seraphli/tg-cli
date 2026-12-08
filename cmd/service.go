@@ -282,8 +282,8 @@ var serviceUpgradeCmd = &cobra.Command{
 		if err := InstallCCHooks(claudeSettingsPath, hookCommand); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: CC hooks sync failed: %v\n", err)
 		}
-		if err := migrateAGYTitle(home, binPath); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: AGY title migration failed: %v\n", err)
+		if err := migrateAGYSettings(home, binPath); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: AGY settings migration failed: %v\n", err)
 		}
 		if err := InstallPiExtension(home, port); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: pi extension sync failed: %v\n", err)

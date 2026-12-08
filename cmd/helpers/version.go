@@ -178,48 +178,6 @@ func isTokenExpired(expiresAt interface{}) bool {
 	return time.Now().After(expTime)
 }
 
-// ReadContextUsage reads context usage from the tg-cli context file for a session.
-func ReadContextUsage(sessionID string) (usedPct int, usedTokens int, windowSize int, ok bool) {
-	const autoCompactPct = 80
-	path := filepath.Join(os.TempDir(), "tg-cli", "context", sessionID+".json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0, 0, 0, false
-	}
-	var ctx map[string]interface{}
-	if err := json.Unmarshal(data, &ctx); err != nil {
-		return 0, 0, 0, false
-	}
-	// pi-shape context file: denominator is contextWindow - reserveTokens
-	// (distance to pi's auto-compaction), not the CC size*80/100 effective limit.
-	if backend, _ := ctx["backend"].(string); backend == "pi" {
-		tokens, _ := ctx["context_tokens"].(float64)
-		window, _ := ctx["context_window"].(float64)
-		reserve, _ := ctx["reserve_tokens"].(float64)
-		effLimit := window - reserve
-		if effLimit <= 0 {
-			return 0, 0, 0, false
-		}
-		pct := int(tokens / effLimit * 100)
-		return pct, int(tokens), int(effLimit), true
-	}
-	size, sizeOk := ctx["context_window_size"].(float64)
-	if !sizeOk {
-		return 0, 0, 0, false
-	}
-	currentUsage, cuOk := ctx["current_usage"].(map[string]interface{})
-	if !cuOk {
-		return 0, 0, 0, false
-	}
-	inputTokens, _ := currentUsage["input_tokens"].(float64)
-	cacheCreation, _ := currentUsage["cache_creation_input_tokens"].(float64)
-	cacheRead, _ := currentUsage["cache_read_input_tokens"].(float64)
-	used := inputTokens + cacheCreation + cacheRead
-	effectiveLimit := size * autoCompactPct / 100
-	pct := int(used / effectiveLimit * 100)
-	return pct, int(used), int(effectiveLimit), true
-}
-
 // ReadSessionCCVersion reads the CC current version from the tmux pane.
 // CC TUI shows "current: X.Y.Z · latest: A.B.C" near the bottom when update is available.
 // Returns empty if not found.

@@ -75,7 +75,7 @@ func decodeUpdates(data []byte) ([]tele.Update, error) {
 }
 
 // richHeaderBody splits the blocks of a rich message after the first details block: tg-cli puts its header
-// (first line, then the details block with the 📂 👤 🏷 📟 🖥 📊 lines) in front of the content. Without a details
+// (first line, then the details block with the 📂 👤 🏷 📟 📊 🖥 lines) in front of the content. Without a details
 // block the whole message is body.
 func richHeaderBody(blocks []any) (header, body string) {
 	for i, b := range blocks {

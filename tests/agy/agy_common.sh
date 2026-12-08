@@ -10,6 +10,7 @@ agy_sandbox() {
     http://127.0.0.1:*) ;;
     *) echo "Antigravity E2E requires a loopback Gemini relay." >&2; exit 1 ;;
   esac
+  [ "${E2E_CONTEXT_CHECK:-0}" = 1 ] ||
   [ "$(agy --version)" = "1.5.21" ] || { echo "Antigravity E2E requires agy 1.5.21." >&2; exit 1; }
   export AGY_EVIDENCE
   AGY_EVIDENCE="$(mktemp -d /tmp/tg-cli-agy-e2e.XXXXXXXX)"
@@ -29,24 +30,34 @@ agy_sandbox() {
 }
 
 agy_install() {
-  e2e_install --skip-tmux </dev/null
+  local options=(--skip-tmux)
+  if [ "${E2E_CONTEXT_CHECK:-0}" = 1 ]; then options+=(--agy-statusline); fi
+  e2e_install "${options[@]}" </dev/null
 }
 
 agy_setup() {
   export CODEX_HOME="$TEST_CONFIG_DIR/codex-home"
   export AGY_CONFIG="$HOME/.gemini/antigravity-cli"
   mkdir -p "$AGY_CONFIG" "$AGY_CONFIG/cache" "$CODEX_HOME" "$TEST_CLAUDE_CONFIG_DIR"
-  cat > "$AGY_CONFIG/settings.json" <<'JSON'
+  if [ "${E2E_CONTEXT_CHECK:-0}" = 1 ]; then
+    jq -n --arg model "${E2E_AGY_MODEL:?Set the Antigravity E2E model}" '
+      {modelProvider:"gemini",toolPermission:"always-proceed",customModelsConfig:{customModels:{
+        ($model):{modelName:("gemini-api://" + $model),label:$model}
+      }}}' > "$AGY_CONFIG/settings.json"
+  else
+    cat > "$AGY_CONFIG/settings.json" <<'JSON'
 {"modelProvider":"gemini","toolPermission":"always-proceed","customModelsConfig":{"customModels":{"deepseek-flash":{"modelName":"gemini-api://deepseek-flash","label":"DeepSeek Flash"}}}}
 JSON
+  fi
   agy_install
   agy_install
-  local model
+  local model rich_max=1400
+  if [ "${E2E_CONTEXT_CHECK:-0}" = 1 ]; then rich_max=850; fi
   model="$HOME/.local/share/whisper.cpp/models/ggml-large-v3-turbo.bin"
-  jq -n --arg model "$model" --arg whisper "$(command -v whisper-cli || true)" \
+  jq -n --arg model "$model" --arg whisper "$(command -v whisper-cli || true)" --argjson rich_max "$rich_max" \
     --argjson tools "$(tool_notify_list_json)" \
     '{voiceEngine:"whisper",whisperPath:$whisper,modelPath:$model,language:"en",
-      toolNotifyEnabled:true,toolNotifyList:$tools,paginationMaxRunes:1000,richMaxRunes:1400,
+      toolNotifyEnabled:true,toolNotifyList:$tools,paginationMaxRunes:1000,richMaxRunes:$rich_max,
       messageArchiveEnabled:false}' > "$TEST_CONFIG_DIR/config.json"
   unset TG_CLI_TELEGRAM_URL
   export GOOGLE_GEMINI_BASE_URL="$E2E_AGY_GEMINI_BASE_URL"
@@ -303,6 +314,9 @@ agy_idle() { agy_wait 25 "Antigravity idle" agy_ready; agy_capture ready; }
 
 agy_launch() {
   local name="$1" dir="$2" command="${3:-agy --model deepseek-flash}"
+  if [ "${E2E_CONTEXT_CHECK:-0}" = 1 ] && [ -z "${3:-}" ]; then
+    printf -v command 'agy --model %q' "$E2E_AGY_MODEL"
+  fi
   mkdir -p "$dir"
   agy_mark
   agy_update "/bot_new @$name #$dir $command"

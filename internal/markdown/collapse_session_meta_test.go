@@ -5,16 +5,31 @@ import (
 	"testing"
 )
 
-// A full notification header (status + 📂/📟/🖥 + 📊 Context + body) collapses ALL metadata into a
-// <details> block (Fix 12): the <summary> is the compact context status, the 📂/📟/🖥 location lines move
-// INSIDE first, then the full 📊 Context line last (matching the unfolded header order); only the status
-// line and body stay OUTSIDE.
+// A full notification header collapses its metadata in the original order and keeps the body outside.
 func TestCollapseSessionMeta_WrapsHeaderMetadata(t *testing.T) {
-	in := "✅ Task Completed\n📂 /path\n📟 %8@x\n🖥 claude\n📊 Context: 5%\n\nbody"
-	// The blank separator line between the collapsed header and the body is dropped (no more \n\n).
-	want := "✅ Task Completed\n<details><summary>📋 C:5%</summary>\n📂 /path\n📟 %8@x\n🖥 claude\n📊 Context: 5%\n</details>\nbody"
-	if got := CollapseSessionMeta(in); got != want {
-		t.Errorf("CollapseSessionMeta mismatch:\n got=%q\nwant=%q", got, want)
+	const lead = "✅ Task Completed\n"
+	const location = "📂 /path\n📟 %8@x\n"
+	const usage = "39% (315.9k/800.0k)"
+	const summary = lead + "<details><summary>📋 C:" + usage + "</summary>\n"
+	const body = "🖥 example from the body"
+	for _, tc := range []struct{ name, tail string }{
+		{"context before CLI", "📊 Context: " + usage + "\n🖥 claude"},
+		{"CLI before context", "🖥 claude\n📊 Context: " + usage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := lead + location + tc.tail + "\n\n" + body
+			metadata := location + tc.tail + "\n</details>\n" + body
+			want := summary + metadata
+			if got := CollapseSessionMeta(in); got != want {
+				t.Errorf("CollapseSessionMeta mismatch:\n got=%q\nwant=%q", got, want)
+			}
+			if got := CollapseSessionMetaWithID(in, 0); got != want {
+				t.Errorf("CollapseSessionMetaWithID with no ID:\n got=%q\nwant=%q", got, want)
+			}
+			if got, want := CollapseSessionMetaWithID(in, 42), summary+"🆔 #42\n"+metadata; got != want {
+				t.Errorf("CollapseSessionMetaWithID with an ID:\n got=%q\nwant=%q", got, want)
+			}
+		})
 	}
 }
 
@@ -138,31 +153,6 @@ func TestCollapseSessionMeta_PaneLeadNotCollapsed(t *testing.T) {
 		if strings.Contains(CollapseSessionMeta(in), "<details>") {
 			t.Errorf("pane-lead notification must not gain a details block: in=%q", in)
 		}
-	}
-}
-
-// Feature 2: CollapseSessionMetaWithID(msgID>0) inserts a "🆔 #<id>" line first inside the <details>
-// block (before the 📂/📟/🖥 location lines); msgID==0 (and plain CollapseSessionMeta) omit it.
-func TestCollapseSessionMetaWithID_AddsIDLine(t *testing.T) {
-	in := "🟢 Idle\n📂 /path\n📟 %14@sock\n🖥 claude\n📊 Context: 39%\n\nHello"
-	got := CollapseSessionMetaWithID(in, 42)
-	if !strings.Contains(got, "🆔 #42") {
-		t.Errorf("expected 🆔 #42 line; got=%q", got)
-	}
-	// The 🆔 line must be inside the details block and BEFORE the 📂 location line.
-	id := strings.Index(got, "🆔 #42")
-	summary := strings.Index(got, "</summary>")
-	cwd := strings.Index(got, "📂 /path")
-	closeIdx := strings.Index(got, "</details>")
-	if !(summary < id && id < cwd && cwd < closeIdx) {
-		t.Errorf("🆔 line must sit after <summary>, before 📂, inside <details>; got=%q", got)
-	}
-	// msgID==0 and the plain wrapper must NOT add the line.
-	if strings.Contains(CollapseSessionMetaWithID(in, 0), "🆔") {
-		t.Errorf("msgID==0 should not add an 🆔 line")
-	}
-	if strings.Contains(CollapseSessionMeta(in), "🆔") {
-		t.Errorf("CollapseSessionMeta should not add an 🆔 line")
 	}
 }
 

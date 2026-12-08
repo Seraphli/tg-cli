@@ -202,15 +202,12 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 		if len(askInput.Questions) == 0 {
 			return stores.SendResult{MainErr: errors.New("no questions in payload")}
 		}
-		ctxPct, ctxUsed, ctxWindow, ctxOk := helpers.ReadContextUsage(p.SessionID)
 		qData := notify.QuestionData{
 			Project: p.Project, CWD: cwdForRoute, TmuxTarget: p.TmuxTarget, Questions: askInput.Questions,
 			AgentName: agentName, CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget), ContextUsedPct: -1,
 		}
-		if ctxOk {
-			qData.ContextUsedPct = ctxPct
-			qData.ContextUsedTokens = ctxUsed
-			qData.ContextWindowSize = ctxWindow
+		if usage, ok := readHookContextUsage(bs, p); ok {
+			qData.ContextUsedPct, qData.ContextUsedTokens, qData.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
 		}
 		// Keep the descriptions and action card together in the session's Message FIFO.
 		var result stores.SendResult

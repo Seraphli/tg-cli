@@ -217,6 +217,7 @@ func TestStatuslineAGY(t *testing.T) {
 	}{
 		{name: "new", args: []string{"--backend", "agy", "--", group, prior}, input: input, want: "Custom title [tg-cli-agy:waiting:" + sid + "]\n"},
 		{name: "legacy", args: NormalizeStatuslineArgs([]string{"agy-title", "--", group, prior})[1:], input: input, want: "Custom title [tg-cli-agy:waiting:" + sid + "]\n"},
+		{name: "idle with omitted mode", args: []string{"--backend", "agy", "--", group, ""}, input: `{"agent_state":"idle","conversation_id":"` + sid + `"}`, want: "Antigravity [tg-cli-agy-mode:default] [tg-cli-agy:idle:" + sid + "]\n"},
 		{name: "invalid state and SID", args: []string{"--backend", "agy", "--", group, ""}, input: `{"agent_state":"bad state","conversation_id":"invalid"}`, want: "Antigravity [tg-cli-agy:unknown:]\n"},
 		{name: "malformed JSON", args: []string{"--backend", "agy", "--", group, ""}, input: "{", errorContains: "unexpected end of JSON input"},
 		{name: "oversize JSON", args: []string{"--backend", "agy", "--", group, ""}, input: `{"padding":"` + strings.Repeat("a", 1<<20) + `"}`, errorContains: "unexpected end of JSON input"},

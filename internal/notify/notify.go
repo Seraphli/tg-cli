@@ -1297,14 +1297,14 @@ func buildHeader(firstLine string, h HeaderInfo) []string {
 	if h.TmuxTarget != "" {
 		lines = append(lines, "📟 "+markdown.EscapeHTML(FormatPaneID(h.TmuxTarget)))
 	}
-	if h.CLICommand != "" {
-		lines = append(lines, "🖥 "+escapeHeaderField(h.CLICommand, 256))
-	}
 	if h.ContextUsedPct >= 0 {
 		used := float64(h.ContextUsedTokens)
 		usedStr := formatTokens(used)
 		totalStr := formatTokens(float64(h.ContextWindowSize))
 		lines = append(lines, fmt.Sprintf("📊 Context: %d%% (%s/%s)", h.ContextUsedPct, usedStr, totalStr))
+	}
+	if h.CLICommand != "" {
+		lines = append(lines, "🖥 "+escapeHeaderField(h.CLICommand, 256))
 	}
 	return lines
 }

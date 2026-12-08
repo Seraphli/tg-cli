@@ -3,6 +3,7 @@ package helpers
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -162,6 +164,10 @@ func (c *AGYClient) checkProcess() error {
 }
 
 func (c *AGYClient) call(method string, request, response any) error {
+	return c.callContext(context.Background(), method, request, response)
+}
+
+func (c *AGYClient) callContext(ctx context.Context, method string, request, response any) error {
 	if err := c.checkProcess(); err != nil {
 		return err
 	}
@@ -169,7 +175,7 @@ func (c *AGYClient) call(method string, request, response any) error {
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost, c.address+"/exa.language_server_pb.LanguageServerService/"+method, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.address+"/exa.language_server_pb.LanguageServerService/"+method, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -189,6 +195,55 @@ func (c *AGYClient) call(method string, request, response any) error {
 		}
 	}
 	return nil
+}
+
+// ContextUsage reads the current turn's latest model estimate from the native API.
+func (c *AGYClient) ContextUsage(sessionID string, anchorStep int) (ContextUsage, error) {
+	if !ValidAGYID(sessionID) || anchorStep < 0 {
+		return ContextUsage{}, fmt.Errorf("invalid Antigravity context query identity")
+	}
+	var response struct {
+		Trajectory struct {
+			CascadeID string `json:"cascadeId"`
+			Generator []struct {
+				Steps []int `json:"stepIndices"`
+				Chat  *struct {
+					Start struct {
+						Window struct {
+							Used *int `json:"estimatedTokensUsed"`
+							Size int  `json:"maxContextTokens"`
+						} `json:"contextWindowMetadata"`
+					} `json:"chatStartMetadata"`
+				} `json:"chatModel"`
+			} `json:"generatorMetadata"`
+		} `json:"trajectory"`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := c.callContext(ctx, "GetCascadeTrajectory", map[string]string{"cascadeId": sessionID}, &response); err != nil {
+		return ContextUsage{}, err
+	}
+	if err := c.checkProcess(); err != nil {
+		return ContextUsage{}, err
+	}
+	if response.Trajectory.CascadeID != sessionID {
+		return ContextUsage{}, fmt.Errorf("Antigravity native conversation changed")
+	}
+	for _, generator := range slices.Backward(response.Trajectory.Generator) {
+		if generator.Chat == nil || !slices.ContainsFunc(generator.Steps, func(step int) bool { return step > anchorStep }) {
+			continue
+		}
+		window := generator.Chat.Start.Window
+		if window.Size > 0 && window.Used != nil && *window.Used >= 0 {
+			return ContextUsage{
+				Percent:    100 * float64(*window.Used) / float64(window.Size),
+				UsedTokens: *window.Used,
+				WindowSize: window.Size,
+			}, nil
+		}
+		break
+	}
+	return ContextUsage{}, fmt.Errorf("Antigravity native context window is unavailable for this turn")
 }
 
 func (c *AGYClient) Step(sessionID string, index int) (AGYNativeStep, error) {
