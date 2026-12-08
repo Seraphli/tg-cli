@@ -86,7 +86,7 @@ func TestCaptureViewportCmdArgs(t *testing.T) {
 func TestCaptureViewportCancel(t *testing.T) {
 	orig := captureViewportCmd
 	defer func() { captureViewportCmd = orig }()
-	captureViewportCmd = func(ctx context.Context, target TmuxTarget) *exec.Cmd {
+	captureViewportCmd = func(ctx context.Context, target TmuxTarget, flags ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "sleep", "5")
 	}
 

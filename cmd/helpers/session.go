@@ -133,38 +133,48 @@ func IsSessionRunning(hookRunning *stores.HookRunningStateStore, tmuxTarget stri
 }
 
 // LiveBusyState classifies the current pane without writing to the busy store.
-// AGY uses the viewport directly. Other backends require a pane title before classification.
 func LiveBusyState(hookRunning *stores.HookRunningStateStore, tmuxTarget string) (stores.BusyState, string) {
-	backend := DetectBackend(tmuxTarget)
-	if backend == "agy" {
-		return busyStateFor(context.Background(), hookRunning, backend, tmuxTarget, "")
-	}
-	title := GetPaneTitle(tmuxTarget)
-	if title == "" {
-		return stores.BusyIdle, ""
-	}
-	return busyStateFor(context.Background(), hookRunning, backend, tmuxTarget, title)
+	state, countdown, _ := LiveBusyStateWithTitle(hookRunning, tmuxTarget)
+	return state, countdown
 }
 
-// busyStateFor classifies cc by the pane rules, pi by the hook store, codex by the pane title,
-// and agy by the spinner above the current input box. Compaction takes precedence for codex
-// (checked while the title spinner shows) and pi (checked every tick).
+// LiveBusyStateWithTitle also returns the title used to classify a live Codex pane.
+// AGY uses the viewport directly. Other backends require a pane title before classification.
+func LiveBusyStateWithTitle(hookRunning *stores.HookRunningStateStore, tmuxTarget string) (stores.BusyState, string, string) {
+	backend := DetectBackend(tmuxTarget)
+	var title string
+	if backend != "agy" {
+		title = GetPaneTitle(tmuxTarget)
+		if title == "" {
+			return stores.BusyIdle, "", ""
+		}
+	}
+	state, countdown := busyStateFor(context.Background(), hookRunning, backend, tmuxTarget, title)
+	if backend != "codex" {
+		title = ""
+	}
+	return state, countdown, title
+}
+
+// busyStateFor classifies cc and agy by the pane rules, codex by its live status
+// and pane title, and pi by its compaction line and hook store.
 func busyStateFor(ctx context.Context, hookRunning *stores.HookRunningStateStore, backend, tmuxTarget, title string) (stores.BusyState, string) {
 	switch backend {
 	case "cc":
 		return ccBusyFromContent(ctx, hookRunning, tmuxTarget)
 	case "codex":
-		if TitleIsBusy(backend, title) {
-			if viewport, _ := capturePane(ctx, tmuxTarget); codexCompacting(viewport) {
-				return stores.BusyCompacting, ""
-			}
+		titleBusy := TitleIsBusy(backend, title)
+		if !titleBusy && !IsCodexActionRequiredTitle(title) {
+			return stores.BusyIdle, ""
 		}
+		viewport, _ := capturePane(ctx, tmuxTarget, captureViewportANSI)
+		return codexBusyFromViewport(viewport, titleBusy), ""
 	case "pi":
-		if viewport, _ := capturePane(ctx, tmuxTarget); piCompacting(viewport) {
+		if viewport, _ := capturePane(ctx, tmuxTarget, captureViewport); piCompacting(viewport) {
 			return stores.BusyCompacting, ""
 		}
 	case "agy":
-		viewport, _ := capturePane(ctx, tmuxTarget)
+		viewport, _ := capturePane(ctx, tmuxTarget, captureViewport)
 		switch ParseAGYView(viewport).State {
 		case AGYCompacting:
 			return stores.BusyCompacting, ""
@@ -194,14 +204,17 @@ func storeOrTitleBusy(hookRunning *stores.HookRunningStateStore, backend, target
 	return TitleIsBusy(backend, title)
 }
 
-// TitleIsBusy is the pane-title busy classifier. cc no longer routes through here (LiveBusyState delegates
-// cc classification to the content classifier ccBusyFromContent: viewport box + spinner scan). The cc arm below is RETAINED solely for the
-// /session/idle start_codex readiness contract and the unit tests; codex (braille) and the pi run-state
-// store path are unchanged. It trims first: tmux #{pane_title} can carry surrounding whitespace and BOTH
-// rules are PREFIX rules, so leading whitespace would silently defeat them. cc is busy unless the title
-// starts with the "✳" idle marker; codex is busy when the title starts with a braille spinner frame
-// (U+2800–U+28FF, e.g. "⠙ project") and idle when it shows just the (possibly truncated) directory name —
-// the braille-prefix test is robust to title truncation, unlike comparing against basename(cwd).
+// IsCodexActionRequiredTitle identifies both blink frames of Codex's pending-action title.
+func IsCodexActionRequiredTitle(title string) bool {
+	header, _, _ := strings.Cut(title, "|")
+	header = strings.TrimSpace(header)
+	return header == "[ ! ] Action Required" || header == "[ . ] Action Required"
+}
+
+// TitleIsBusy classifies title prefixes after trimming surrounding whitespace.
+// CC is busy unless the title starts with the "✳" idle marker. Codex titles
+// starting with a braille spinner frame (U+2800–U+28FF) indicate work even if
+// the name is truncated.
 func TitleIsBusy(backend, title string) bool {
 	title = strings.TrimSpace(title)
 	if title == "" {

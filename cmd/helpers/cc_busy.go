@@ -121,24 +121,25 @@ func ccBusyFromViewport(viewport string, ccActive bool) (stores.BusyState, strin
 
 // captureViewport is the helper-local seam (#4) so unit tests can stub the capture.
 var captureViewport = injector.CaptureViewport
+var captureViewportANSI = injector.CaptureViewportANSIContext
 
 // capturePane captures the pane viewport (500ms bound). A bad target or a capture error gives no viewport, so
 // the pane makes no decision.
-func capturePane(ctx context.Context, tmuxTarget string) (string, error) {
+func capturePane(ctx context.Context, tmuxTarget string, capture func(context.Context, injector.TmuxTarget) (string, error)) (string, error) {
 	target, err := injector.ParseTarget(tmuxTarget)
 	if err != nil {
 		return "", err
 	}
 	ctx2, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	return captureViewport(ctx2, target)
+	return capture(ctx2, target)
 }
 
 // ccBusyFromContent captures the cc pane and classifies it. A bad target or a capture error gives no viewport,
 // so the pane makes no decision (ccActive or idle). An idle reading while the hook store says a turn runs
 // is written to bot.log (see diagnoseIdle).
 func ccBusyFromContent(ctx context.Context, hookRunning *stores.HookRunningStateStore, tmuxTarget string) (stores.BusyState, string) {
-	viewport, capErr := capturePane(ctx, tmuxTarget)
+	viewport, capErr := capturePane(ctx, tmuxTarget, captureViewport)
 	state, countdown := ccBusyFromViewport(viewport, hookRunning.CCActive(tmuxTarget, stores.CCBusyTTL))
 	if state == stores.BusyIdle {
 		diagnoseIdle(hookRunning, tmuxTarget, viewport, capErr)

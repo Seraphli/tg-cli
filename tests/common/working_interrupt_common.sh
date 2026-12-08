@@ -108,7 +108,9 @@ fi
 working_session="$session_name"
 case "$E2E_BACKEND" in
   cc) start_claude "$working_session" --dangerously-skip-permissions false ;;
-  codex) start_codex "$working_session" false ;;
+  codex)
+    if declare -F working_prepare_codex_catalog >/dev/null; then working_prepare_codex_catalog; fi
+    start_codex "$working_session" false ;;
   pi) start_pi "$working_session" false ;;
 esac
 export AGY_PANE="${E2E_PANE%@*}"
@@ -140,8 +142,9 @@ working_is_busy() { [ "$(check_session_idle "$E2E_PANE")" = busy ]; }
 working_is_idle() { [ "$(check_session_idle "$E2E_PANE")" = idle ]; }
 
 agy_mark
-agy_update "First say that you are starting the foreground sleep fixture. Then use your shell tool to run exactly: bash $(printf '%q' "$fixture_dir/sleeping_beauty.sh"). Keep it in the foreground and wait for it; do not background it, change the script, or create the prince-arrived file. This fixture is intentionally waiting to be interrupted from Telegram."
+agy_update "${working_prompt_prefix:-}First say that you are starting the foreground sleep fixture. Then use your shell tool to run exactly: bash $(printf '%q' "$fixture_dir/sleeping_beauty.sh"). Keep it in the foreground and wait for it; do not background it, change the script, or create the prince-arrived file. This fixture is intentionally waiting to be interrupted from Telegram."
 agy_wait 90 "real foreground fixture process" working_fixture_running || fail "Fixture tool never started"
+if declare -F working_check_native_question >/dev/null; then working_check_native_question; fi
 agy_wait 10 "native busy" working_is_busy || fail "Native CLI never became busy"
 agy_wait 20 "Working inline button" agy_working_has_button "$AGENT_NAME" || fail "Working has no Interrupt button"
 agy_capture native-working
@@ -190,13 +193,15 @@ agy_capture duplicate-working-rejected
 
 RESUMED="WORKING_${E2E_BACKEND^^}_RESUMED"
 agy_mark
-agy_update "The previous task is cancelled. Do not resume it or use tools. Reply with exactly $RESUMED."
+agy_update "The previous task is cancelled. Do not resume it or use tools. Reply with exactly $RESUMED${working_resumed_suffix:-.}"
 agy_expect_tg "Task Completed.*$RESUMED" 100 || fail "Session did not answer a new Telegram message after the interrupt"
 agy_wait 20 "native idle after resumed reply" working_is_idle
+if declare -F working_check_codex_history >/dev/null; then working_check_codex_history; fi
 agy_capture native-resumed
 [ "$(working_session_id)" = "$SESSION_ID" ] || fail "Follow-up reply changed the native session"
 agy_tg_window > "$AGY_EVIDENCE/resumed.jsonl"
 pass "$E2E_BACKEND: consumed button is stale and the same session replies normally afterward"
+if declare -F working_check_native_action_reset >/dev/null; then working_check_native_action_reset; fi
 
 validate_phase_inline "$E2E_PANE"
 if [ "$orchestrated" != 1 ]; then

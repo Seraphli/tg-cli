@@ -6,10 +6,34 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	tele "gopkg.in/telebot.v3"
 )
+
+// OwnsExclusiveSessionRoute checks the current session and the chat/topic shared by its route.
+func OwnsExclusiveSessionRoute(sessionState *stores.SessionStateStore, sessionID, target string, chatID int64, topicID int) bool {
+	sessions := sessionState.All()
+	owner, ok := sessions[sessionID]
+	if !ok || owner.TmuxTarget != target {
+		return false
+	}
+	chat, _, topic := ResolveChat(sessionState, target)
+	if chat == nil || chat.ID != chatID || topic != topicID {
+		return false
+	}
+	for id, session := range sessions {
+		if id == sessionID {
+			continue
+		}
+		chat, _, topic := ResolveChat(sessionState, session.TmuxTarget)
+		if chat != nil && chat.ID == chatID && topic == topicID {
+			return false
+		}
+	}
+	return true
+}
 
 // ChatInfo is the part of Telegram's getChat result the bind rules need.
 type ChatInfo struct {

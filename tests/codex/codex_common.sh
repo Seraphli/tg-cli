@@ -90,13 +90,13 @@ start_codex() {
     _ps_update_skip=("${PIPESTATUS[@]}")
     set -eo pipefail
     local trust_visible=false
-    if [ "$mode" = config ]; then
-      if [[ "$PANE_CONTENT" == *'Folder access'* && "$PANE_CONTENT" == *'1. Trust and continue'* ]]; then
+    if [[ "$PANE_CONTENT" == *'Folder access'* && "$PANE_CONTENT" == *'1. Trust and continue'* ]]; then
+      if [ "$mode" = config ]; then
         [[ "$($TMUX_TEST display-message -p -t "${E2E_PANE%@*}" '#{pane_current_path}')" == "$CC_WORKDIR" ]] ||
           fail 'Codex folder access dialog is outside the test workspace'
-        trust_visible=true
       fi
-    elif [ "${_ps_trust[1]}" -eq 0 ]; then
+      trust_visible=true
+    elif [ "$mode" != config ] && [ "${_ps_trust[1]}" -eq 0 ]; then
       trust_visible=true
     fi
     local title api_idle stage

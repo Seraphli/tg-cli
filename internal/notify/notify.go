@@ -1421,6 +1421,9 @@ func BuildNotificationText(data NotificationData) string {
 	case data.Event == "AgentError":
 		emoji = "⚠️"
 		status = "Run Error"
+	case data.Event == "CodexActionRequired":
+		emoji = "⚠️"
+		status = "Action Required"
 	default:
 		emoji = "✅"
 		status = "Task Completed"

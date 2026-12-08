@@ -843,8 +843,9 @@ func stripBrAroundDetails(html string) string {
 }
 
 // notificationLeadEmojis are the leading emojis of buildHeader-based notifications (BuildNotificationText
-// statusLine, BuildPermissionText, BuildQuestionText). CollapseSessionMeta only collapses a message whose
-// FIRST line starts with one of these — this excludes any message that happens to carry a "📂 " line,
+// statusLine, BuildPermissionText, BuildQuestionText). These leads match the first line of a notification.
+// The Action Required warning uses its full heading because other warnings share the same emoji.
+// Checking the heading excludes messages that happen to carry a "📂 " line,
 // preventing false positives. Cron (🔔 / 📨) and SessionSend (💬 / 📨) now flow through BuildNotificationText
 // with a neutral header, so their lead emojis are included here to collapse their metadata like other
 // notifications. Adding a new notification event with a new leading emoji requires adding it here
@@ -869,7 +870,7 @@ func isLocationLine(s string) bool {
 // CollapseSessionMeta wraps the header metadata block (📂 CWD, 👤 sender, 🏷 kind, 📟 tmux, 📊 Context,
 // 🖥 CLI command) of a rich notification in a default-collapsed <details> block, to save vertical space.
 // Rich-path only: it is applied in the rich sender wrappers and never to the legacy fallback. It anchors
-// to HEADER POSITION — the block is wrapped ONLY when line 0 starts with a notification lead emoji AND
+// to HEADER POSITION — the block is wrapped ONLY when line 0 has a recognized notification heading AND
 // line 1 starts with "📂 " OR "👤 " (f29: a folder or sender line — the two lines buildHeader emits first;
 // a 📟 pane/🖥 CLI line at index 1 is NOT an anchor so a non-header notification like
 // "✅ Injected …\n📟 …" is never collapsed). The <summary> is a COMPACT context status
@@ -893,7 +894,8 @@ func CollapseSessionMetaWithID(text string, msgID int64) string {
 	if len(lines) < 2 || (!strings.HasPrefix(lines[1], "📂 ") && !strings.HasPrefix(lines[1], "👤 ")) {
 		return text
 	}
-	lead := false
+	lead := lines[0] == "⚠️ Action Required" ||
+		strings.HasPrefix(lines[0], "⚠️ [") && strings.HasSuffix(lines[0], "] Action Required")
 	for _, e := range notificationLeadEmojis {
 		if strings.HasPrefix(lines[0], e) {
 			lead = true

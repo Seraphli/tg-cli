@@ -79,6 +79,10 @@ func NormalizeText(text string) string {
 
 // tmuxCmd builds a tmux command with optional server name (-L) and socket (-S) flags.
 func tmuxCmd(target TmuxTarget, args ...string) *exec.Cmd {
+	return exec.Command("tmux", tmuxArgs(target, args...)...)
+}
+
+func tmuxArgs(target TmuxTarget, args ...string) []string {
 	prefix := []string{"-u"}
 	if ServerName != "" {
 		prefix = append(prefix, "-L", ServerName)
@@ -86,7 +90,7 @@ func tmuxCmd(target TmuxTarget, args ...string) *exec.Cmd {
 	if target.Socket != "" {
 		prefix = append(prefix, "-S", target.Socket)
 	}
-	return exec.Command("tmux", append(prefix, args...)...)
+	return append(prefix, args...)
 }
 
 // globalTmuxCmd builds a tmux command with optional server name (-L) flag only (no target socket).
@@ -361,32 +365,30 @@ func CapturePane(target TmuxTarget) (string, error) {
 // EXACTLY (-u, optional -L ServerName, optional -S target.Socket) but OMITS the capture-pane scrollback
 // pair `-S -`, so it captures only the visible viewport (no scrollback history). It is a package-level
 // var so a test can stub it to assert construction/cancellation without invoking real tmux.
-var captureViewportCmd = func(ctx context.Context, target TmuxTarget) *exec.Cmd {
-	prefix := []string{"-u"}
-	if ServerName != "" {
-		prefix = append(prefix, "-L", ServerName)
-	}
-	if target.Socket != "" {
-		prefix = append(prefix, "-S", target.Socket)
-	}
-	args := append(prefix, "capture-pane", "-t", target.PaneID, "-p")
-	return exec.CommandContext(ctx, "tmux", args...)
+var captureViewportCmd = func(ctx context.Context, target TmuxTarget, flags ...string) *exec.Cmd {
+	args := append([]string{"capture-pane", "-t", target.PaneID, "-p"}, flags...)
+	return exec.CommandContext(ctx, "tmux", tmuxArgs(target, args...)...)
 }
 
 // CaptureViewport captures only the visible viewport of a tmux pane (no scrollback), honoring ctx for
 // cancellation/timeout.
 func CaptureViewport(ctx context.Context, target TmuxTarget) (string, error) {
-	out, err := captureViewportCmd(ctx, target).Output()
-	if err != nil {
-		return "", fmt.Errorf("capture-pane failed: %w", err)
-	}
-	return strings.TrimRight(string(out), "\n"), nil
+	return captureViewport(ctx, target)
 }
 
 // CaptureViewportANSI captures the visible viewport with escape sequences (capture-pane -e); reverse video (SGR 7),
 // which codex uses for the selected prompt, is visible only this way.
 func CaptureViewportANSI(target TmuxTarget) (string, error) {
-	out, err := tmuxCmd(target, "capture-pane", "-t", target.PaneID, "-p", "-e").Output()
+	return CaptureViewportANSIContext(context.Background(), target)
+}
+
+// CaptureViewportANSIContext captures the styled viewport with cancellation and timeout support.
+func CaptureViewportANSIContext(ctx context.Context, target TmuxTarget) (string, error) {
+	return captureViewport(ctx, target, "-e")
+}
+
+func captureViewport(ctx context.Context, target TmuxTarget, flags ...string) (string, error) {
+	out, err := captureViewportCmd(ctx, target, flags...).Output()
 	if err != nil {
 		return "", fmt.Errorf("capture-pane failed: %w", err)
 	}

@@ -33,7 +33,9 @@ func newBusyButtonRig(t *testing.T) (*BotState, *tgfake.Server, *stores.BusyStat
 	}
 	state := stores.BusyWorking
 	origLive, origFloat, origFlood := liveBusyState, helpers.FloatMarker, helpers.FloodBackoff
-	liveBusyState = func(*stores.HookRunningStateStore, string) (stores.BusyState, string) { return state, "20s" }
+	liveBusyState = func(*stores.HookRunningStateStore, string) (stores.BusyState, string, string) {
+		return state, "20s", ""
+	}
 	helpers.FloatMarker, helpers.FloodBackoff = helpers.NewFloatMarkerStore(), nil
 	t.Cleanup(func() { liveBusyState, helpers.FloatMarker, helpers.FloodBackoff = origLive, origFloat, origFlood })
 	s := tgfake.New(t)
@@ -450,8 +452,8 @@ func TestBusyTick_AGYApprovalPreservesWaitingUntilResolved(t *testing.T) {
 	original, originalFloat, originalFlood := liveBusyState, helpers.FloatMarker, helpers.FloodBackoff
 	helpers.FloatMarker, helpers.FloodBackoff = helpers.NewFloatMarkerStore(), nil
 	live := stores.BusyIdle
-	liveBusyState = func(_ *stores.HookRunningStateStore, _ string) (stores.BusyState, string) {
-		return live, ""
+	liveBusyState = func(_ *stores.HookRunningStateStore, _ string) (stores.BusyState, string, string) {
+		return live, "", ""
 	}
 	t.Cleanup(func() {
 		liveBusyState, helpers.FloatMarker, helpers.FloodBackoff = original, originalFloat, originalFlood
@@ -654,13 +656,13 @@ func TestBusyTick_StatusMessageOnlyForSingleSessionGroupRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	const idleTarget = "%6@/tmp/tg-cli-test-none"
-	busy := stores.BusyWorking
+	busy, codexTitle := stores.BusyWorking, ""
 	orig := liveBusyState
-	liveBusyState = func(_ *stores.HookRunningStateStore, target string) (stores.BusyState, string) {
+	liveBusyState = func(_ *stores.HookRunningStateStore, target string) (stores.BusyState, string, string) {
 		if target == idleTarget {
-			return stores.BusyIdle, ""
+			return stores.BusyIdle, "", codexTitle
 		}
-		return busy, ""
+		return busy, "", codexTitle
 	}
 	t.Cleanup(func() { liveBusyState = orig })
 	s := tgfake.New(t)
@@ -702,6 +704,40 @@ func TestBusyTick_StatusMessageOnlyForSingleSessionGroupRoute(t *testing.T) {
 	busy = stores.BusyIdle
 	runBusyTick(bs)
 	waitUntil(t, 2*time.Second, func() bool { return s.Count("deleteMessage") > 0 })
+
+	// Restored warnings stay quiet, and a new warning requires a current exclusive route at send time.
+	bs.MessageQueue = stores.NewSessionEventStore()
+	bs.SessionState.LoadFromFile()
+	checkWarning := func(title string, count int, afterTick func()) {
+		codexTitle = title
+		runBusyTick(bs)
+		if afterTick != nil {
+			afterTick()
+		}
+		for sid := range bs.SessionState.All() {
+			_ = bs.MessageQueue.Dispatch(sid, "test:drain-warning", func() error { return nil })
+		}
+		if got := s.Count("sendRichMessage"); got != count {
+			t.Fatalf("warning count after %q = %d, want %d", title, got, count)
+		}
+	}
+	const pending = "[ ! ] Action Required | project"
+	checkWarning(pending, 0, nil)
+	checkWarning("project", 0, nil)
+	release := make(chan struct{})
+	bs.MessageQueue.DispatchAsync("sess-1", "test:hold-warning", func() error { <-release; return nil })
+	checkWarning(pending, 0, func() {
+		routes.NameRouteMap["grp"] = config.NameRoute{ChatID: -1002, TopicID: 7}
+		bs.SessionState.Add("private-codex", "%7@/tmp/tg-cli-test-none", "/work", "")
+		routes.NameRouteMap["private-codex"] = config.NameRoute{ChatID: 5002}
+		err := config.SaveRoutes(routes)
+		close(release)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	checkWarning("project", 0, nil)
+	checkWarning(pending, 1, nil)
 }
 
 // TestBusyTick_CodexErrorTurnNotifies covers the end of a codex turn that ended on an API error: codex has no hook
@@ -717,7 +753,9 @@ func TestBusyTick_CodexErrorTurnNotifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	orig := liveBusyState
-	liveBusyState = func(*stores.HookRunningStateStore, string) (stores.BusyState, string) { return stores.BusyIdle, "" }
+	liveBusyState = func(*stores.HookRunningStateStore, string) (stores.BusyState, string, string) {
+		return stores.BusyIdle, "", ""
+	}
 	t.Cleanup(func() { liveBusyState = orig })
 	s := tgfake.New(t)
 	bs := &BotState{

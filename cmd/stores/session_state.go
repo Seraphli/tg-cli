@@ -15,13 +15,14 @@ import (
 
 // SessionInfo holds the tmux target, working directory, project dir, and agent name for a CC session.
 type SessionInfo struct {
-	TmuxTarget     string
-	CWD            string
-	ProjectDir     string
-	TranscriptPath string
-	Name           string
-	Backend        string
-	RouteLine      string // the "Route resolved" line last written for this session; not persisted (SessionEntry and save() stay as they are)
+	TmuxTarget          string
+	CWD                 string
+	ProjectDir          string
+	TranscriptPath      string
+	Name                string
+	Backend             string
+	RouteLine           string // the "Route resolved" line last written for this session; not persisted (SessionEntry and save() stay as they are)
+	codexActionRequired bool   // the current native warning episode has been observed; runtime only
 }
 
 // SessionEntry is the JSON-serializable form of SessionInfo.
@@ -99,7 +100,8 @@ func (s *SessionStateStore) Add(sessionID, tmuxTarget, cwd, transcriptPath strin
 	if transcriptPath != "" {
 		projectDir = filepath.Dir(transcriptPath)
 	}
-	s.sessions[sessionID] = SessionInfo{TmuxTarget: tmuxTarget, CWD: cwd, ProjectDir: projectDir, TranscriptPath: transcriptPath, Name: staleName}
+	s.sessions[sessionID] = SessionInfo{TmuxTarget: tmuxTarget, CWD: cwd, ProjectDir: projectDir, TranscriptPath: transcriptPath, Name: staleName,
+		codexActionRequired: s.sessions[sessionID].codexActionRequired}
 	s.mu.Unlock()
 	s.save()
 }
@@ -175,6 +177,19 @@ func (s *SessionStateStore) NoteRouteLine(sessionID, line string) bool {
 	return line != ""
 }
 
+// NoteCodexActionRequired observes a readable Codex title and reports entry into a new warning episode.
+func (s *SessionStateStore) NoteCodexActionRequired(sessionID, target string, required bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, ok := s.sessions[sessionID]
+	if !ok || info.TmuxTarget != target || info.codexActionRequired == required {
+		return false
+	}
+	info.codexActionRequired = required
+	s.sessions[sessionID] = info
+	return required
+}
+
 // Remove deletes a session entry, preserving the name for the next Add on the same pane.
 func (s *SessionStateStore) Remove(sessionID string) {
 	s.mu.Lock()
@@ -232,7 +247,8 @@ func (s *SessionStateStore) LoadFromFile() {
 	}
 	s.mu.Lock()
 	for sid, entry := range data {
-		s.sessions[sid] = SessionInfo{TmuxTarget: entry.TmuxTarget, CWD: entry.CWD, ProjectDir: entry.ProjectDir, TranscriptPath: entry.TranscriptPath, Backend: entry.Backend, Name: entry.Name}
+		// A restored pane may already have raised its warning. Wait for a readable normal title before rearming it.
+		s.sessions[sid] = SessionInfo{TmuxTarget: entry.TmuxTarget, CWD: entry.CWD, ProjectDir: entry.ProjectDir, TranscriptPath: entry.TranscriptPath, Backend: entry.Backend, Name: entry.Name, codexActionRequired: true}
 	}
 	s.mu.Unlock()
 	s.save()

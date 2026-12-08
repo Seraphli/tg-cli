@@ -120,9 +120,16 @@ func TestStoreOrTitleBusyPi(t *testing.T) {
 // agy: the spinner above the current input box and its cancel footer identify a running turn.
 func TestBusyStateFor(t *testing.T) {
 	var body string
-	orig := captureViewport
-	defer func() { captureViewport = orig }()
-	captureViewport = func(ctx context.Context, target injector.TmuxTarget) (string, error) { return body, nil }
+	var captures int
+	orig, origANSI := captureViewport, captureViewportANSI
+	defer func() { captureViewport, captureViewportANSI = orig, origANSI }()
+	captureViewport = func(context.Context, injector.TmuxTarget) (string, error) {
+		captures++
+		return body, nil
+	}
+	captureViewportANSI = captureViewport
+	const codexQuestion = "\n\x1b[2m• \x1b[0mQueued follow-up inputs\n\x1b[2m  ? \x1b[0;1m1 question\x1b[0m\n    \x1b[1mshift+←\x1b[0;2m to answer\x1b[0m\n\n\x1b[1m›\x1b[0m "
+	const codexWorking = "◦ \x1b[2mWorking\x1b[0m \x1b[2m(1s • \x1b[0;1mesc\x1b[0;2m to interrupt)\x1b[0m"
 	agyWorkingBox := agyTestInputBox(">", "esc to cancel    Test Model")
 	agyIdleTitle := "Antigravity [tg-cli-agy:idle:]"
 	agyIdleFooter := "? for shortcuts    Test Model"
@@ -135,6 +142,8 @@ func TestBusyStateFor(t *testing.T) {
 		{"cc no decision, CCActive fresh", "cc", "x", "no input box", false, stores.BusyWorking},
 		{"codex compacting", "codex", "⠙ proj", fixture(t, "../codex-busy/compacting-0160.txt"), false, stores.BusyCompacting},
 		{"codex normal turn, a compaction line in the history", "codex", "⠙ proj", fixture(t, "../codex-busy/working-quoted-0160.txt"), false, stores.BusyWorking},
+		{"codex question during work", "codex", "[ ! ] Action Required | project", codexWorking + codexQuestion, false, stores.BusyWorking},
+		{"codex question after quoted output", "codex", "[ . ] Action Required | project", "\x1b[2m• \x1b[0mWorking (1s • esc to interrupt)" + codexQuestion, false, stores.BusyIdle},
 		{"pi manual compaction, no store entry", "pi", "π - proj", fixture(t, "../pi-busy/compacting-manual-085.txt"), false, stores.BusyCompacting},
 		{"pi automatic compaction, store running", "pi", "π - proj", fixture(t, "../pi-busy/compacting-auto-085.txt"), true, stores.BusyCompacting},
 		{"pi normal turn, store running", "pi", "π - proj", fixture(t, "../pi-busy/working-085.txt"), true, stores.BusyWorking},
@@ -147,6 +156,7 @@ func TestBusyStateFor(t *testing.T) {
 		{"agy auto hint, idle title", "agy", agyIdleTitle, agyTestInputBox("> "+agyTestAutoHint, agyIdleFooter), false, stores.BusyIdle},
 	} {
 		body = c.viewport
+		captures = 0
 		store := stores.NewHookRunningStateStore()
 		store.RecordCCActivity("%1")
 		if c.piRunning {
@@ -154,6 +164,16 @@ func TestBusyStateFor(t *testing.T) {
 		}
 		if got, _ := busyStateFor(context.Background(), store, c.backend, "%1", c.title); got != c.want {
 			t.Errorf("%s: busyStateFor = %v, want %v", c.name, got, c.want)
+		}
+		if c.backend == "codex" && captures != 1 {
+			t.Errorf("%s: got %d captures, want 1", c.name, captures)
+		}
+	}
+	body = codexWorking + codexQuestion
+	for _, title := range []string{"project", "[ ! ] Action Required soon | project", ""} {
+		captures = 0
+		if got, _ := busyStateFor(context.Background(), nil, "codex", "%1", title); got != stores.BusyIdle || captures != 0 {
+			t.Errorf("idle title %q: got %v with %d captures, want idle without capturing", title, got, captures)
 		}
 	}
 }

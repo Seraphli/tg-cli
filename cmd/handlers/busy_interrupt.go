@@ -46,7 +46,7 @@ func handleBusyInterrupt(bs *types.BotState, c tele.Context) error {
 	}
 	sessionID, tmuxTarget := entry.SessionID, owner.TmuxTarget
 	stillOwner := func() bool {
-		return ownsBusyInterrupt(bs, sessionID, tmuxTarget, msg.Chat.ID, msg.ThreadID)
+		return helpers.OwnsExclusiveSessionRoute(bs.SessionState, sessionID, tmuxTarget, msg.Chat.ID, msg.ThreadID)
 	}
 	if !stillOwner() {
 		return respond(expired)
@@ -70,26 +70,4 @@ func handleBusyInterrupt(bs *types.BotState, c tele.Context) error {
 		return respond("💤 Agent is idle, nothing sent.")
 	}
 	return respond("⏹ Escape sent")
-}
-
-func ownsBusyInterrupt(bs *types.BotState, sessionID, target string, chatID int64, topicID int) bool {
-	sessions := bs.SessionState.All()
-	owner, ok := sessions[sessionID]
-	if !ok || owner.TmuxTarget != target {
-		return false
-	}
-	chat, _, topic := helpers.ResolveChat(bs.SessionState, target)
-	if chat == nil || chat.ID != chatID || topic != topicID {
-		return false
-	}
-	for id, session := range sessions {
-		if id == sessionID {
-			continue
-		}
-		chat, _, topic := helpers.ResolveChat(bs.SessionState, session.TmuxTarget)
-		if chat != nil && chat.ID == chatID && topic == topicID {
-			return false
-		}
-	}
-	return true
 }

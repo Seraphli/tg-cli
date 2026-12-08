@@ -20,7 +20,7 @@ import (
 )
 
 // liveBusyState classifies a session's pane; a variable so a test can answer without a live pane.
-var liveBusyState = helpers.LiveBusyState
+var liveBusyState = helpers.LiveBusyStateWithTitle
 
 // busyDisplayName returns the session name, or the tmux pane-id (the part of TmuxTarget before
 // "@") when the name is empty, so an unnamed session still renders a meaningful busy label.
@@ -111,11 +111,12 @@ func routeKey(chatID int64, topicID int) string {
 // routeSnapshot holds the per-key routing state for one 1s tick: how many registered sessions resolve to the
 // route, and the state, stall countdown and display name of the last one seen (the only one when sessions == 1).
 type routeSnapshot struct {
-	sessions  int
-	sessionID string
-	state     stores.BusyState
-	countdown string
-	name      string
+	sessions          int
+	sessionID         string
+	state             stores.BusyState
+	countdown         string
+	name              string
+	codexActionTarget string // set only when this tick observes a new native warning
 }
 
 // decideBusyAction decides what the busy manager should do for a given key this tick.
@@ -202,6 +203,22 @@ func notifyCodexTurnError(bs *BotState, sid string, info stores.SessionInfo) {
 	})
 }
 
+func notifyCodexActionRequired(bs *BotState, sid, target string, chatID int64, topicID int) {
+	bs.MessageQueue.DispatchAsync(sid, "msg:codex-action-required", func() error {
+		chatIDStr := strconv.FormatInt(chatID, 10)
+		if chatIDStr == pairing.GetDefaultChatID() || !helpers.OwnsExclusiveSessionRoute(bs.SessionState, sid, target, chatID, topicID) {
+			return nil
+		}
+		info := bs.SessionState.FindInfoByID(sid)
+		if info == nil || info.TmuxTarget != target {
+			return nil
+		}
+		sendEventNotification(bs, &tele.Chat{ID: chatID}, chatIDStr, sid, "CodexActionRequired", filepath.Base(info.CWD),
+			info.CWD, target, "Codex needs your attention. Open the terminal to take action.", "", busyDisplayName(info.Name, target), topicID)
+		return nil
+	})
+}
+
 // runBusyTick executes one 1s tick of the busy indicator manager.
 func runBusyTick(bs *BotState) {
 	now := time.Now()
@@ -216,7 +233,8 @@ func runBusyTick(bs *BotState) {
 	for sid, info := range bs.SessionState.All() {
 		target := info.TmuxTarget
 		prev, _ := bs.HookRunning.GetBusyState(target)
-		state, countdown := liveBusyState(bs.HookRunning, target)
+		state, countdown, codexTitle := liveBusyState(bs.HookRunning, target)
+		newCodexAction := codexTitle != "" && bs.SessionState.NoteCodexActionRequired(sid, target, helpers.IsCodexActionRequiredTitle(codexTitle))
 		if info.Backend == "agy" && bs.PendingWait != nil {
 			if pending, ok := bs.PendingWait.FindByTmuxTarget(target); ok && pending.SessionID == sid {
 				state, countdown = stores.BusyApproval, ""
@@ -249,21 +267,30 @@ func runBusyTick(bs *BotState) {
 		rs.sessions++
 		rs.sessionID = sid
 		rs.state, rs.countdown, rs.name = state, countdown, busyDisplayName(info.Name, target)
+		if newCodexAction {
+			rs.codexActionTarget = target
+		}
 	}
 	// Drop the stored state of targets no longer in SessionState (dead sessions).
 	bs.HookRunning.PruneBusyStates(seenTargets)
+
+	// Key set = UNION of snapshot keys and persisted keys so removed sessions still drive
+	// their old status to idle-delete.
+	allKeys := make(map[string]bool)
+	for k, rs := range snapshot {
+		allKeys[k] = true
+		if rs.sessions == 1 && rs.codexActionTarget != "" {
+			chatID, topicID := splitKey(k)
+			if chatID < 0 {
+				notifyCodexActionRequired(bs, rs.sessionID, rs.codexActionTarget, chatID, topicID)
+			}
+		}
+	}
 
 	cfg, err := config.LoadAppConfig()
 	if err != nil {
 		logger.Warn("busy indicator: LoadAppConfig failed: " + err.Error())
 		return
-	}
-
-	// Key set = UNION of snapshot keys and persisted keys so removed sessions still drive
-	// their old status to idle-delete.
-	allKeys := make(map[string]bool)
-	for k := range snapshot {
-		allKeys[k] = true
 	}
 	for _, e := range bs.BusyStatus.GetAll() {
 		allKeys[routeKey(e.ChatID, e.TopicID)] = true
