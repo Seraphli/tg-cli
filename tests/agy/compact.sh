@@ -1,5 +1,7 @@
 #!/bin/bash
 
+source "$(dirname "${BASH_SOURCE[0]}")/../common/context_usage.sh"
+
 agy_compact_prepare_update() {
   local name="$1" text="$2" input="$compact_work/$1-input.json"
   jq -e --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" --arg text "$text" '
@@ -77,6 +79,11 @@ agy_compact_prime() {
   sleep 0.35
   $TMUX_TEST send-keys -t "$AGY_PANE" C-m
   agy_expect_tg "Task Completed.*$reply"
+  if [ "${E2E_CONTEXT_CHECK:-0}" = 1 ]; then
+    agy_tg "Task Completed.*$reply" | jq -e '
+      .result.rich_message.blocks[1].summary | startswith("📋 C:")' >/dev/null ||
+      fail "TC5_COMPACT: ordinary reply $reply did not show native context"
+  fi
   agy_idle
   if [ -z "${compact_id:-}" ]; then
     compact_id="$(agy_conversation)"
@@ -167,6 +174,11 @@ agy_expect_tg 'Task Completed.*R17_COMPACT_INTERRUPT_RECOVERED'
 agy_idle
 sleep 3
 agy_compact_snapshot interrupt
+
+compaction_verify_receipts "$AGY_CHAT" "$AGY_TOPIC" compact 1 < "$compact_work/bare-telegram.jsonl" ||
+  fail "TC5_COMPACT: expected one successful compact notice in the topic without context"
+compaction_verify_receipts "$AGY_CHAT" "$AGY_TOPIC" compact 0 < "$compact_work/interrupt-telegram.jsonl" ||
+  fail "TC5_COMPACT: interrupted compact sent a success notice"
 
 python3 - "$compact_work" "$AGY_CHAT" "$AGY_TOPIC" "$compact_id" "$AGY_PANE" <<'PY' > "$compact_work/proof.json"
 from datetime import datetime

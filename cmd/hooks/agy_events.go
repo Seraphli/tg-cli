@@ -165,7 +165,7 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 			slices.ContainsFunc(records, func(record helpers.AGYRecord) bool {
 				return record.Step > anchor.Step && record.Source == "SYSTEM" && record.Kind == "CHECKPOINT" && record.Status == "DONE"
 			}) {
-			send("Stop", "Conversation compacted.", false)
+			queueCompactionNotice(bs, cb, p, chat, chatID, cwd, name, topic)
 		} else {
 			refreshContext := !compactAnchor && p.StopReason != "USER_CANCELED" && progress.LastText > anchor.Step
 			send("Stop", body, refreshContext)

@@ -11,6 +11,9 @@ import (
 	"github.com/Seraphli/tg-cli/internal/markdown"
 )
 
+// PostCompactEvent is the successful compaction event shared by all backends.
+const PostCompactEvent = "PostCompact"
+
 type NotificationData struct {
 	Event             string
 	Project           string
@@ -1408,9 +1411,8 @@ func BuildNotificationText(data NotificationData) string {
 			emoji = "💬"
 			status = "Message"
 		}
-	case data.Event == "Stop":
-		// f29 F: the Stop-direct-send turn-final message. Same output as the old default, made explicit so
-		// the position-based label (turn-final → Task Completed) is documented alongside the Message case.
+	case data.Event == "Stop" || data.Event == PostCompactEvent:
+		// Both a final reply and a successful compaction use the completed title.
 		emoji = "✅"
 		status = "Task Completed"
 	case data.Event == "AgentInterrupted":

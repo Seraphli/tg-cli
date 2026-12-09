@@ -85,8 +85,10 @@ func deliverEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, 
 		ToolName: toolName, AgentName: agentName, Backend: backend,
 		CLICommand: helpers.GetPaneCLICommand(tmuxTarget), ContextUsedPct: -1,
 	}
-	if usage, ok := helpers.ReadSessionContextUsage(sessionID, info); ok {
-		nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
+	if event != notify.PostCompactEvent {
+		if usage, ok := helpers.ReadSessionContextUsage(sessionID, info); ok {
+			nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
+		}
 	}
 	cfg, _ := config.LoadAppConfig()
 	if cfg.NotifyFormat != "raw" {

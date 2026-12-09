@@ -13,6 +13,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
+	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
 	tele "gopkg.in/telebot.v3"
 )
@@ -337,7 +338,11 @@ func TestAGYEventManualCompact(t *testing.T) {
 			default:
 				t.Error("compact Stop did not notify the watcher")
 			}
-			h.checkNotices(t, agyEventNotice{"Stop", tc.notice})
+			noticeEvent := "Stop"
+			if tc.record == "" {
+				noticeEvent = notify.PostCompactEvent
+			}
+			h.checkNotices(t, agyEventNotice{noticeEvent, tc.notice})
 		})
 	}
 }
@@ -375,7 +380,7 @@ func TestAGYEventManualCompactStaleHooks(t *testing.T) {
 	h.checkNotices(t)
 	h.readTurn(t)
 	h.event("Stop")
-	h.checkNotices(t, agyEventNotice{"Stop", "Conversation compacted."})
+	h.checkNotices(t, agyEventNotice{notify.PostCompactEvent, "Conversation compacted."})
 }
 
 func TestAGYEventManualCompactWithoutCompletionNotice(t *testing.T) {

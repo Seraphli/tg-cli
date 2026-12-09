@@ -22,6 +22,55 @@ context_close() {
     --data-urlencode "chat_id=$CONTEXT_CHAT" --data-urlencode "message_thread_id=$CONTEXT_TOPIC" >/dev/null
 }
 
+context_start_compaction() {
+  local pane="${E2E_PANE%@*}" before draft deadline=$((SECONDS + 5))
+  pane_log "Before native /compact"
+  before=$($TMUX_TEST capture-pane -pt "$pane")
+  $TMUX_TEST send-keys -lt "$pane" /compact
+  until draft=$($TMUX_TEST capture-pane -pt "$pane") && [ "$before" != "$draft" ] &&
+    rg -q '^\s*([❯›]\s*)?/compact\s*$' <<< "$draft"; do
+    (( SECONDS < deadline )) || fail "Native /compact draft did not appear"
+    sleep 0.2
+  done
+  $TMUX_TEST send-keys -t "$pane" Enter
+}
+
+context_wait_compaction_notice() {
+  local deadline=$((SECONDS + 50))
+  until e2e_tg_receipts_since "$1" | jq -es '
+    any(.[]; .http == 200 and .ok and
+      (.request.rich_message.html // .request.text // "" | contains("Conversation compacted.")))' >/dev/null; do
+    (( SECONDS < deadline )) || fail "No Telegram receipt for native compaction"
+    sleep 1
+  done
+}
+
+compaction_verify_receipts() {
+  jq -es --arg chat "$1" --arg topic "$2" --arg agent "$3" --argjson count "$4" '
+    def message: .request.rich_message.html // .request.text // "";
+    map(select(.http == 200 and .ok)) |
+    all(.[]; message | startswith("🟢 [" + $agent + "] Session Started") | not) and
+    (map(select(message | contains("Conversation compacted."))) |
+      length == $count and all(.[];
+        .method == "sendRichMessage" and
+        (.result.chat.id | tostring) == $chat and
+        (.result.message_thread_id | tostring) == $topic and
+        .result.message_id > 0 and
+        (message | startswith("✅ [" + $agent + "] Task Completed") and
+          contains("<summary>📋 Session</summary>") and (contains("📊 Context:") | not)) and
+        .result.rich_message.blocks[1].type == "details" and
+        .result.rich_message.blocks[1].summary == "📋 Session" and
+        (.result.rich_message.blocks[1] | tostring | contains("📊 Context:") | not)))' >/dev/null
+}
+
+context_assert_compaction() {
+  local evidence="$CONTEXT_EVIDENCE/$2-compaction-from-$1.jsonl"
+  e2e_tg_receipts_since "$1" > "$evidence"
+  compaction_verify_receipts "$CONTEXT_CHAT" "$CONTEXT_TOPIC" "$2" "$3" < "$evidence" ||
+    fail "$2: expected $3 compaction notice(s) with no context and no session start"
+  pass "$2: $3 compaction notice(s) with no context and no session start"
+}
+
 # Empty numeric fields expect the standard Session summary and missing usage fields.
 context_verify() {
   local evidence="$CONTEXT_EVIDENCE/$2-$3"

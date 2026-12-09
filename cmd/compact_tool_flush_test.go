@@ -415,7 +415,7 @@ func TestCompactTool_UserPromptSubmitClosesOpenMessage(t *testing.T) {
 
 // TestCompactTool_PendingEditBeforeMessageBelow: an agent makes tool calls, the second line is still inside the 5 s
 // window of the compact message, and then a message goes out below: a codex agent's reply, a question a cc agent
-// asks the boss, or the Session Started notice after a cc compaction (which also ends a held state). The pending
+// asks the boss, or the notice after a cc compaction (which also ends a held state). The pending
 // line is edited into the message above BEFORE the message below is sent.
 func TestCompactTool_PendingEditBeforeMessageBelow(t *testing.T) {
 	const question = `{"session_id":"sess-late","tmux_target":"%900","backend":"cc","tool_name":"AskUserQuestion","tool_input":{"questions":[{"header":"Card","question":"Which card first?","multiSelect":false,"options":[{"label":"One","description":"card one"},{"label":"Two","description":"card two"}]}]}}`
@@ -432,10 +432,11 @@ func TestCompactTool_PendingEditBeforeMessageBelow(t *testing.T) {
 			req, _ := http.NewRequestWithContext(ctx, "POST", rig.url+"/pending/connect?uuid=q1", strings.NewReader(question))
 			go http.DefaultClient.Do(req)
 		}},
-		{"session start", "cc", "Session Started", func(t *testing.T, rig *hookRig) {
-			// a /compact was the last item of a Force flush and its turn was interrupted
+		{"compaction", "cc", "Conversation compacted.", func(t *testing.T, rig *hookRig) {
+			// A Force flush held later input until the queued /compact ran.
 			rig.bs.InjectQueue.SetHeld("%900", 0)
-			rig.post("SessionStart", map[string]interface{}{"source": "compact"}) // Claude Code ran the queued /compact right after the Esc; the compaction ended
+			rig.post("SessionStart", map[string]interface{}{"source": "compact"})
+			rig.post("PostCompact", map[string]interface{}{"trigger": "manual"})
 		}},
 	}
 	for _, c := range cases {
@@ -462,7 +463,7 @@ func TestCompactTool_PendingEditBeforeMessageBelow(t *testing.T) {
 			if got := strings.Join(sent(), ", "); got != "edit with line 2, message below" {
 				t.Fatalf("Telegram saw %q, want the edit with line 2 before the message below", got)
 			}
-			// only the session start case sets the held mark; the SessionStart handler clears it before it dispatches the notice
+			// The compaction case sets the held mark, and SessionStart clears it.
 			if rig.bs.InjectQueue.Held("%900") {
 				t.Fatal("the target is still held after the compaction ended")
 			}

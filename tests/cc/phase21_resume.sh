@@ -15,7 +15,12 @@ if [ "${E2E_CONTEXT_CHECK:-}" = 1 ]; then
   CC_NATIVE="$CONTEXT_EVIDENCE/cc-native.json"
   ORIGINAL_STATUS=$(jq -er '.statusLine.command' "$TEST_SETTINGS")
   printf -v CAPTURE_STATUS 'tee %q | %s' "$CC_NATIVE" "$ORIGINAL_STATUS"
-  jq --arg cmd "$CAPTURE_STATUS" '.statusLine.command = $cmd' "$TEST_SETTINGS" > "$TEST_SETTINGS.context"
+  BLOCK_COMPACTION="$CONTEXT_EVIDENCE/block-cc-compaction"
+  printf -v PRE_COMPACT 'test ! -f %q || exit 2' "$BLOCK_COMPACTION"
+  jq --arg cmd "$CAPTURE_STATUS" --arg veto "$PRE_COMPACT" '
+    .statusLine.command = $cmd |
+    .hooks.PreCompact += [{matcher:"manual", hooks:[{type:"command", command:$veto}]}]' \
+    "$TEST_SETTINGS" > "$TEST_SETTINGS.context"
   mv "$TEST_SETTINGS.context" "$TEST_SETTINGS"
 fi
 start_claude "e2e-cc-21"
@@ -58,25 +63,53 @@ fi
 echo "  Test session ID: $TEST_SID"
 
 if [ "${E2E_CONTEXT_CHECK:-}" = 1 ]; then
-  trap 'rc=$?; context_close || true; (exit "$rc") && _cc_phase_cleanup || _cc_phase_cleanup' EXIT
+  trap 'rc=$?; rm -f "$BLOCK_COMPACTION"; context_close || true; (exit "$rc") && _cc_phase_cleanup || _cc_phase_cleanup' EXIT
   context_route "$TEST_SID" e2e-cc-ctx
   cc_native_usage() {
     jq -er --arg id "$TEST_SID" 'select(.session_id == $id) |
       .context_window | select(.used_percentage != null and .total_input_tokens > 0 and .context_window_size > 0) |
       [.used_percentage | floor] + [.total_input_tokens, .context_window_size] | @tsv' "$1"
   }
-  BEFORE_NATIVE="$CONTEXT_EVIDENCE/cc-before-reply-native.json"
-  cp "$CC_NATIVE" "$BEFORE_NATIVE"
-  CONTEXT_BEFORE_USAGE=$(cc_native_usage "$BEFORE_NATIVE") || fail 'CC warmup lacks native usage fields'
-  ./tg-cli --config-dir "$TEST_CONFIG_DIR" session log --name e2e-cc-ctx --port "$TEST_PORT" \
-    --lines 5 --format json > "$CONTEXT_EVIDENCE/e2e-cc-ctx-CC_CONTEXT_READY-before-log.json"
-  LOG_BEFORE=$(wc -l < "$LOG_FILE")
-  inject_prompt "Reply with exactly CC_CONTEXT_READY. Do not use any tools."
-  wait_for_idle "$TIMEOUT" "$E2E_PANE"
-  VALUES=$(cc_native_usage "$CC_NATIVE") || fail 'CC reply lacks native usage fields'
-  read -r pct used total <<< "$VALUES"
-  context_verify "$LOG_BEFORE" e2e-cc-ctx CC_CONTEXT_READY "$pct" "$used" "$total"
-  jq --arg cmd "$ORIGINAL_STATUS" '.statusLine.command = $cmd' "$TEST_SETTINGS" > "$TEST_SETTINGS.context"
+  for marker in CC_CONTEXT_READY CC_CONTEXT_AFTER; do
+    CONTEXT_BEFORE_USAGE=$(cc_native_usage "$CC_NATIVE" 2>/dev/null || true)
+    ./tg-cli --config-dir "$TEST_CONFIG_DIR" session log --name e2e-cc-ctx --port "$TEST_PORT" \
+      --lines 5 --format json > "$CONTEXT_EVIDENCE/e2e-cc-ctx-$marker-before-log.json"
+    LOG_BEFORE=$(wc -l < "$LOG_FILE")
+    inject_prompt "Reply with exactly $marker. Do not use any tools."
+    wait_for_idle "$TIMEOUT" "$E2E_PANE"
+    VALUES=$(cc_native_usage "$CC_NATIVE") || fail 'CC reply lacks native usage fields'
+    read -r pct used total <<< "$VALUES"
+    context_verify "$LOG_BEFORE" e2e-cc-ctx "$marker" "$pct" "$used" "$total"
+    if [ "$marker" = CC_CONTEXT_READY ]; then
+      canceled_mark=$(wc -l < "$LOG_FILE")
+      touch "$BLOCK_COMPACTION"
+      context_start_compaction
+      deadline=$((SECONDS + 15))
+      until $TMUX_TEST capture-pane -pt "${E2E_PANE%@*}" | rg 'Compaction blocked by PreCompact hook' >/dev/null; do
+        (( SECONDS < deadline )) || fail 'CC did not report native compaction cancellation'
+        sleep 0.2
+      done
+      pane_log "After canceled native /compact"
+      rm "$BLOCK_COMPACTION"
+      compact_mark=$(wc -l < "$LOG_FILE")
+      context_start_compaction
+      context_wait_compaction_notice "$compact_mark"
+      wait_for_idle "$TIMEOUT" "$E2E_PANE"
+      pane_log "After successful native /compact"
+      # CC can send the first reply before its statusline publishes fresh usage.
+      inject_prompt "Reply with exactly CC_CONTEXT_REFRESH. Do not use any tools."
+      wait_for_idle "$TIMEOUT" "$E2E_PANE"
+      deadline=$((SECONDS + 10))
+      until cc_native_usage "$CC_NATIVE" >/dev/null 2>&1; do
+        (( SECONDS < deadline )) || fail 'CC did not republish context after compaction'
+        sleep 0.2
+      done
+    fi
+  done
+  context_assert_compaction "$canceled_mark" e2e-cc-ctx 1
+  context_assert_compaction "$compact_mark" e2e-cc-ctx 1
+  jq --arg cmd "$ORIGINAL_STATUS" '.statusLine.command = $cmd | .hooks.PreCompact |= .[:-1]' \
+    "$TEST_SETTINGS" > "$TEST_SETTINGS.context"
   mv "$TEST_SETTINGS.context" "$TEST_SETTINGS"
   context_close
   trap '_cc_phase_cleanup' EXIT

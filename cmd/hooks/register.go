@@ -138,6 +138,8 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 				return nil
 			}
 			switch event {
+			case notify.PostCompactEvent:
+				queueCompactionNotice(bs, cb, p, chat, chatID, cwdForRoute, hookAgentName, hookTopicID)
 			case "SessionStart":
 				// Skip temp usage sessions
 				if p.TmuxTarget != "" {
@@ -156,23 +158,19 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 				if chat == nil || p.TmuxTarget == "" {
 					return nil
 				}
-				var body string
-				if p.Source == "resume" && p.TranscriptPath != "" {
-					body = helpers.ReadLastAssistantText(p.TranscriptPath)
-				}
-				// A SessionStart inside a running session (after a compaction) closes the open compact tool message, its
-				// pending lines edited in first: the notice goes out below it and the next tool line starts a new message.
 				resetCompactAndScheduleDelete(bs, p.SessionID)
-				// §I3: SessionStart is the ~20-min registration blocker under a TG flood — route the send onto
-				// the Message FIFO (DispatchAsync) instead of sending inline on the Hook FIFO. The enqueue onto a
-				// fresh/empty per-session queue is instant, so registration below proceeds regardless of flood.
-				ssChat := chat
-				ssChatID := chatID
-				ssBody := body
-				bs.MessageQueue.DispatchAsync(p.SessionID, "msg:sessionstart-notify", func() error {
-					cb.SendEventNotification(bs, ssChat, ssChatID, p.SessionID, "SessionStart", p.Project, cwdForRoute, p.TmuxTarget, ssBody, "", hookAgentName, hookTopicID)
-					return nil
-				})
+				// The native PostCompact event owns the completion notice.
+				if p.Source != "compact" {
+					var body string
+					if p.Source == "resume" && p.TranscriptPath != "" {
+						body = helpers.ReadLastAssistantText(p.TranscriptPath)
+					}
+					// Send on the Message FIFO so Telegram I/O does not delay registration.
+					bs.MessageQueue.DispatchAsync(p.SessionID, "msg:sessionstart-notify", func() error {
+						cb.SendEventNotification(bs, chat, chatID, p.SessionID, "SessionStart", p.Project, cwdForRoute, p.TmuxTarget, body, "", hookAgentName, hookTopicID)
+						return nil
+					})
+				}
 				// Migrate route BEFORE Add() — Add() removes stale same-pane sessions
 				if p.TmuxTarget != "" && p.SessionID != "" {
 					for oldSID, oldInfo := range bs.SessionState.All() {
@@ -900,6 +898,17 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 			return nil
 		})
 		w.WriteHeader(200)
+	})
+}
+
+func queueCompactionNotice(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, chat *tele.Chat, chatID, cwd, name string, topic int) {
+	if chat == nil || p.SessionID == "" || p.TmuxTarget == "" {
+		return
+	}
+	resetCompactAndScheduleDelete(bs, p.SessionID)
+	bs.MessageQueue.DispatchAsync(p.SessionID, "msg:compaction-notice", func() error {
+		cb.SendEventNotification(bs, chat, chatID, p.SessionID, notify.PostCompactEvent, p.Project, cwd, p.TmuxTarget, "Conversation compacted.", "", name, topic)
+		return nil
 	})
 }
 

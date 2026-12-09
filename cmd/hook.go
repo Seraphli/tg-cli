@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/spf13/cobra"
 )
 
@@ -145,12 +146,17 @@ func runHook(cmd *cobra.Command, args []string) {
 	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 		hookExit(1, fmt.Sprintf("JSON parse error: %v", err))
 	}
-	hookLog("CC stdin payload: %s", raw)
 	// Extract event name
 	event, _ := payload["hook_event_name"].(string)
 	if event == "" {
 		hookExit(1, "no hook_event_name in payload")
 	}
+	if event == notify.PostCompactEvent && hookBackendFlag == "cc" {
+		delete(payload, "compact_summary")
+		data, _ := json.Marshal(payload)
+		raw = string(data)
+	}
+	hookLog("CC stdin payload: %s", raw)
 	hookLog("event=%s", event)
 	// Add computed fields (CC doesn't include these)
 	payload["tmux_target"] = detectTmuxTarget()

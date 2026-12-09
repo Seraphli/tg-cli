@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/spf13/cobra"
 )
 
@@ -112,6 +113,67 @@ func MigrateClaudeSettings(settingsPath string) error {
 	return nil
 }
 
+// syncTGCliHookGroups replaces the installed command in its existing slot
+// when possible. Codex keys hook trust by group and handler position.
+func syncTGCliHookGroups(existing, template []interface{}, backend string) []interface{} {
+	var replacement interface{}
+	var replacementCommand string
+	if len(template) > 0 {
+		group := template[0].(map[string]interface{})
+		replacement = group["hooks"].([]interface{})[0]
+		replacementCommand, _ = replacement.(map[string]interface{})["command"].(string)
+	}
+	result := make([]interface{}, 0, len(existing)+len(template))
+	for _, entry := range existing {
+		group, _ := entry.(map[string]interface{})
+		handlers, _ := group["hooks"].([]interface{})
+		if len(handlers) == 0 {
+			result = append(result, entry)
+			continue
+		}
+		kept := make([]interface{}, 0, len(handlers))
+		for _, handler := range handlers {
+			h, _ := handler.(map[string]interface{})
+			command, _ := h["command"].(string)
+			owned := command != "" && (command == replacementCommand || isTGCliHookCommand(command, backend))
+			if !owned {
+				kept = append(kept, handler)
+			} else if replacement != nil {
+				kept = append(kept, replacement)
+				replacement = nil
+			}
+		}
+		if len(kept) != 0 {
+			group["hooks"] = kept
+			result = append(result, group)
+		}
+	}
+	if replacement != nil {
+		result = append(result, template...)
+	}
+	return result
+}
+
+func isTGCliHookCommand(command, backend string) bool {
+	prefix, args, found := strings.Cut(command, " hook --port ")
+	if !found {
+		return false
+	}
+	bin, dir, _ := strings.Cut(prefix, " --config-dir ")
+	if strings.ContainsAny(bin, " \t\r\n|&;") {
+		return false
+	}
+	bin = filepath.Base(bin)
+	if !strings.Contains(bin, "tg-cli") {
+		return false
+	}
+	_, commandBackend, explicitBackend := strings.Cut(args, " --backend ")
+	if !explicitBackend {
+		commandBackend = "cc"
+	}
+	return backend == commandBackend && (backend == "codex" || dir == config.ConfigDir)
+}
+
 // mergeCCHooks merges the embedded cc.json hook entries into settings["hooks"], replacing this
 // instance's tg-cli hook entries (matched by --config-dir per config.ConfigDir) while preserving
 // user-added non-tg-cli entries and other instances' tg-cli entries. Hooks only (not permissions/
@@ -127,29 +189,8 @@ func mergeCCHooks(settings map[string]interface{}, hookCommand string) {
 	if ccHooks, ok := ccConfig["hooks"].(map[string]interface{}); ok {
 		for event, ourEntries := range ccHooks {
 			existing, _ := hooks[event].([]interface{})
-			filtered := []interface{}{}
-			for _, h := range existing {
-				hJSON, _ := json.Marshal(h)
-				hStr := string(hJSON)
-				if !strings.Contains(hStr, "tg-cli") {
-					filtered = append(filtered, h)
-					continue
-				}
-				if config.ConfigDir != "" {
-					if strings.Contains(hStr, "--config-dir "+config.ConfigDir) {
-						continue
-					}
-				} else {
-					if !strings.Contains(hStr, "--config-dir") {
-						continue
-					}
-				}
-				filtered = append(filtered, h)
-			}
-			if ourList, ok := ourEntries.([]interface{}); ok {
-				filtered = append(filtered, ourList...)
-			}
-			hooks[event] = filtered
+			ourList, _ := ourEntries.([]interface{})
+			hooks[event] = syncTGCliHookGroups(existing, ourList, "cc")
 		}
 	}
 	settings["hooks"] = hooks
@@ -194,19 +235,8 @@ func InstallCodexHooks(home, hookCommand string) error {
 		}
 		for event, ourEntries := range ourHooksMap {
 			existing, _ := existingHooksMap[event].([]interface{})
-			// Filter out existing tg-cli entries
-			filtered := []interface{}{}
-			for _, e := range existing {
-				eJSON, _ := json.Marshal(e)
-				if !strings.Contains(string(eJSON), "tg-cli") {
-					filtered = append(filtered, e)
-				}
-			}
-			// Add our entries
-			if ourList, ok := ourEntries.([]interface{}); ok {
-				filtered = append(filtered, ourList...)
-			}
-			existingHooksMap[event] = filtered
+			ourList, _ := ourEntries.([]interface{})
+			existingHooksMap[event] = syncTGCliHookGroups(existing, ourList, "codex")
 		}
 		codexHooks["hooks"] = existingHooksMap
 	}
@@ -223,6 +253,12 @@ func InstallCodexHooks(home, hookCommand string) error {
 		json.Unmarshal(newCodexHooksJSON, &newCH)
 		if events := changedHookEvents(oldCH, newCH); len(events) > 0 {
 			fmt.Printf("Codex hooks updated (%s): %s\n", codexHooksPath, strings.Join(events, ", "))
+			for _, event := range events {
+				if event == notify.PostCompactEvent {
+					fmt.Println("Use /hooks in Codex to trust the tg-cli PostCompact hook.")
+					break
+				}
+			}
 		} else {
 			fmt.Printf("Codex hooks updated (%s)\n", codexHooksPath)
 		}
@@ -426,26 +462,7 @@ func runSetup(cmd *cobra.Command, args []string) {
 		if ccHooks, ok := ccConfig["hooks"].(map[string]interface{}); ok {
 			for event := range ccHooks {
 				existing, _ := hooks[event].([]interface{})
-				filtered := []interface{}{}
-				for _, h := range existing {
-					hJSON, _ := json.Marshal(h)
-					hStr := string(hJSON)
-					if !strings.Contains(hStr, "tg-cli") {
-						filtered = append(filtered, h)
-						continue
-					}
-					if config.ConfigDir != "" {
-						if strings.Contains(hStr, "--config-dir "+config.ConfigDir) {
-							continue
-						}
-					} else {
-						if !strings.Contains(hStr, "--config-dir") {
-							continue
-						}
-					}
-					filtered = append(filtered, h)
-				}
-				hooks[event] = filtered
+				hooks[event] = syncTGCliHookGroups(existing, nil, "cc")
 			}
 		}
 		settings["hooks"] = hooks
@@ -612,14 +629,7 @@ func runSetup(cmd *cobra.Command, args []string) {
 				if hooksMap, ok := codexHooks["hooks"].(map[string]interface{}); ok {
 					for event, entries := range hooksMap {
 						if list, ok := entries.([]interface{}); ok {
-							filtered := []interface{}{}
-							for _, e := range list {
-								eJSON, _ := json.Marshal(e)
-								if !strings.Contains(string(eJSON), "tg-cli") {
-									filtered = append(filtered, e)
-								}
-							}
-							hooksMap[event] = filtered
+							hooksMap[event] = syncTGCliHookGroups(list, nil, "codex")
 						}
 					}
 					codexHooks["hooks"] = hooksMap

@@ -10,6 +10,7 @@ import (
 
 func TestInstallCodexHooks(t *testing.T) {
 	hookCommand := "/home/u/.local/bin/tg-cli hook --port 12500"
+	trust := "[hooks.state.\"hooks.json:post_compact:0:1\"]\ntrusted_hash = \"sha256:existing\"\n"
 
 	// check seeds a legacy config.toml in codexDir, runs InstallCodexHooks(home, ...)
 	// twice, and verifies the migration result + byte-level idempotency. codexDir is
@@ -20,7 +21,12 @@ func TestInstallCodexHooks(t *testing.T) {
 		}
 		configPath := filepath.Join(codexDir, "config.toml")
 		// Pre-existing config.toml with the legacy codex_hooks flag (production state).
-		if err := os.WriteFile(configPath, []byte("model = \"gpt-5\"\n\n[features]\ncodex_hooks = true\n"), 0644); err != nil {
+		if err := os.WriteFile(configPath, []byte("[features]\ncodex_hooks = true\n\n"+trust), 0644); err != nil {
+			t.Fatal(err)
+		}
+		hooksPath := filepath.Join(codexDir, "hooks.json")
+		seed := `{"hooks":{"PostCompact":[{"matcher":"manual","hooks":[{"type":"command","command":"tg-cli.dev hook --port 1 --backend codex"},{"type":"command","command":"printf user"}]}]}}`
+		if err := os.WriteFile(hooksPath, []byte(seed), 0644); err != nil {
 			t.Fatal(err)
 		}
 		if err := InstallCodexHooks(home, hookCommand); err != nil {
@@ -41,8 +47,9 @@ func TestInstallCodexHooks(t *testing.T) {
 		if !strings.Contains(cfgStr, "[features]") {
 			t.Errorf("config.toml missing [features]:\n%s", cfgStr)
 		}
-		// hooks.json: all 5 events, each with the tg-cli command + --backend codex.
-		hooksPath := filepath.Join(codexDir, "hooks.json")
+		if !strings.Contains(cfgStr, trust) {
+			t.Errorf("config.toml lost existing hook trust: %s", cfgStr)
+		}
 		data, err := os.ReadFile(hooksPath)
 		if err != nil {
 			t.Fatal(err)
@@ -53,13 +60,18 @@ func TestInstallCodexHooks(t *testing.T) {
 		if err := json.Unmarshal(data, &parsed); err != nil {
 			t.Fatal(err)
 		}
-		for _, ev := range []string{"SessionStart", "Stop", "PreToolUse", "PostToolUse", "UserPromptSubmit"} {
+		for _, ev := range []string{"SessionStart", "PostCompact", "Stop", "PreToolUse", "PostToolUse", "UserPromptSubmit"} {
 			if _, ok := parsed.Hooks[ev]; !ok {
 				t.Errorf("hooks.json missing event %s", ev)
 			}
 		}
 		if !strings.Contains(string(data), hookCommand+" --backend codex") {
 			t.Errorf("hooks.json missing command %q --backend codex:\n%s", hookCommand, string(data))
+		}
+		compact := string(parsed.Hooks["PostCompact"])
+		ours, user := strings.Index(compact, hookCommand+" --backend codex"), strings.Index(compact, "printf user")
+		if ours < 0 || user <= ours || !strings.Contains(compact, `"matcher": "manual"`) || strings.Contains(compact, "hook --port 1 --backend") {
+			t.Errorf("PostCompact must update the tg-cli hook without moving the trusted user hook: %s", compact)
 		}
 		// Idempotency: a second run leaves config.toml and hooks.json byte-identical.
 		if err := InstallCodexHooks(home, hookCommand); err != nil {

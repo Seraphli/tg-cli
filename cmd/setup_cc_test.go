@@ -23,7 +23,7 @@ func TestInstallCCHooks(t *testing.T) {
 
 	// Seed settings.json with:
 	// (a) MessageDisplay: a tg-cli hook WITH "async": true (will be replaced by template which has no async).
-	// (b) UserPromptSubmit: a user non-tg-cli hook ("printf hello") that must be preserved.
+	// (b) PostCompact: a user command in the same matcher group as an old tg-cli hook.
 	initial := map[string]interface{}{
 		"hooks": map[string]interface{}{
 			"MessageDisplay": []interface{}{
@@ -39,7 +39,7 @@ func TestInstallCCHooks(t *testing.T) {
 					},
 				},
 			},
-			"UserPromptSubmit": []interface{}{
+			"PostCompact": []interface{}{
 				map[string]interface{}{
 					"matcher": "",
 					"hooks": []interface{}{
@@ -47,6 +47,11 @@ func TestInstallCCHooks(t *testing.T) {
 							"type":    "command",
 							"command": "printf hello",
 							"timeout": 5,
+						},
+						map[string]interface{}{
+							"type":    "command",
+							"command": hookCommand + " --backend cc",
+							"timeout": 7,
 						},
 					},
 				},
@@ -85,15 +90,11 @@ func TestInstallCCHooks(t *testing.T) {
 		t.Errorf("MessageDisplay missing expected hook command:\n%s", mdStr)
 	}
 
-	// (b) UserPromptSubmit: user's "printf hello" hook must be preserved alongside tg-cli entry.
-	upsRaw, _ := json.Marshal(hooksMap["UserPromptSubmit"])
-	upsStr := string(upsRaw)
-	if !strings.Contains(upsStr, "printf hello") {
-		t.Errorf("UserPromptSubmit lost user's printf hello hook:\n%s", upsStr)
-	}
-	// Template's tg-cli entry must also be present.
-	if !strings.Contains(upsStr, hookCommand+" --backend cc") {
-		t.Errorf("UserPromptSubmit missing tg-cli hook command:\n%s", upsStr)
+	compactRaw, _ := json.Marshal(hooksMap["PostCompact"])
+	compact := string(compactRaw)
+	if !strings.Contains(compact, "printf hello") || strings.Count(compact, hookCommand+" --backend cc") != 1 ||
+		strings.Contains(compact, `"timeout":7`) {
+		t.Errorf("PostCompact must preserve the user hook and replace the stale tg-cli hook: %s", compact)
 	}
 
 	// (c) Idempotency: second run produces byte-identical output.

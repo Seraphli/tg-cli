@@ -2,7 +2,7 @@
  * tg-cli pi extension — a SILENT event forwarder installed by tg-cli.
  *
  * pi auto-loads this file (via jiti, no build step). It subscribes to pi
- * events and fire-and-forget POSTs them to the tg-cli bot's existing
+ * events and POSTs them to the tg-cli bot's existing
  * /hook/<Event> HTTP endpoint, mapping pi events onto tg-cli's fixed hook
  * event set.
  *
@@ -60,13 +60,14 @@ export default function (pi) {
     };
   }
 
-  function post(event, ctx, extra) {
+  function post(event, ctx, extra, signal?) {
     const body = Object.assign({ hook_event_name: event }, common(ctx), extra || {});
     try {
-      fetch(BASE + "/hook/" + event, {
+      return fetch(BASE + "/hook/" + event, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        signal,
       }).catch(() => {});
     } catch (e) {}
   }
@@ -270,13 +271,15 @@ export default function (pi) {
   });
 
   pi.on("session_compact", (event, ctx) => {
-    // Item 7 discriminator (state-only, NO hook POST). pi emits session_compact to extensions when it compacts
+    // Item 7 discriminator. pi emits session_compact to extensions when it compacts
     // the transcript — manual /compact, threshold, or context overflow (agent-session.js _runAutoCompaction). An
     // overflow ARRIVES as stopReason=error and drives a SAME-turn re-run that would otherwise satisfy the
     // agent_start retry gate and falsely POST agent_retry. pi itself excludes overflow from retry, so record that
     // a compaction happened in THIS (agent_end -> next agent_start) window; agent_start then suppresses the mark.
     // A network retry (_prepareRetry) fires NO session_compact, so it stays a real agent_retry.
     compactedInWindow = true;
+    // Let the bot enqueue the notice before the resumed turn can forward new output.
+    return post("PostCompact", ctx, { prompt_id: promptId, turn_id: turnId }, AbortSignal.timeout(2000));
   });
 
   pi.on("agent_end", (event, ctx) => {

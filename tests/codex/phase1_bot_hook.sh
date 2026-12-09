@@ -76,6 +76,17 @@ EOF
 
   codex_context_start e2e-codex-ctx
   codex_context_reply CODEX_CONTEXT_LATEST_REQUEST
+  compact_mark=$(wc -l < "$LOG_FILE")
+  compact_before=$(jq -sc '[.[] | select(.type == "compacted")] | length' "$CODEX_ROLLOUT")
+  context_start_compaction
+  context_wait_compaction_notice "$compact_mark"
+  wait_for_idle "$TIMEOUT" "$E2E_PANE"
+  pane_log "After native /compact"
+  jq -es --argjson before "$compact_before" '
+    [.[] | select(.type == "compacted")] | length == $before + 1' "$CODEX_ROLLOUT" >/dev/null ||
+    fail 'Codex did not record one native compaction'
+  codex_context_reply CODEX_CONTEXT_AFTER_COMPACTION
+  context_assert_compaction "$compact_mark" "$E2E_SESSION" 1
   exit 0
 fi
 

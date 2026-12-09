@@ -55,7 +55,12 @@ trap 'rc=$?; context_close || true; (exit "$rc") && _pi_phase_cleanup || _pi_pha
 context_route "$SESSION_ID" e2e-pi-ctx
 for marker in PI_CONTEXT_BEFORE PI_CONTEXT_AFTER; do
   mark=$(wc -l < "$LOG_FILE")
-  inject_prompt "Reply with exactly $marker. Do not use any tools."
+  prompt="Reply with exactly $marker. Do not use any tools."
+  if [ "$marker" = PI_CONTEXT_BEFORE ]; then
+    # Give the real compactor enough recent text to leave a prior turn to summarize.
+    prompt+=" For the conversation history: the meeting is on Friday, the draft is in the blue folder, and the next review covers the introduction and its examples."
+  fi
+  inject_prompt "$prompt"
   wait_for_idle "$TIMEOUT" "$E2E_PANE"
   snapshot="$CONTEXT_EVIDENCE/$marker-native.json"
   cp "$CTX_FILE" "$snapshot"
@@ -63,9 +68,8 @@ for marker in PI_CONTEXT_BEFORE PI_CONTEXT_AFTER; do
   read -r pct used total <<< "$values"
   context_verify "$mark" e2e-pi-ctx "$marker" "$pct" "$used" "$total"
   if [ "$marker" = PI_CONTEXT_BEFORE ]; then
-    $TMUX_TEST send-keys -t "$E2E_SESSION" /compact
-    sleep 1
-    $TMUX_TEST send-keys -t "$E2E_SESSION" Enter
+    compact_mark=$(wc -l < "$LOG_FILE")
+    context_start_compaction
     deadline=$((SECONDS + 50))
     until jq -ecs '[.[] | select(.type == "compaction" and .tokensBefore > 0 and (.summary | length > 0))] |
       select(length == 1) | first' "$PI_TRANSCRIPT" > "$CONTEXT_EVIDENCE/pi-compaction.json"; do
@@ -73,8 +77,11 @@ for marker in PI_CONTEXT_BEFORE PI_CONTEXT_AFTER; do
       sleep 1
     done
     touch "$CONTEXT_EVIDENCE/pi-compaction.json"
+    context_wait_compaction_notice "$compact_mark"
     wait_for_idle "$TIMEOUT" "$E2E_PANE"
+    pane_log "After native /compact"
   else
     [[ "$CTX_FILE" -nt "$CONTEXT_EVIDENCE/pi-compaction.json" ]] || fail 'Pi did not refresh usage after /compact'
+    context_assert_compaction "$compact_mark" e2e-pi-ctx 1
   fi
 done

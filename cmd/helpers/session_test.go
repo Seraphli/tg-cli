@@ -128,8 +128,15 @@ func TestBusyStateFor(t *testing.T) {
 		return body, nil
 	}
 	captureViewportANSI = captureViewport
-	const codexQuestion = "\n\x1b[2m• \x1b[0mQueued follow-up inputs\n\x1b[2m  ? \x1b[0;1m1 question\x1b[0m\n    \x1b[1mshift+←\x1b[0;2m to answer\x1b[0m\n\n\x1b[1m›\x1b[0m "
+	const codexComposer = "\n\n\x1b[1m›\x1b[0m "
+	const codexQueue = "\n\x1b[2m• \x1b[0mQueued follow-up inputs\n\x1b[2m  ? \x1b[0;1m1 question\x1b[0m\n    \x1b[1mshift+←\x1b[0;2m to answer\x1b[0m"
+	const codexQuestion = codexQueue + codexComposer
+	const codexFollowUp = "\n\x1b[2m• \x1b[0mQueued follow-up inputs\n\x1b[2m  ↳ \x1b[3mCompare the two versions\x1b[0m"
 	const codexWorking = "◦ \x1b[2mWorking\x1b[0m \x1b[2m(1s • \x1b[0;1mesc\x1b[0;2m to interrupt)\x1b[0m"
+	const codexCompacting = "• \x1b[2mCompacting context (1s • \x1b[0;1mesc\x1b[0;2m to interrupt)\x1b[0m"
+	const codexQuota = "\n\n    \x1b[38;2;196;167;103m⚠ weekly limit: 11% left · resets at 3:20 PM on 15 Jan · /status\x1b[39m"
+	const codexQuotaShort = "\n\n    \x1b[38;5;179m⚠ 5h limit: 18% left\x1b[39m"
+	const codexQuotaCompact = "\n\n    \x1b[33m⚠ 5h 18% left\x1b[39m"
 	agyWorkingBox := agyTestInputBox(">", "esc to cancel    Test Model")
 	agyIdleTitle := "Antigravity [tg-cli-agy:idle:]"
 	agyIdleFooter := "? for shortcuts    Test Model"
@@ -144,6 +151,14 @@ func TestBusyStateFor(t *testing.T) {
 		{"codex normal turn, a compaction line in the history", "codex", "⠙ proj", fixture(t, "../codex-busy/working-quoted-0160.txt"), false, stores.BusyWorking},
 		{"codex question during work", "codex", "[ ! ] Action Required | project", codexWorking + codexQuestion, false, stores.BusyWorking},
 		{"codex question after quoted output", "codex", "[ . ] Action Required | project", "\x1b[2m• \x1b[0mWorking (1s • esc to interrupt)" + codexQuestion, false, stores.BusyIdle},
+		{"codex compacting above quota", "codex", "⠙ proj", codexCompacting + "\n  └ Making room to continue." + codexQuota + codexComposer, false, stores.BusyCompacting},
+		{"codex compacting above shortened quota", "codex", "⠙ proj", codexCompacting + codexQuotaShort + codexComposer, false, stores.BusyCompacting},
+		{"codex compacting above queue and quota", "codex", "⠙ proj", codexCompacting + codexFollowUp + codexQuota + codexComposer, false, stores.BusyCompacting},
+		{"codex action required above compact quota", "codex", "[ ! ] Action Required | project", codexWorking + codexQuotaCompact + codexComposer, false, stores.BusyWorking},
+		{"codex transcript compact quote above quota", "codex", "⠙ proj", "\x1b[2m• \x1b[0mCompacting context (2s • esc to interrupt)" + codexQuota + codexComposer, false, stores.BusyWorking},
+		{"codex unrelated warning above composer", "codex", "⠙ proj", codexCompacting + "\n\n    \x1b[33m⚠ Heads up, check your usage.\x1b[39m" + codexComposer, false, stores.BusyWorking},
+		{"codex unstyled quota text above composer", "codex", "⠙ proj", codexCompacting + "\n\n    ⚠ weekly limit: 11% left · /status" + codexComposer, false, stores.BusyWorking},
+		{"codex does not cross a second quota line", "codex", "⠙ proj", codexCompacting + codexFollowUp + codexQuotaShort + codexQuota + codexComposer, false, stores.BusyWorking},
 		{"pi manual compaction, no store entry", "pi", "π - proj", fixture(t, "../pi-busy/compacting-manual-085.txt"), false, stores.BusyCompacting},
 		{"pi automatic compaction, store running", "pi", "π - proj", fixture(t, "../pi-busy/compacting-auto-085.txt"), true, stores.BusyCompacting},
 		{"pi normal turn, store running", "pi", "π - proj", fixture(t, "../pi-busy/working-085.txt"), true, stores.BusyWorking},
