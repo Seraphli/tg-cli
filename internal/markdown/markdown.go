@@ -854,6 +854,9 @@ func stripBrAroundDetails(html string) string {
 // pen (🖊️ = U+1F58A U+FE0F) still matches via strings.HasPrefix (the bare rune is a prefix of both forms).
 var notificationLeadEmojis = []string{"🟢", "🔴", "💬", "🔧", "✅", "🔐", "❓", "🔔", "📨", "\U0001F58A"}
 
+// Run errors and interruptions use exact headings with optional session names and page numbers.
+var runStatusHeadingRe = regexp.MustCompile(`^(⚠️ (\[.*\] )?Run Error|⏹ (\[.*\] )?Interrupted|🔄 (\[.*\] )?Interrupted — retrying…)( \([0-9]+/[0-9]+\))?$`)
+
 // locationLeads continue the metadata run before the optional 📊 Context line. The run includes 🖥
 // for headers that place it before Context or omit Context. See CollapseSessionMetaWithID for the anchor.
 var locationLeads = []string{"📂 ", "👤 ", "🏷 ", "📟 ", "🖥 "}
@@ -902,7 +905,7 @@ func CollapseSessionMetaWithID(text string, msgID int64) string {
 			break
 		}
 	}
-	if !lead {
+	if !lead && !runStatusHeadingRe.MatchString(lines[0]) {
 		return text
 	}
 	end := 1

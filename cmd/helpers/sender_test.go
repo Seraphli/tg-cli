@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/internal/archive"
+	"github.com/Seraphli/tg-cli/internal/notify"
 	tele "gopkg.in/telebot.v3"
 )
 
@@ -35,6 +36,52 @@ func TestFinalizeRichHTML(t *testing.T) {
 	}
 	if FinalizeRichHTML(in) != got {
 		t.Errorf("FinalizeRichHTML must be deterministic for the same input")
+	}
+}
+
+func TestFinalizeRichHTMLRunStatus(t *testing.T) {
+	const usage = "25% (16.0k/64.0k)"
+	const metadata = "📂 demo<br>📟 %3<br>"
+	for _, tc := range []struct {
+		name, event, agent, cli, body string
+		interrupted                   bool
+		page, total, pct              int
+	}{
+		{"run_error", "AgentError", "demo", "codex", "<p>Provider connection closed.</p>", false, 1, 2, 25},
+		{"interrupted", "AgentInterrupted", "", "pi", "<p>⏹ pi run interrupted</p>", false, 0, 0, -1},
+		{"retrying", "Message", "demo", "pi", "<p>Partial answer before retry.</p>", true, 2, 2, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := notify.BuildNotificationText(notify.NotificationData{
+				Event: tc.event, AgentName: tc.agent, Project: "demo", TmuxTarget: "%3", CLICommand: tc.cli,
+				Body: tc.body, Interrupted: tc.interrupted, Page: tc.page, TotalPages: tc.total,
+				ContextUsedPct: tc.pct, ContextUsedTokens: 16000, ContextWindowSize: 64000,
+			})
+			title, _, _ := strings.Cut(raw, "\n")
+			summary, details := "📋 Session", metadata
+			if tc.pct >= 0 {
+				summary = "📋 C:" + usage
+				details += "📊 Context: " + usage + "<br>"
+			}
+			want := title + "<details><summary>" + summary + "</summary>🆔 #42<br>" +
+				details + "🖥 " + tc.cli + "<br></details>" + tc.body
+			if got := FinalizeRichHTMLWithID(raw, 42); got != want {
+				t.Fatalf("rich notification = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestFinalizeRichHTMLDoesNotCollapsePlainWarnings(t *testing.T) {
+	const warning = "⚠️ Partly injected [sample] (1 of 3)"
+	for _, body := range []string{
+		"📟 %3\n──────\n📂 /work/archive\n──────",         // Receipt layout.
+		"📂 /work/archive\nAttempted to send this path.", // Title gate check with a folder-like body line.
+	} {
+		in := warning + "\n" + body
+		if got, want := FinalizeRichHTMLWithID(in, 42), strings.ReplaceAll(in, "\n", "<br>"); got != want {
+			t.Errorf("plain warning = %q, want %q", got, want)
+		}
 	}
 }
 
