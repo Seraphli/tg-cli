@@ -10,8 +10,6 @@ agy_sandbox() {
     http://127.0.0.1:*) ;;
     *) echo "Antigravity E2E requires a loopback Gemini relay." >&2; exit 1 ;;
   esac
-  [ "${E2E_CONTEXT_CHECK:-0}" = 1 ] ||
-  [ "$(agy --version)" = "1.5.21" ] || { echo "Antigravity E2E requires agy 1.5.21." >&2; exit 1; }
   export AGY_EVIDENCE
   AGY_EVIDENCE="$(mktemp -d /tmp/tg-cli-agy-e2e.XXXXXXXX)"
   mkdir -p "$AGY_EVIDENCE"/{config,claude,gemini,xdg,panes}
@@ -294,6 +292,7 @@ agy_interrupt_working() {
 }
 
 agy_session_pane() { $TMUX_TEST list-panes -s -t "=$1" -F '#{pane_id}' 2>/dev/null | tail -1; }
+agy_pane_target() { $TMUX_TEST display-message -pt "$AGY_PANE" '#{pane_id}@#{socket_path}'; }
 agy_title() { $TMUX_TEST display-message -pt "$AGY_PANE" '#{pane_title}'; }
 agy_ready() {
   [ "$($TMUX_TEST display-message -pt "$AGY_PANE" '#{pane_current_command}')" = agy ] &&
@@ -352,8 +351,8 @@ agy_turn() {
 # A finished composer can precede the busy loop update used by commands such as /restart.
 agy_registered_idle() {
   agy_api session/list |
-    jq -e --arg pane "$AGY_PANE" --arg id "$1" \
-      'any(.sessions[]; .target == $pane and .id == $id and .running == false)' >/dev/null
+    jq -e --arg target "$(agy_pane_target)" --arg id "$1" \
+      'any(.sessions[]; .target == $target and .id == $id and .running == false)' >/dev/null
 }
 
 # Capture only a running-command spinner in the current composer, with its cancel footer.

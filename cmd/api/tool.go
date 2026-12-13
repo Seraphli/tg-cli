@@ -121,18 +121,18 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, "missing target or text", 400)
 			return
 		}
-		// Normalize target — strip socket prefix so it matches stored pane IDs
-		target = notify.FormatPaneID(target)
+		t, err := injector.ParseTarget(target)
+		if err != nil {
+			http.Error(w, "invalid target", 400)
+			return
+		}
+		t = resolveRequestTarget(bs.SessionState, t)
+		target = injector.FormatTarget(t)
 		// Use FindByTmuxTarget (target-based path) + branch on snap.ToolName
 		pwSnap, hasPending := bs.PendingWait.FindByTmuxTarget(target)
 		if hasPending && pwSnap.ToolName != "AskUserQuestion" {
 			// Cancel perm via snapshot then delayed inject
 			helpers.CancelPermBySnapshot(bs, notify.FormatPaneID, *pwSnap)
-			t, err := injector.ParseTarget(target)
-			if err != nil {
-				http.Error(w, "invalid target", 400)
-				return
-			}
 			go func() {
 				time.Sleep(3 * time.Second)
 				helpers.QueuedInject(bs.SessionEvents, bs.SessionState, t, text)
@@ -143,11 +143,6 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 		}
 		if !hasPending {
 			// No pending wait — inject text directly
-			t, err := injector.ParseTarget(target)
-			if err != nil {
-				http.Error(w, "invalid target", 400)
-				return
-			}
 			if !helpers.CheckSessionAlive(target, func(t string) {
 				helpers.CleanDeadSession(bs.SessionState, bs.Pages, bs.SessionCounts, bs.InjectQueue, bs.HookRunning, t)
 			}) {
@@ -167,11 +162,6 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 		if !waitOk {
 			// Stale: wait entry missing, clean and inject
 			helpers.CleanupPendingState(bs, pwSnap.MsgID, pwSnap.UUID, "wait entry missing")
-			t, err := injector.ParseTarget(target)
-			if err != nil {
-				http.Error(w, "invalid target", 400)
-				return
-			}
 			if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, t, text); err != nil {
 				http.Error(w, fmt.Sprintf("inject failed: %v", err), 500)
 				return

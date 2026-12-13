@@ -216,7 +216,7 @@ message = json.loads(work.joinpath("input-telegram.json").read_text())["result"]
 old_markers = {"AGY_LIFECYCLE_FIRST", "AGY_LIFECYCLE_ATTACH", "AGY_LIFECYCLE_RESTARTED",
                "AGY_LIFECYCLE_RESUMED", "AGY_RELOCATED_FIRST"} - {marker}
 hooks, reactions, finals, confirmations = [], [], [], []
-confirmation = f"safeInjectText: Antigravity input confirmed, target={target.split('@', 1)[0]}"
+confirmation = f"safeInjectText: Antigravity input confirmed, target={target}"
 for number, line in enumerate(work.joinpath("bot.log").read_bytes().decode().split("\n"), offset + 1):
     if line.endswith(confirmation):
         confirmations.append(number)
@@ -292,6 +292,24 @@ if [ "${E2E_CONTEXT_CHECK:-0}" = 1 ]; then
   agy_close
   exit 0
 fi
+self_socket="$($TMUX_TEST display-message -pt "$AGY_PANE" '#{socket_path}')"
+self_target="$AGY_PANE@$self_socket"
+upload="$AGY_EVIDENCE/lifecycle-upload.txt"
+caption="AGY file routing $E2E_RUN_ID"
+printf '%s\n' 'Antigravity file routing test' > "$upload"
+agy_mark
+TMUX_PANE="$AGY_PANE" TMUX="$self_socket,0,0" ./tg-cli --config-dir "$TEST_CONFIG_DIR" send-file \
+  --port "$TEST_PORT" --file "$upload" --caption "$caption" > "$AGY_EVIDENCE/file-send.out" 2>&1 ||
+  fail "TC1: AGY send-file failed: $(cat "$AGY_EVIDENCE/file-send.out")"
+agy_tg_window > "$AGY_EVIDENCE/file-send-telegram.jsonl"
+jq -es --arg caption "$caption" --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" '
+  [.[] | select(.method == "sendDocument" and .result.caption? == $caption)]
+  | length == 1 and (.[0] | .http == 200 and .ok == true
+    and .result.chat.id == $chat and .result.message_thread_id == $topic)
+' "$AGY_EVIDENCE/file-send-telegram.jsonl" >/dev/null ||
+  fail "TC1: AGY send-file did not produce exactly one upload in its bound chat and topic"
+pass "TC1: AGY send-file delivered one document to its bound topic"
+
 agy_turn $'Reply with exactly AGY_LIFECYCLE_FIRST.\nDo not use any tools.' 'AGY_LIFECYCLE_FIRST'
 first_id="$(agy_conversation)"
 first_pid="$(agy_pid)"
@@ -300,7 +318,6 @@ test -n "$first_id" && test -n "$first_pid" || fail "TC2: first turn did not exp
 [ "$(agy_text_count USER_INPUT AGY_LIFECYCLE_FIRST)" = 1 ] || fail "TC1: first multiline input was duplicated"
 agy_bootstrap_check new
 
-self_socket="$($TMUX_TEST display-message -pt "$AGY_PANE" '#{socket_path}')"
 self_cli() {
   local socket="$1"
   shift
@@ -310,13 +327,13 @@ self_cli "$self_socket" log --port "$TEST_PORT" --self --lines 1 --format json >
 self_cli "$self_socket" log --port "$TEST_PORT" --name lifecycle-first --lines 1 --format json > "$AGY_EVIDENCE/self-log-by-name.json"
 cmp "$AGY_EVIDENCE/self-log.json" "$AGY_EVIDENCE/self-log-by-name.json" ||
   fail "TC1: AGY self log resolved a different session"
-jq -e --arg pane "$AGY_PANE" '.target == $pane and (.messages | any(.text | contains("AGY_LIFECYCLE_FIRST")))' "$AGY_EVIDENCE/self-log.json" >/dev/null ||
+jq -e --arg target "$self_target" '.target == $target and (.messages | any(.text | contains("AGY_LIFECYCLE_FIRST")))' "$AGY_EVIDENCE/self-log.json" >/dev/null ||
   fail "TC1: AGY self log lost the original pane or transcript entry"
 self_cli "$self_socket" name --port "$TEST_PORT" --self > "$AGY_EVIDENCE/self-name.txt"
 rg -q '^Session .+ name: lifecycle-first$' "$AGY_EVIDENCE/self-name.txt" ||
   fail "TC1: AGY self name did not resolve the registered name"
 ./tg-cli --config-dir "$TEST_CONFIG_DIR" session list --port "$TEST_PORT" > "$AGY_EVIDENCE/self-list.txt"
-rg -Fq " name=lifecycle-first target=$AGY_PANE " "$AGY_EVIDENCE/self-list.txt" ||
+rg -Fq " name=lifecycle-first target=$self_target " "$AGY_EVIDENCE/self-list.txt" ||
   fail "TC1: notification sender lookup could not map the self-log target to its name"
 if self_cli "$self_socket.unlisted" log --port "$TEST_PORT" --self --lines 1 --format json > "$AGY_EVIDENCE/self-other-socket.txt" 2>&1; then
   fail "TC1: AGY self log matched the same pane number on another socket"
@@ -387,7 +404,7 @@ AGY_PANE="$(agy_session_pane lifecycle-attach)"
 $TMUX_TEST send-keys -t "$AGY_PANE" 'agy --model deepseek-flash' Enter
 agy_idle
 agy_capture after-manual-launch
-agy_api session/list | jq -e --arg pane "$AGY_PANE" '.sessions|any(.target==$pane)' >/dev/null ||
+agy_api session/list | jq -e --arg target "$(agy_pane_target)" '.sessions|any(.target==$target)' >/dev/null ||
   fail "TC1: session list did not adopt the manually launched pane"
 agy_mark
 agy_update "/bot_name lifecycle-attach"
@@ -474,7 +491,7 @@ agy_tg_window > "$AGY_EVIDENCE/relocated-receipts.jsonl"
 awk -v offset="$AGY_BEGIN" '
   NR > offset && sub(/^.*Raw hook payload \[(PreInvocation|Stop)\]: /, "") { print }
 ' "$LOG_FILE" > "$AGY_EVIDENCE/relocated-hooks.jsonl"
-awk -v offset="$AGY_BEGIN" -v marker="safeInjectText: Antigravity input confirmed, target=$AGY_PANE" '
+awk -v offset="$AGY_BEGIN" -v marker="safeInjectText: Antigravity input confirmed, target=$relocated_target" '
   NR > offset && index($0, marker) && substr($0, length($0) - length(marker) + 1) == marker { print }
 ' "$LOG_FILE" > "$AGY_EVIDENCE/relocated-input-confirmation.log"
 [ -s "$AGY_EVIDENCE/relocated-input-confirmation.log" ] ||
@@ -500,8 +517,8 @@ jq -es --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" '
     and all(.[]; (.request | tostring | contains("Injection failed") | not))
 ' "$AGY_EVIDENCE/relocated-receipts.jsonl" >/dev/null ||
   fail "TC2: relocated turn did not produce exactly one successful completion in the original Telegram topic"
-jq -e --arg id "$first_id" --arg cwd "$second" --arg pane "$relocated_pane" '
-  .[$id] | select(.cwd == $cwd and .name == "lifecycle-attach" and .tmux_target == $pane)
+jq -e --arg id "$first_id" --arg cwd "$second" --arg target "$relocated_target" '
+  .[$id] | select(.cwd == $cwd and .name == "lifecycle-attach" and .tmux_target == $target)
 ' "$TEST_CONFIG_DIR/sessions.json" > "$AGY_EVIDENCE/relocated-session.json" ||
   fail "TC2: the same session did not retain its name and persist the new workspace"
 relocated_route_after="$(jq -cSe '.nameRouteMap["lifecycle-attach"]' "$TEST_CONFIG_DIR/routes.json")" &&

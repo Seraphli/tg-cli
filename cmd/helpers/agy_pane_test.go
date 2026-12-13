@@ -85,6 +85,9 @@ func TestParseAGYView(t *testing.T) {
 		{"spinner in history before output and tip", "⣷  Running command... 4s\nPrevious output\n└ Tip: Sample tip\n" + box(">", "esc to cancel"), "default", "", AGYEmpty},
 		{"spinner in draft", box("> first line\n  ⡿  Working...", "esc to cancel    Test Model"), "default", "first line\n  ⡿  Working...", AGYDraft},
 		{"spinner with time and tip in draft", box("> first line\n  ⣷  Running command... 4s\n  └ Tip: Sample tip", "esc to cancel"), "default", "first line\n  ⣷  Running command... 4s\n  └ Tip: Sample tip", AGYDraft},
+		{"login with Google", "Welcome to the Antigravity CLI. You are currently not signed in.\n" +
+			"Select login method:\n> 1. Continue with Google\n  2. Use enterprise SSO\n" +
+			"  ↑/↓ Navigate · enter Select", "", "", AGYLogin},
 		{"separate modal", box(">", "Choices\n> 1. First\n2. Second\n↑/↓ Navigate"), "", "", AGYUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

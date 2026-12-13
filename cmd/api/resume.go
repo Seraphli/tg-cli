@@ -24,13 +24,13 @@ func registerResume(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
+		parsed = resolveRequestTarget(bs.SessionState, parsed)
 		tmuxStr := injector.FormatTarget(parsed)
-		info := bs.SessionState.FindInfoByTarget(tmuxStr)
+		currentSID, info := bs.SessionState.LookupTarget(tmuxStr)
 		if info == nil {
 			http.Error(w, "no session found for target", 400)
 			return
 		}
-		currentSID, _ := bs.SessionState.FindByTarget(tmuxStr)
 		var sessions []helpers.SessionListEntry
 		if info.Backend == "agy" {
 			sessions, err = helpers.ListAGYConversations(8, currentSID)
@@ -77,13 +77,15 @@ func registerResume(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		if !helpers.CheckSessionAlive(injector.FormatTarget(parsed), func(t string) {
+		parsed = resolveRequestTarget(bs.SessionState, parsed)
+		tmuxStr := injector.FormatTarget(parsed)
+		if !helpers.CheckSessionAlive(tmuxStr, func(t string) {
 			helpers.CleanDeadSession(bs.SessionState, bs.Pages, bs.SessionCounts, bs.InjectQueue, bs.HookRunning, t)
 		}) {
 			http.Error(w, "session not alive", 410)
 			return
 		}
-		if helpers.DetectBackend(target) == "agy" {
+		if helpers.DetectBackend(tmuxStr) == "agy" {
 			err = helpers.RestartAGY(bs.SessionState, parsed, sessionID)
 		} else {
 			err = helpers.QueuedInject(bs.SessionEvents, bs.SessionState, parsed, "/resume "+sessionID)
@@ -92,7 +94,7 @@ func registerResume(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		logger.Info(fmt.Sprintf("Resume injected via API: target=%s session=%s", injector.FormatTarget(parsed), sessionID))
+		logger.Info(fmt.Sprintf("Resume injected via API: target=%s session=%s", tmuxStr, sessionID))
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"status":"ok"}`))
 	})

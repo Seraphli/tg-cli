@@ -23,8 +23,14 @@ func TestInjectAPIAGYCompactQueuesAndKeepsOtherTextRaw(t *testing.T) {
 	oldConfigDir := config.ConfigDir
 	config.ConfigDir = t.TempDir()
 	t.Cleanup(func() { config.ConfigDir = oldConfigDir })
-	dir := t.TempDir()
-	socket, screen, keys := filepath.Join(dir, "tmux.sock"), filepath.Join(dir, "screen"), filepath.Join(dir, "keys")
+	dir, oldServer := t.TempDir(), injector.ServerName
+	t.Setenv("TMUX_TMPDIR", dir)
+	injector.ServerName = "managed"
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "-L", "managed", "kill-server").Run()
+		injector.ServerName = oldServer
+	})
+	screen, keys := filepath.Join(dir, "screen"), filepath.Join(dir, "keys")
 	recorder := filepath.Join(dir, "agy")
 	cat, err := exec.LookPath("cat")
 	if err != nil {
@@ -38,13 +44,16 @@ func TestInjectAPIAGYCompactQueuesAndKeepsOtherTextRaw(t *testing.T) {
 	if err := os.WriteFile(screen, []byte(frame), 0600); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command("tmux", "-u", "-S", socket, "-f", "/dev/null", "new-session", "-d", "-x", "140", "-y", "45", "-P", "-F", "#{pane_id}",
+	out, err := injector.GlobalTmuxCmd("-f", "/dev/null", "new-session", "-d", "-x", "140", "-y", "45", "-P", "-F", "#{pane_id}@#{socket_path}",
 		"sh", "-c", `stty raw -echo && "$1" "$2" && exec "$1" > "$3"`, "record-keys", recorder, screen, keys).CombinedOutput()
 	if err != nil {
 		t.Fatalf("start isolated AGY recorder: %v: %s", err, out)
 	}
-	t.Cleanup(func() { _ = exec.Command("tmux", "-S", socket, "kill-server").Run() })
-	target := injector.TmuxTarget{PaneID: strings.TrimSpace(string(out)), Socket: socket}
+	tmuxTarget := strings.TrimSpace(string(out))
+	target, err := injector.ParseTarget(tmuxTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for deadline := time.Now().Add(3 * time.Second); ; {
 		view, err := helpers.ReadAGYView(target)
 		if err == nil && view.State == helpers.AGYCompacting {
@@ -55,7 +64,6 @@ func TestInjectAPIAGYCompactQueuesAndKeepsOtherTextRaw(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	tmuxTarget := injector.FormatTarget(target)
 	bs := &types.BotState{
 		SessionState: stores.NewSessionStateStore(t.TempDir()), SessionEvents: stores.NewSessionEventStore(),
 		PendingWait: stores.NewPendingWaitStore(), InjectQueue: stores.NewInjectQueueStore(t.TempDir()),
@@ -66,7 +74,7 @@ func TestInjectAPIAGYCompactQueuesAndKeepsOtherTextRaw(t *testing.T) {
 	registerInjection(mux, bs)
 	post := func(text string) {
 		t.Helper()
-		body, err := json.Marshal(map[string]string{"target": tmuxTarget, "text": text})
+		body, err := json.Marshal(map[string]string{"target": target.PaneID, "text": text})
 		if err != nil {
 			t.Fatal(err)
 		}

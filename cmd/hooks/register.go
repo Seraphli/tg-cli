@@ -45,13 +45,12 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 		}
 		if p.Backend == "agy" {
 			target, err := injector.ParseTarget(p.TmuxTarget)
-			socket, socketErr := injector.GlobalTmuxCmd("display-message", "-p", "#{socket_path}").Output()
-			if err != nil || socketErr != nil || target.Socket == "" ||
-				target.Socket != strings.TrimSpace(string(socket)) || !helpers.ValidAGYID(p.SessionID) {
+			socket, socketErr := injector.ManagedSocket()
+			if err != nil || socketErr != nil || target.Socket != socket || !helpers.ValidAGYID(p.SessionID) {
 				w.WriteHeader(http.StatusOK)
 				return
 			}
-			p.TmuxTarget = target.PaneID
+			p.TmuxTarget = injector.FormatTarget(target)
 		} else {
 			p.TmuxTarget = notify.FormatPaneID(p.TmuxTarget)
 		}

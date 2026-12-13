@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/handlers"
@@ -26,7 +25,16 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 	bot := bs.Bot
 	mux.HandleFunc("/session/idle", func(w http.ResponseWriter, r *http.Request) {
 		targetFilter := r.URL.Query().Get("target")
-		sessions := bs.SessionState.All()
+		probeTarget := targetFilter
+		var sessions map[string]stores.SessionInfo
+		if targetFilter == "" {
+			sessions = bs.SessionState.All()
+		} else if target, err := injector.ParseTarget(targetFilter); err == nil {
+			probeTarget = injector.FormatTarget(resolveRequestTarget(bs.SessionState, target))
+			if sid, info := bs.SessionState.LookupTarget(probeTarget); info != nil {
+				sessions = map[string]stores.SessionInfo{sid: *info}
+			}
+		}
 
 		type sessionIdleEntry struct {
 			Target string `json:"target"`
@@ -36,9 +44,6 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		allIdle := len(sessions) > 0 // empty sessions = not idle
 
 		for sid, info := range sessions {
-			if targetFilter != "" && info.TmuxTarget != targetFilter {
-				continue
-			}
 			var idle bool
 			if info.Backend == "agy" {
 				idle = helpers.AGYInputReady(info.TmuxTarget)
@@ -56,14 +61,14 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		// Antigravity needs an empty input box. The other backends need a pane
 		// title before applying their busy checks.
 		if targetFilter != "" && len(result) == 0 {
-			backend := helpers.DetectBackend(targetFilter)
+			backend := helpers.DetectBackend(probeTarget)
 			var idle bool
 			if backend == "agy" {
-				idle = helpers.AGYInputReady(targetFilter)
+				idle = helpers.AGYInputReady(probeTarget)
 			} else {
-				title := helpers.GetPaneTitle(targetFilter)
+				title := helpers.GetPaneTitle(probeTarget)
 				if title != "" && backend != "" {
-					state, _ := helpers.LiveBusyState(bs.HookRunning, targetFilter)
+					state, _ := helpers.LiveBusyState(bs.HookRunning, probeTarget)
 					idle = state == stores.BusyIdle
 				} else if title != "" {
 					idle = !helpers.TitleIsBusy("codex", title)
@@ -139,20 +144,10 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 	mux.HandleFunc("/session/list", func(w http.ResponseWriter, r *http.Request) {
 		helpers.DiscoverAGYSessions(bs.SessionState)
 		sessions := bs.SessionState.All()
-		var managedSocket string
-		for _, info := range sessions {
-			if info.Backend == "agy" && info.TmuxTarget != "" && !strings.Contains(info.TmuxTarget, "@") {
-				if out, err := injector.GlobalTmuxCmd("display-message", "-p", "#{socket_path}").Output(); err == nil {
-					managedSocket = strings.TrimSpace(string(out))
-				}
-				break
-			}
-		}
 		type sessionListItem struct {
 			ID             string `json:"id"`
 			Name           string `json:"name"`
 			Target         string `json:"target"`
-			SelfTarget     string `json:"self_target,omitempty"`
 			CWD            string `json:"cwd"`
 			ProjectDir     string `json:"project_dir"`
 			Running        bool   `json:"running"`
@@ -160,15 +155,10 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		}
 		items := make([]sessionListItem, 0, len(sessions))
 		for sid, info := range sessions {
-			var selfTarget string
-			if managedSocket != "" && info.Backend == "agy" && info.TmuxTarget != "" && !strings.Contains(info.TmuxTarget, "@") {
-				selfTarget = injector.FormatTarget(injector.TmuxTarget{PaneID: info.TmuxTarget, Socket: managedSocket})
-			}
 			items = append(items, sessionListItem{
 				ID:             sid,
 				Name:           info.Name,
 				Target:         info.TmuxTarget,
-				SelfTarget:     selfTarget,
 				CWD:            info.CWD,
 				ProjectDir:     info.ProjectDir,
 				Running:        helpers.IsSessionRunning(bs.HookRunning, info.TmuxTarget),

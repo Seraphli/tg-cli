@@ -231,6 +231,53 @@ func sendTypingForTarget(bot *tele.Bot, info stores.SessionInfo, routes *config.
 	return chatID
 }
 
+// restoreSessionState brings persisted AGY targets and queues onto the managed socket before serving requests.
+func restoreSessionState(bs *BotState, managedSocket string) error {
+	bs.SessionState.LoadFromFile()
+	bs.InjectQueue.Load()
+	for id, info := range bs.SessionState.All() {
+		pane := info.TmuxTarget
+		if info.Backend != "agy" || !strings.HasPrefix(pane, "%") || strings.Contains(pane, "@") {
+			continue
+		}
+		target := injector.FormatTarget(injector.TmuxTarget{PaneID: pane, Socket: managedSocket})
+		var reason string
+		switch {
+		case managedSocket == "":
+			reason = "managed tmux socket unavailable"
+		case helpers.GetPaneCommand(target) != "agy":
+			reason = "managed pane is absent or is not running Antigravity"
+		default:
+			_, liveID := helpers.AGYTitleState(helpers.GetPaneTitle(target))
+			if id != "agy-pane-"+pane && (!helpers.ValidAGYID(id) || liveID != id) {
+				reason = "live Antigravity conversation ID does not match"
+			}
+		}
+		if reason != "" {
+			target = ""
+		}
+		// Write the queue first so the persisted legacy session can retry an interrupted migration.
+		if err := bs.InjectQueue.RestoreTargetKey(pane, target); err != nil {
+			return fmt.Errorf("restore Antigravity queue for %s: %w", pane, err)
+		}
+		if reason == "" {
+			if err := bs.SessionState.RegisterAGY(id, target, "", ""); err != nil {
+				return fmt.Errorf("restore Antigravity session target %s: %w", target, err)
+			}
+		} else {
+			if err := bs.SessionState.Remove(id); err != nil {
+				return fmt.Errorf("remove stale Antigravity session target %s: %w", pane, err)
+			}
+			bs.SessionState.ClearPendingName(pane)
+			logger.Info(fmt.Sprintf("Removed legacy Antigravity session: %s -> %s (%s)", id, pane, reason))
+		}
+	}
+	bs.SessionState.ValidateAlive()
+	cleanStaleRoutes(bs)
+	bs.InjectQueue.ClearDeadTargets(injector.TargetExists)
+	return nil
+}
+
 // cleanStaleRoutes is a no-op. Routes are permanent — never delete NameRouteMap entries automatically.
 // Users manage routes via /bot_bind and /bot_unbind.
 func cleanStaleRoutes(bs *BotState) {

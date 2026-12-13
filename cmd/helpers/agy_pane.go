@@ -220,7 +220,8 @@ func ParseAGYView(content string) AGYView {
 				}
 			}
 		case line == "Select login method:":
-			if strings.Contains(strings.Join(lines[i+1:], "\n"), "Google OAuth") &&
+			tail := strings.Join(lines[i+1:], "\n")
+			if (strings.Contains(tail, "Google OAuth") || strings.Contains(tail, "Continue with Google")) &&
 				strings.Contains(strings.Join(lines[:i], "\n"), "You are currently not signed in.") {
 				return AGYView{State: AGYLogin}
 			}

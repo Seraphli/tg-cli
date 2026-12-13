@@ -6,13 +6,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	"github.com/Seraphli/tg-cli/internal/pairing"
 	tele "gopkg.in/telebot.v3"
 )
 
@@ -51,17 +50,28 @@ func registerFile(mux *http.ServeMux, bs *types.BotState) {
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": fmt.Sprintf("file too large: %d bytes (max 50MB for Telegram Bot API)", info.Size())})
 			return
 		}
-		chat, _, topicID := helpers.ResolveChat(bs.SessionState, req.TmuxTarget)
-		// CWD fallback: if tmuxTarget route not found, try finding session by CWD
-		if req.CWD != "" && (chat == nil || pairing.GetDefaultChatID() == strconv.FormatInt(chat.ID, 10)) {
-			if cwdInfo := bs.SessionState.FindByCWD(req.CWD); cwdInfo != nil {
-				if c, _, t := helpers.ResolveChat(bs.SessionState, cwdInfo.TmuxTarget); c != nil && pairing.GetDefaultChatID() != strconv.FormatInt(c.ID, 10) {
-					chat = c
-					topicID = t
-					logger.Info(fmt.Sprintf("[File] Route resolved via CWD fallback: cwd=%s → chat=%d topic=%d", req.CWD, c.ID, t))
-				}
+		var sid string
+		var session *stores.SessionInfo
+		var routeError string
+		if req.TmuxTarget != "" {
+			sid, session = bs.SessionState.LookupTarget(req.TmuxTarget)
+			if session == nil {
+				routeError = fmt.Sprintf("no session found for target %s", req.TmuxTarget)
+			}
+		} else {
+			var ambiguous bool
+			sid, session, ambiguous = bs.SessionState.FindUniqueByCWD(req.CWD)
+			if ambiguous {
+				routeError = fmt.Sprintf("multiple sessions match cwd: %s", req.CWD)
 			}
 		}
+		if routeError != "" {
+			logger.Info(fmt.Sprintf("[File] rejected: %s — %s", req.FilePath, routeError))
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": routeError})
+			return
+		}
+		chat, _, topicID := helpers.ResolveSessionChat(bs.SessionState, sid, session)
 		ext := strings.ToLower(filepath.Ext(req.FilePath))
 		imageExts := map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true}
 		var sendable interface{}

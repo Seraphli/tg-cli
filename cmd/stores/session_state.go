@@ -133,7 +133,9 @@ func (s *SessionStateStore) RegisterAGY(id, target, cwd, transcript string) erro
 			s.mu.Unlock()
 			return err
 		}
-		info.Name = priorInfo.Name
+		if info.Name == "" {
+			info.Name = priorInfo.Name
+		}
 		delete(s.sessions, prior)
 	}
 	if info.Name == "" {
@@ -149,8 +151,7 @@ func (s *SessionStateStore) RegisterAGY(id, target, cwd, transcript string) erro
 	}
 	s.sessions[id] = info
 	s.mu.Unlock()
-	s.save()
-	return nil
+	return s.save()
 }
 
 // SetBackend updates the backend field for an existing session.
@@ -191,14 +192,14 @@ func (s *SessionStateStore) NoteCodexActionRequired(sessionID, target string, re
 }
 
 // Remove deletes a session entry, preserving the name for the next Add on the same pane.
-func (s *SessionStateStore) Remove(sessionID string) {
+func (s *SessionStateStore) Remove(sessionID string) error {
 	s.mu.Lock()
 	if info, ok := s.sessions[sessionID]; ok && info.Name != "" {
 		s.pendingNames[info.TmuxTarget] = info.Name
 	}
 	delete(s.sessions, sessionID)
 	s.mu.Unlock()
-	s.save()
+	return s.save()
 }
 
 // ClearPendingName removes any preserved name for the given tmux target.
@@ -209,7 +210,7 @@ func (s *SessionStateStore) ClearPendingName(tmuxTarget string) {
 }
 
 // save persists the current session map to disk.
-func (s *SessionStateStore) save() {
+func (s *SessionStateStore) save() error {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 	s.mu.RLock()
@@ -218,12 +219,8 @@ func (s *SessionStateStore) save() {
 		data[sid] = SessionEntry{TmuxTarget: info.TmuxTarget, CWD: info.CWD, ProjectDir: info.ProjectDir, TranscriptPath: info.TranscriptPath, Backend: info.Backend, Name: info.Name}
 	}
 	s.mu.RUnlock()
-	b, err := json.Marshal(data)
-	if err != nil {
-		return
-	}
 	path := filepath.Join(s.configDir, "sessions.json")
-	os.WriteFile(path, b, 0644)
+	return config.WriteJSONFile(path, data, 0644)
 }
 
 // LoadFromFile restores sessions from the persisted file.
@@ -279,48 +276,64 @@ func (s *SessionStateStore) All() map[string]SessionInfo {
 	return cp
 }
 
-// FindByTarget returns the session ID for a given tmux target.
-// A full-format query (containing "@socket") must match a stored target
-// exactly, so the same pane id on different tmux sockets does not collide.
-// A bare short-format query (e.g. "%5", no "@") matches a stored target by
-// pane id only, preserving short-format lookups from the launch path.
-func (s *SessionStateStore) FindByTarget(target string) (string, bool) {
+// LookupTarget returns a session ID and a copy of its info from the same lookup.
+// A bare pane ID prefers the managed socket and can match an exact legacy entry.
+func (s *SessionStateStore) LookupTarget(target string) (string, *SessionInfo) {
+	if target == "" {
+		return "", nil
+	}
+	preferred := target
+	if strings.HasPrefix(target, "%") && !strings.Contains(target, "@") {
+		if socket, err := injector.ManagedSocket(); err == nil {
+			preferred = injector.FormatTarget(injector.TmuxTarget{PaneID: target, Socket: socket})
+		}
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	var legacyID string
+	var legacyInfo *SessionInfo
 	for sid, info := range s.sessions {
-		if targetMatches(target, info.TmuxTarget) {
-			return sid, true
+		if info.TmuxTarget == preferred {
+			return sid, &info
+		}
+		if info.TmuxTarget == target {
+			legacyID, legacyInfo = sid, &info
 		}
 	}
-	return "", false
+	return legacyID, legacyInfo
 }
 
-// FindInfoByTarget returns a pointer to the SessionInfo for a given tmux target.
-// Matching follows the same socket-aware rule as FindByTarget: a full-format
-// query must match exactly; a bare short-format query matches by pane id only.
+// FindByTarget returns the session ID for a given tmux target.
+func (s *SessionStateStore) FindByTarget(target string) (string, bool) {
+	sid, info := s.LookupTarget(target)
+	return sid, info != nil
+}
+
+// FindInfoByTarget returns a copy of the session info for a given tmux target.
 func (s *SessionStateStore) FindInfoByTarget(target string) *SessionInfo {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, info := range s.sessions {
-		if targetMatches(target, info.TmuxTarget) {
-			cp := info
-			return &cp
-		}
-	}
-	return nil
+	_, info := s.LookupTarget(target)
+	return info
 }
 
-// FindByCWD returns the SessionInfo for the first active session with matching CWD.
-func (s *SessionStateStore) FindByCWD(cwd string) *SessionInfo {
+// FindUniqueByCWD returns the matching session and reports whether the CWD is ambiguous.
+func (s *SessionStateStore) FindUniqueByCWD(cwd string) (string, *SessionInfo, bool) {
+	if cwd == "" {
+		return "", nil, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, info := range s.sessions {
+	var matchID string
+	var match *SessionInfo
+	for sid, info := range s.sessions {
 		if info.CWD == cwd {
-			cp := info
-			return &cp
+			if match != nil {
+				return "", nil, true
+			}
+			matchID, match = sid, &info
 		}
 	}
-	return nil
+	return matchID, match, false
 }
 
 // SetName sets the agent name for the session with the given sessionID.
@@ -375,27 +388,4 @@ func (s *SessionStateStore) FindInfoByID(sessionID string) *SessionInfo {
 	}
 	cp := info
 	return &cp
-}
-
-// targetMatches reports whether a query tmux target matches a stored target.
-// A full-format query (containing "@socket") must equal the stored target
-// exactly, so the same pane id on different tmux sockets does not collide.
-// A bare short-format query (no "@") matches against the stored target's
-// pane-id portion, preserving short-format lookups from the launch path.
-func targetMatches(query, stored string) bool {
-	if strings.Contains(query, "@") {
-		return query == stored
-	}
-	return query == stripSocketPath(stored)
-}
-
-// stripSocketPath removes the "@socket_path" suffix from a tmux target,
-// returning just the bare pane ID portion. Used by targetMatches to compare
-// a bare short-format query against long-format stored targets (hook-originated
-// sessions store the full pane@socket form).
-func stripSocketPath(target string) string {
-	if idx := strings.Index(target, "@"); idx >= 0 {
-		return target[:idx]
-	}
-	return target
 }

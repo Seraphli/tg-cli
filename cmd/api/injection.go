@@ -4,13 +4,34 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/Seraphli/tg-cli/cmd/handlers"
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 )
+
+// resolveRequestTarget keeps pane operations and state lookups on the same target.
+func resolveRequestTarget(sessions *stores.SessionStateStore, target injector.TmuxTarget) injector.TmuxTarget {
+	if target.Socket != "" && strings.HasPrefix(target.PaneID, "%") {
+		return target
+	}
+	if target.Socket == "" {
+		_, info := sessions.LookupTarget(target.PaneID)
+		if info != nil {
+			if registered, err := injector.ParseTarget(info.TmuxTarget); err == nil {
+				return registered
+			}
+		}
+	}
+	if resolved, err := injector.ResolvePaneTarget(target); err == nil {
+		return resolved
+	}
+	return target
+}
 
 func registerInjection(mux *http.ServeMux, bs *types.BotState) {
 	mux.HandleFunc("/inject", func(w http.ResponseWriter, r *http.Request) {
@@ -31,6 +52,7 @@ func registerInjection(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		target = resolveRequestTarget(bs.SessionState, target)
 		if !injector.SessionExists(target) {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return
@@ -69,6 +91,7 @@ func registerInjection(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		target = resolveRequestTarget(bs.SessionState, target)
 		if !injector.SessionExists(target) {
 			http.Error(w, "session not found", http.StatusNotFound)
 			return

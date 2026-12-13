@@ -15,6 +15,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
 	tele "gopkg.in/telebot.v3"
 )
@@ -229,8 +230,15 @@ func TestExecuteInjectJob_AGYCompactQueuesWithoutHeaderOrInjectedNotice(t *testi
 }
 
 func TestCheckAndRunCronJobs_AGYCompactOnceKeepsPromptAndNotificationName(t *testing.T) {
-	rig, target, keys, _ := newAGYQueueReceiptRig(t, agyQueueComposer(""), helpers.AGYEmpty)
+	rig, target, keys, dir := newAGYQueueReceiptRig(t, agyQueueComposer(""), helpers.AGYEmpty)
 	bs := rig.bs
+	pane, _ := injector.ParseTarget(target)
+	seedAGYRestoreState(t, bs, dir, pane, map[string]stores.SessionEntry{
+		restoreAGYLiveID: {TmuxTarget: pane.PaneID, CWD: dir, Backend: "agy", Name: "agy-receipts"},
+	})
+	if err := restoreSessionState(bs, pane.Socket); err != nil {
+		t.Fatal(err)
+	}
 	bs.CronJobs = stores.NewCronJobStore(t.TempDir())
 	now := time.Now()
 	job := &stores.CronJob{

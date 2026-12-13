@@ -318,7 +318,11 @@ func TestBusyInterrupt_AGYRevalidatesOwnerAfterPaneLock(t *testing.T) {
 		t.Run(fmt.Sprintf("replacement registered=%v", registered), func(t *testing.T) {
 			idle := strings.ReplaceAll(composer+"? for shortcuts    Test Model\n", "\n", "\r\n")
 			e, keys := newAGYReceiptInput(t, idle, helpers.AGYEmpty)
-			target := injector.TmuxTarget{PaneID: e.pane}
+			target, err := injector.ResolvePaneTarget(injector.TmuxTarget{PaneID: e.pane})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.bs.SessionState.Add("sess-troot", injector.FormatTarget(target), "", "")
 			setTitle := func(state, id string) {
 				t.Helper()
 				title := "Antigravity [tg-cli-agy:" + state + ":" + id + "]"

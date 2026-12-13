@@ -114,6 +114,19 @@ func GlobalTmuxCmd(args ...string) *exec.Cmd {
 	return globalTmuxCmd(args...)
 }
 
+// ManagedSocket returns the socket path of the tmux server used for global commands.
+func ManagedSocket() (string, error) {
+	out, err := GlobalTmuxCmd("display-message", "-p", "#{socket_path}").Output()
+	if err != nil {
+		return "", fmt.Errorf("read managed tmux socket: %w", err)
+	}
+	socket := strings.TrimRight(string(out), "\r\n")
+	if socket == "" {
+		return "", fmt.Errorf("managed tmux socket path is empty")
+	}
+	return socket, nil
+}
+
 // SessionExists checks if the tmux pane still exists.
 func SessionExists(target TmuxTarget) bool {
 	cmd := tmuxCmd(target, "has-session", "-t", target.PaneID)
@@ -284,6 +297,22 @@ func ParseTarget(s string) (TmuxTarget, error) {
 		return TmuxTarget{PaneID: s[:idx], Socket: s[idx+1:]}, nil
 	}
 	return TmuxTarget{PaneID: s}, nil
+}
+
+// ResolvePaneTarget returns the pane ID and socket for a tmux pane selector.
+func ResolvePaneTarget(t TmuxTarget) (TmuxTarget, error) {
+	if strings.HasPrefix(t.PaneID, "%") && t.Socket != "" {
+		return t, nil
+	}
+	out, err := TmuxCmd(t, "display-message", "-p", "-t", t.PaneID, "#{pane_id}\t#{socket_path}").Output()
+	if err != nil {
+		return TmuxTarget{}, fmt.Errorf("resolve tmux pane %s: %w", FormatTarget(t), err)
+	}
+	pane, socket, ok := strings.Cut(strings.TrimRight(string(out), "\r\n"), "\t")
+	if !ok || pane == "" || socket == "" {
+		return TmuxTarget{}, fmt.Errorf("tmux did not return a pane ID and socket for %s", FormatTarget(t))
+	}
+	return TmuxTarget{PaneID: pane, Socket: socket}, nil
 }
 
 // FormatTarget formats a TmuxTarget as a string for embedding in messages.

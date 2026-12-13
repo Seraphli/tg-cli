@@ -15,19 +15,19 @@ import (
 )
 
 func DiscoverAGYSessions(sessions *stores.SessionStateStore) {
-	panes, err := injector.GlobalTmuxCmd("list-panes", "-a", "-F", "#{pane_id} #{pane_current_command}").Output()
+	panes, err := injector.GlobalTmuxCmd("list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_command}\t#{socket_path}").Output()
 	if err != nil {
 		return
 	}
 	for _, line := range strings.Split(string(panes), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 || fields[1] != "agy" {
+		fields := strings.SplitN(line, "\t", 3)
+		if len(fields) != 3 || fields[0] == "" || fields[1] != "agy" || fields[2] == "" {
 			continue
 		}
-		if _, known := sessions.FindByTarget(fields[0]); known {
+		target := injector.TmuxTarget{PaneID: fields[0], Socket: fields[2]}
+		if _, known := sessions.FindByTarget(injector.FormatTarget(target)); known {
 			continue
 		}
-		target := injector.TmuxTarget{PaneID: fields[0]}
 		view, err := ReadAGYView(target)
 		if err == nil && view.State == AGYEmpty {
 			_, _ = RegisterAGYPane(sessions, target)
@@ -36,6 +36,10 @@ func DiscoverAGYSessions(sessions *stores.SessionStateStore) {
 }
 
 func RegisterAGYPane(sessions *stores.SessionStateStore, target injector.TmuxTarget) (string, error) {
+	target, err := injector.ResolvePaneTarget(target)
+	if err != nil {
+		return "", err
+	}
 	tmux := injector.FormatTarget(target)
 	_, id := AGYTitleState(GetPaneTitle(tmux))
 	var transcript string
@@ -46,7 +50,7 @@ func RegisterAGYPane(sessions *stores.SessionStateStore, target injector.TmuxTar
 	} else {
 		id = "agy-pane-" + target.PaneID
 	}
-	return id, sessions.RegisterAGY(id, target.PaneID, GetPaneCWD(tmux), transcript)
+	return id, sessions.RegisterAGY(id, tmux, GetPaneCWD(tmux), transcript)
 }
 
 func ListAGYConversations(limit int, excludeID string) ([]SessionListEntry, error) {
@@ -106,6 +110,10 @@ func ListAGYConversations(limit int, excludeID string) ([]SessionListEntry, erro
 func RestartAGY(sessions *stores.SessionStateStore, target injector.TmuxTarget, id string) error {
 	if !ValidAGYID(id) {
 		return fmt.Errorf("Antigravity has no saved conversation to resume yet")
+	}
+	target, err := injector.ResolvePaneTarget(target)
+	if err != nil {
+		return err
 	}
 	tmux := injector.FormatTarget(target)
 	return injector.WithInjectLock(target, func() error {
@@ -168,8 +176,7 @@ func RestartAGY(sessions *stores.SessionStateStore, target injector.TmuxTarget, 
 				if err := waitAGYReady(target, dir, id, true); err != nil {
 					return err
 				}
-				_, err = RegisterAGYPane(sessions, target)
-				return err
+				return sessions.RegisterAGY(id, tmux, GetPaneCWD(tmux), AGYTranscriptPath(id))
 			}
 			time.Sleep(100 * time.Millisecond)
 		}

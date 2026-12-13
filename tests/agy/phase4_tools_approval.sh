@@ -825,7 +825,7 @@ test -n "$command_pid" && test -r "/proc/$command_pid/environ" ||
 if grep -zqE '^(ANTIGRAVITY_SERVER_CSRF_TOKEN|TG_CLI_AGY_LOG_FILE)=' "/proc/$command_pid/environ"; then
   fail "TC7_NO_CONNECTION: direct process unexpectedly has the managed connection environment"
 fi
-agy_api session/list | jq -e --arg pane "$AGY_PANE" '.sessions | any(.target == $pane)' >/dev/null ||
+agy_api session/list | jq -e --arg target "$(agy_pane_target)" '.sessions | any(.target == $target)' >/dev/null ||
   fail "TC7_NO_CONNECTION: the direct pane was not adopted"
 agy_mark
 agy_update '/bot_name direct-approval'

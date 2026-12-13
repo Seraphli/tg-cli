@@ -292,15 +292,18 @@ func runBot(cmd *cobra.Command, args []string) {
 		StreamFlushAwaitNewText:  streamFlushAwaitNewText,
 		FlushStreamOp:            flushStreamOp,
 	}
-	hooks.ScanPendingDir(bs, hookCB, func(bsArg *BotState) { handlers.ScanLaunchDir(bsArg) })
-	// Restore persisted sessions and clean up stale routes
-	bs.SessionState.LoadFromFile()
-	bs.SessionState.ValidateAlive()
-	cleanStaleRoutes(bs)
+	managedSocket, err := injector.ManagedSocket()
+	if err != nil {
+		logger.Warn("Restoring sessions without a managed tmux socket: " + err.Error())
+	}
+	if err := restoreSessionState(bs, managedSocket); err != nil {
+		logger.Error("Failed to restore session state: " + err.Error())
+		fmt.Fprintf(os.Stderr, "Failed to restore session state: %v\n", err)
+		os.Exit(1)
+	}
+	hooks.ScanPendingDir(bs, hookCB, handlers.ScanLaunchDir)
 	bs.CronJobs.Load()
 	mailbox.load()
-	bs.InjectQueue.Load()
-	bs.InjectQueue.ClearDeadTargets(injector.TargetExists)
 	bs.AtChannels.Load()
 	bs.MergeBuffers.Load()
 	bs.BusyStatus.Load()

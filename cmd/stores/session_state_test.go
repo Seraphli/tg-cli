@@ -1,6 +1,12 @@
 package stores
 
-import "testing"
+import (
+	"os/exec"
+	"strings"
+	"testing"
+
+	"github.com/Seraphli/tg-cli/internal/injector"
+)
 
 // TC1: a full-format query must resolve to the session whose socket+pane match
 // exactly, never colliding with the same pane id on a different tmux socket.
@@ -25,17 +31,26 @@ func TestFindByTargetFullQueryDistinguishesSockets(t *testing.T) {
 	}
 }
 
-// TC2: a bare short-format query still matches a stored full-format target by pane id.
+// TC2: a bare query matches the pane on the managed socket.
 func TestFindByTargetShortQueryMatchesFullStored(t *testing.T) {
-	s := NewSessionStateStore(t.TempDir())
-	s.sessions["sidC"] = SessionInfo{TmuxTarget: "%5@/tmp/tmux-1000/default", Name: "ca"}
-	sid, ok := s.FindByTarget("%5")
-	if !ok || sid != "sidC" {
-		t.Fatalf("FindByTarget(%%5): got (%q,%v), want (sidC,true)", sid, ok)
+	dir, oldServer := t.TempDir(), injector.ServerName
+	t.Setenv("TMUX_TMPDIR", dir)
+	injector.ServerName = "managed"
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "-L", "managed", "kill-server").Run()
+		injector.ServerName = oldServer
+	})
+	out, err := injector.GlobalTmuxCmd("-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}@#{socket_path}", "sh").CombinedOutput()
+	if err != nil {
+		t.Fatalf("start managed tmux: %v: %s", err, out)
 	}
-	info := s.FindInfoByTarget("%5")
-	if info == nil || info.Name != "ca" {
-		t.Fatalf("FindInfoByTarget(%%5): got %+v, want Name=ca", info)
+	target := strings.TrimSpace(string(out))
+	pane, _, _ := strings.Cut(target, "@")
+	s := NewSessionStateStore(dir)
+	s.sessions["managed"] = SessionInfo{TmuxTarget: target}
+	s.sessions["foreign"] = SessionInfo{TmuxTarget: pane + "@/test/foreign.sock"}
+	if sid, info := s.LookupTarget(pane); sid != "managed" || info == nil || info.TmuxTarget != target {
+		t.Fatalf("lookup of bare managed pane %s = %s, %+v", pane, sid, info)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
 )
 
@@ -310,13 +311,51 @@ func (iq *InjectQueueStore) Preview(tmuxTarget string) ([]string, string, Inject
 	return texts, iq.injectIDs[tmuxTarget], iq.notifyMsgs[tmuxTarget]
 }
 
-func (iq *InjectQueueStore) saveLocked() {
+// RestoreTargetKey migrates a persisted queue during startup, or drops it if newTarget is empty.
+func (iq *InjectQueueStore) RestoreTargetKey(oldTarget, newTarget string) error {
+	iq.mu.Lock()
+	defer iq.mu.Unlock()
+	oldItems, found := iq.queues[oldTarget]
+	if !found {
+		return nil
+	}
+	newItems, hadNew := iq.queues[newTarget]
+	if newTarget != "" {
+		merged := make([]InjectItem, 0, len(oldItems)+len(newItems))
+		old, next := oldItems, newItems
+		for len(old) > 0 && len(next) > 0 {
+			if old[0].EnqueuedAt.After(next[0].EnqueuedAt) {
+				merged = append(merged, next[0])
+				next = next[1:]
+			} else {
+				merged = append(merged, old[0])
+				old = old[1:]
+			}
+		}
+		merged = append(merged, old...)
+		iq.queues[newTarget] = append(merged, next...)
+	}
+	delete(iq.queues, oldTarget)
+	if err := iq.saveLocked(); err != nil {
+		iq.queues[oldTarget] = oldItems
+		if newTarget != "" {
+			if hadNew {
+				iq.queues[newTarget] = newItems
+			} else {
+				delete(iq.queues, newTarget)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (iq *InjectQueueStore) saveLocked() error {
 	type persistData struct {
 		Queues map[string][]InjectItem `json:"queues"`
 	}
-	data, _ := json.MarshalIndent(persistData{Queues: iq.queues}, "", "  ")
 	path := filepath.Join(iq.configDir, "inject-queue.json")
-	os.WriteFile(path, data, 0644)
+	return config.WriteJSONFile(path, persistData{Queues: iq.queues}, 0644)
 }
 
 // Load restores the inject queue from disk.

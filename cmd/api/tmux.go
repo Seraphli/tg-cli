@@ -32,14 +32,11 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 		}
 		var panes []paneEntry
 		if err == nil {
+			socket, _ := injector.ManagedSocket()
 			sessions := bs.SessionState.All()
-			// Build pane_id → agent_name lookup from tracked sessions
-			nameByPaneID := make(map[string]string)
+			nameByTarget := make(map[string]string, len(sessions))
 			for _, info := range sessions {
-				paneID := notify.FormatPaneID(info.TmuxTarget)
-				if info.Name != "" {
-					nameByPaneID[paneID] = info.Name
-				}
+				nameByTarget[info.TmuxTarget] = info.Name
 			}
 			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 				if line == "" {
@@ -59,6 +56,11 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 				if colonIdx := strings.Index(target, ":"); colonIdx != -1 {
 					sessionName = target[:colonIdx]
 				}
+				fullTarget := injector.FormatTarget(injector.TmuxTarget{PaneID: paneID, Socket: socket})
+				agentName, found := nameByTarget[fullTarget]
+				if !found {
+					agentName = nameByTarget[paneID]
+				}
 				entry := paneEntry{
 					Target:      target,
 					PaneID:      paneID,
@@ -66,7 +68,7 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 					PID:         pid,
 					Command:     command,
 					SessionName: sessionName,
-					AgentName:   nameByPaneID[paneID],
+					AgentName:   agentName,
 				}
 				panes = append(panes, entry)
 			}
@@ -94,6 +96,7 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		target = resolveRequestTarget(bs.SessionState, target)
 		formatted := injector.FormatTarget(target)
 		if err := injector.TmuxCmd(target, "kill-pane", "-t", target.PaneID).Run(); err != nil {
 			logger.Error(fmt.Sprintf("tmux kill-pane failed: target=%s err=%v", formatted, err))

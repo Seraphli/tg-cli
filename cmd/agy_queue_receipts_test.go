@@ -83,6 +83,104 @@ func agyQueueReceiptItems() []stores.InjectItem {
 	return items
 }
 
+const restoreAGYLiveID = "11111111-1111-4111-8111-111111111111"
+
+func seedAGYRestoreState(t *testing.T, bs *BotState, dir string, pane injector.TmuxTarget, entries map[string]stores.SessionEntry) {
+	t.Helper()
+	t.Setenv("TMUX_TMPDIR", dir)
+	if err := injector.TmuxCmd(pane, "select-pane", "-t", pane.PaneID, "-T", "[tg-cli-agy:idle:"+restoreAGYLiveID+"]").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteJSONFile(filepath.Join(dir, "sessions.json"), entries, 0600); err != nil {
+		t.Fatal(err)
+	}
+	bs.SessionState, bs.InjectQueue = stores.NewSessionStateStore(dir), stores.NewInjectQueueStore(dir)
+}
+
+func TestRestoreAGYTargets(t *testing.T) {
+	t.Run("owned", func(t *testing.T) {
+		rig, target, _, dir := newAGYQueueReceiptRig(t, agyQueueComposer(""), helpers.AGYEmpty)
+		bs := rig.bs
+		pane, _ := injector.ParseTarget(target)
+		pendingID := "agy-pane-" + pane.PaneID
+		legacy := stores.SessionEntry{TmuxTarget: pane.PaneID, Backend: "agy", CWD: dir, Name: "work", TranscriptPath: filepath.Join(dir, "transcript.jsonl")}
+		seedAGYRestoreState(t, bs, dir, pane, map[string]stores.SessionEntry{restoreAGYLiveID: legacy})
+		if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{
+			"work": {ChatID: -1001, TopicID: 17}, pendingID: {ChatID: -1002, TopicID: 19},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		items := agyQueueReceiptItems()[1:3]
+		bs.InjectQueue.ReEnqueue(pane.PaneID, items[1:])
+		bs.InjectQueue.ReEnqueue(target, items[:1])
+		bs.InjectQueue = stores.NewInjectQueueStore(dir)
+		if err := restoreSessionState(bs, pane.Socket); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, _ := bs.InjectQueue.FlushWithNotice(target); !reflect.DeepEqual(got, items) || bs.InjectQueue.HasItems(pane.PaneID) {
+			t.Fatalf("restored queue lost or reordered messages: got %+v, want %+v", got, items)
+		}
+		id, info := bs.SessionState.LookupTarget(target)
+		chat, _, topic := helpers.ResolveChat(bs.SessionState, target)
+		if id != restoreAGYLiveID || info == nil || info.Name != legacy.Name || info.CWD != legacy.CWD ||
+			info.TranscriptPath != legacy.TranscriptPath || chat == nil || chat.ID != -1001 || topic != 17 {
+			t.Fatalf("restored session or route changed: id=%s info=%+v chat=%v topic=%d", id, info, chat, topic)
+		}
+		bs.SessionState, bs.InjectQueue = stores.NewSessionStateStore(dir), stores.NewInjectQueueStore(dir)
+		if err := restoreSessionState(bs, pane.Socket); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, _ := bs.InjectQueue.FlushWithNotice(target); len(got) != 0 || bs.InjectQueue.HasItems(pane.PaneID) {
+			t.Fatalf("restart restored previously consumed messages: %+v", got)
+		}
+
+		legacy.Name = "pending"
+		seedAGYRestoreState(t, bs, dir, pane, map[string]stores.SessionEntry{pendingID: legacy})
+		if err := restoreSessionState(bs, pane.Socket); err != nil {
+			t.Fatal(err)
+		}
+		if id, err := helpers.RegisterAGYPane(bs.SessionState, pane); id != restoreAGYLiveID || err != nil {
+			t.Fatalf("register native session = %s, %v", id, err)
+		}
+		info = bs.SessionState.FindInfoByID(restoreAGYLiveID)
+		chat, _, topic = helpers.ResolveChat(bs.SessionState, target)
+		if info == nil || info.Name != legacy.Name || bs.SessionState.FindInfoByID(pendingID) != nil || chat == nil || chat.ID != -1002 || topic != 19 {
+			t.Fatalf("native registration lost the pending session name or binding: info=%+v chat=%v topic=%d", info, chat, topic)
+		}
+	})
+	t.Run("stale", func(t *testing.T) {
+		rig, target, _, dir := newAGYQueueReceiptRig(t, agyQueueComposer(""), helpers.AGYEmpty)
+		bs := rig.bs
+		pane, _ := injector.ParseTarget(target)
+		socket := filepath.Join(dir, "foreign.sock")
+		out, err := exec.Command("tmux", "-S", socket, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "sh").CombinedOutput()
+		if err != nil {
+			t.Fatalf("start foreign tmux: %v: %s", err, out)
+		}
+		t.Cleanup(func() { _ = exec.Command("tmux", "-S", socket, "kill-server").Run() })
+		if got := strings.TrimSpace(string(out)); got != pane.PaneID {
+			t.Fatalf("isolated panes must have the same ID: %s != %s", got, pane.PaneID)
+		}
+		foreign := injector.FormatTarget(injector.TmuxTarget{PaneID: pane.PaneID, Socket: socket})
+		const staleID = "22222222-2222-4222-8222-222222222222"
+		seedAGYRestoreState(t, bs, dir, pane, map[string]stores.SessionEntry{
+			staleID: {TmuxTarget: pane.PaneID, Backend: "agy"}, "foreign": {TmuxTarget: foreign, Backend: "cc"},
+		})
+		bs.InjectQueue.Enqueue(pane.PaneID, stores.InjectItem{Text: "old conversation"})
+		bs.InjectQueue.Enqueue(foreign, stores.InjectItem{Text: "other socket"})
+		bs.InjectQueue = stores.NewInjectQueueStore(dir)
+		if err := restoreSessionState(bs, pane.Socket); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, _ := bs.InjectQueue.FlushWithNotice(target); len(got) != 0 || bs.InjectQueue.HasItems(pane.PaneID) || bs.SessionState.FindInfoByID(staleID) != nil {
+			t.Fatalf("stale conversation or its pending input survived startup: %+v", got)
+		}
+		if got := bs.InjectQueue.Flush(foreign); len(got) != 1 || got[0].Text != "other socket" || bs.SessionState.FindInfoByTarget(foreign) == nil {
+			t.Fatalf("startup lost another socket's session or input: %+v", got)
+		}
+	})
+}
+
 func TestDeliverInjectQueue_AGYRequeuePreservesReceiptItems(t *testing.T) {
 	for _, pending := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pending=%v", pending), func(t *testing.T) {

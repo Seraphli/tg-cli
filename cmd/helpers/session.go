@@ -18,26 +18,28 @@ import (
 )
 
 // ResolveChat finds the TG chat and topic for a tmux target.
+func ResolveChat(sessionState *stores.SessionStateStore, tmuxTarget string) (*tele.Chat, string, int) {
+	sid, info := sessionState.LookupTarget(tmuxTarget)
+	return ResolveSessionChat(sessionState, sid, info)
+}
+
+// ResolveSessionChat finds the TG chat and topic for a session that has already been looked up.
 // Priority: name route > session ID route > default chat. The "Route resolved" line is written when the session has
 // no such line stored yet or its route differs from the stored one; an unchanged route writes nothing.
-func ResolveChat(sessionState *stores.SessionStateStore, tmuxTarget string) (*tele.Chat, string, int) {
+func ResolveSessionChat(sessionState *stores.SessionStateStore, sid string, info *stores.SessionInfo) (*tele.Chat, string, int) {
 	routes, err := config.LoadRoutes()
-	if err == nil && tmuxTarget != "" {
-		sid, found := sessionState.FindByTarget(tmuxTarget)
-		if found {
-			info := sessionState.FindInfoByTarget(tmuxTarget)
-			if info != nil && info.Name != "" {
-				if route, ok := routes.NameRouteMap[info.Name]; ok {
-					logRouteOnce(sessionState, sid, fmt.Sprintf("Route resolved: name=%s → chat=%d topic=%d (name route)", info.Name, route.ChatID, route.TopicID))
-					return &tele.Chat{ID: route.ChatID}, strconv.FormatInt(route.ChatID, 10), route.TopicID
-				}
-			}
-			if route, ok := routes.NameRouteMap[sid]; ok {
-				logRouteOnce(sessionState, sid, fmt.Sprintf("Route resolved: sessionID=%s → chat=%d topic=%d (session route)", sid[:8], route.ChatID, route.TopicID))
+	if err == nil && info != nil {
+		if info.Name != "" {
+			if route, ok := routes.NameRouteMap[info.Name]; ok {
+				logRouteOnce(sessionState, sid, fmt.Sprintf("Route resolved: name=%s → chat=%d topic=%d (name route)", info.Name, route.ChatID, route.TopicID))
 				return &tele.Chat{ID: route.ChatID}, strconv.FormatInt(route.ChatID, 10), route.TopicID
 			}
-			sessionState.NoteRouteLine(sid, "")
 		}
+		if route, ok := routes.NameRouteMap[sid]; ok {
+			logRouteOnce(sessionState, sid, fmt.Sprintf("Route resolved: sessionID=%s → chat=%d topic=%d (session route)", sid[:min(8, len(sid))], route.ChatID, route.TopicID))
+			return &tele.Chat{ID: route.ChatID}, strconv.FormatInt(route.ChatID, 10), route.TopicID
+		}
+		sessionState.NoteRouteLine(sid, "")
 	}
 	chatIDStr := pairing.GetDefaultChatID()
 	if chatIDStr == "" {
@@ -63,9 +65,13 @@ func CleanDeadSession(
 	hookRunning *stores.HookRunningStateStore,
 	tmuxTarget string,
 ) {
+	sid, info := sessionState.LookupTarget(tmuxTarget)
+	if info != nil {
+		tmuxTarget = info.TmuxTarget
+	}
 	injectQueue.ClearTarget(tmuxTarget)
 	hookRunning.ClearCCActivity(tmuxTarget)
-	if sid, found := sessionState.FindByTarget(tmuxTarget); found {
+	if info != nil {
 		sessionState.Remove(sid)
 		pages.CleanupSession(sid)
 		sessionCounts.Cleanup(sid)

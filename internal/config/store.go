@@ -95,17 +95,21 @@ func (s *store[T]) save(v T) error {
 	return nil
 }
 
-// writeJSON writes v as indented JSON through a temporary file and a rename, so a crash never leaves a half-written file.
 func writeJSON(path string, v any) error {
 	if err := ensureConfigDir(); err != nil {
 		return err
 	}
+	return WriteJSONFile(path, v, 0600)
+}
+
+// WriteJSONFile replaces path with indented JSON through a temporary file and a rename.
+func WriteJSONFile(path string, v any, mode os.FileMode) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	if err := os.WriteFile(tmp, data, mode); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
