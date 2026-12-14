@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 )
 
 type agyPermissionAPI interface {
+	WatchStep(context.Context, string, int, func(helpers.AGYNativeStep) error) error
 	Step(string, int) (helpers.AGYNativeStep, error)
 	Decide(string, helpers.AGYNativeStep, bool) error
 	Cancel(string) error
@@ -91,53 +93,91 @@ func observeAGYPermission(bs *types.BotState, p helpers.HookPayload, chat *tele.
 		logAGYPermissionError(p, err)
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	updates := make(chan helpers.AGYNativeStep)
+	go func() {
+		defer close(updates)
+		delay := 400 * time.Millisecond
+		for ctx.Err() == nil {
+			err := client.WatchStep(ctx, p.SessionID, p.Index, func(step helpers.AGYNativeStep) error {
+				select {
+				case updates <- step:
+					delay = 400 * time.Millisecond
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})
+			if ctx.Err() != nil || errors.Is(err, helpers.ErrAGYApprovalExpired) || errors.Is(err, helpers.ErrAGYNoConnection) {
+				return
+			}
+			if err != nil && delay == 400*time.Millisecond && !errors.Is(err, helpers.ErrAGYStepUnavailable) {
+				logAGYPermissionError(p, err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+				delay = min(2*delay, 3200*time.Millisecond)
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		for range updates {
+		}
+	}()
 	ticker := time.NewTicker(400 * time.Millisecond)
 	defer ticker.Stop()
 	var id string
-	reportedError := false
 	for {
-		if id != "" {
-			err = resolveAGYPermission(bs, id, target, client, pid, "")
-			if errors.Is(err, helpers.ErrAGYApprovalExpired) {
-				return
-			}
-		} else {
+		select {
+		case <-ticker.C:
 			if !agyPermissionSessionMatches(bs, p.SessionID, p.TmuxTarget) {
+				if id != "" {
+					_ = resolveAGYPermission(bs, id, target, nil, pid, "")
+				}
 				return
 			}
-			var step helpers.AGYNativeStep
-			step, err = client.Step(p.SessionID, p.Index)
-			switch {
-			case errors.Is(err, helpers.ErrAGYApprovalExpired), errors.Is(err, helpers.ErrAGYNoConnection):
+			if id != "" {
+				if snap, ok := bs.PendingWait.GetSnapshot(id); !ok || snap.Resolved {
+					return
+				}
+			}
+		case step, ok := <-updates:
+			if !ok {
+				if id != "" {
+					_ = resolveAGYPermission(bs, id, target, nil, pid, "")
+				}
 				return
-			case errors.Is(err, helpers.ErrAGYStepUnavailable):
-				// The hook can arrive before the step is visible in the native API.
-				err = nil
-			case err == nil:
-				// Terminal steps can retain metadata.toolCall.id.
-				switch step.Status {
-				case "CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_CANCELED":
+			}
+			if id != "" {
+				err = resolveAGYPermission(bs, id, target, &step, pid, "")
+				if errors.Is(err, helpers.ErrAGYApprovalExpired) {
 					return
 				}
-				if step.ToolID != p.ToolUseID || step.Index != p.Index {
-					return
+				if err != nil {
+					logAGYPermissionError(p, err)
 				}
-				if step.Status == "CORTEX_STEP_STATUS_WAITING" && step.Permission != nil {
-					id, err = registerAGYPermission(bs, p, pid, step, chat, topic, target)
-					if err != nil {
-						logAGYPermissionError(p, err)
-					}
-					if id == "" {
-						return
-					}
+				continue
+			}
+			switch step.Status {
+			case "CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_CANCELED":
+				return
+			}
+			if step.ToolID != p.ToolUseID || step.Index != p.Index {
+				return
+			}
+			if step.Status == "CORTEX_STEP_STATUS_WAITING" && step.Permission != nil {
+				id, err = registerAGYPermission(bs, p, pid, step, chat, topic, target)
+				if err != nil {
+					logAGYPermissionError(p, err)
+				}
+				if id == "" {
+					return
 				}
 			}
 		}
-		if err != nil && !reportedError {
-			logAGYPermissionError(p, err)
-		}
-		reportedError = err != nil
-		<-ticker.C
 	}
 }
 
@@ -286,7 +326,7 @@ func DecideAGYPermission(bs *types.BotState, snap stores.EntrySnapshot, decision
 
 // A Telegram decision holds the pane lock through the native call and the CAS.
 // Observations query outside the lock so a slow API read cannot block pane input.
-func resolveAGYPermission(bs *types.BotState, id string, target injector.TmuxTarget, client agyPermissionAPI, pid, decision string, owner ...helpers.InterruptOwner) error {
+func resolveAGYPermission(bs *types.BotState, id string, target injector.TmuxTarget, observed *helpers.AGYNativeStep, pid, decision string, owner ...helpers.InterruptOwner) error {
 	getPending := func() (stores.EntrySnapshot, bool) {
 		snap, ok := bs.PendingWait.GetSnapshot(id)
 		return snap, ok && !snap.Resolved && snap.Backend == "agy" && snap.TmuxTarget == injector.FormatTarget(target)
@@ -298,7 +338,7 @@ func resolveAGYPermission(bs *types.BotState, id string, target injector.TmuxTar
 		if !ok {
 			return helpers.ErrAGYApprovalExpired
 		}
-		label, queryErr = agyPermissionOutcome(bs, snap, target, client, pid, "")
+		label, queryErr = agyPermissionOutcome(bs, snap, target, observed, pid, "")
 		if label == "" {
 			return queryErr
 		}
@@ -318,7 +358,7 @@ func resolveAGYPermission(bs *types.BotState, id string, target injector.TmuxTar
 		}
 		snap = current
 		if decision != "" {
-			label, queryErr = agyPermissionOutcome(bs, snap, target, client, pid, decision)
+			label, queryErr = agyPermissionOutcome(bs, snap, target, nil, "", decision)
 		} else if !agyPermissionSessionMatches(bs, snap.SessionID, snap.TmuxTarget) {
 			label = agyApprovalCancelled
 		}
@@ -333,7 +373,7 @@ func resolveAGYPermission(bs *types.BotState, id string, target injector.TmuxTar
 	return err
 }
 
-func agyPermissionOutcome(bs *types.BotState, snap stores.EntrySnapshot, target injector.TmuxTarget, client agyPermissionAPI, pid, decision string) (string, error) {
+func agyPermissionOutcome(bs *types.BotState, snap stores.EntrySnapshot, target injector.TmuxTarget, observed *helpers.AGYNativeStep, pid, decision string) (string, error) {
 	var payload agyPermissionPayload
 	if err := json.Unmarshal(snap.Payload, &payload); err != nil || payload.PID == "" ||
 		payload.Hook.SessionID != snap.SessionID || payload.Hook.ToolUseID != snap.ToolUseID ||
@@ -342,20 +382,27 @@ func agyPermissionOutcome(bs *types.BotState, snap stores.EntrySnapshot, target 
 		!agyPermissionSessionMatches(bs, snap.SessionID, snap.TmuxTarget) {
 		return agyApprovalCancelled, helpers.ErrAGYApprovalExpired
 	}
+	var client agyPermissionAPI
+	var step helpers.AGYNativeStep
 	var err error
-	if client == nil {
+	if pid != "" {
+		if observed == nil || pid != payload.PID {
+			return agyApprovalCancelled, helpers.ErrAGYApprovalExpired
+		}
+		step = *observed
+	} else {
 		client, pid, err = openAGYPermissionAPI(target)
+		if (pid != "" && pid != payload.PID) || errors.Is(err, helpers.ErrAGYNoConnection) || errors.Is(err, helpers.ErrAGYApprovalExpired) {
+			return agyApprovalCancelled, helpers.ErrAGYApprovalExpired
+		}
+		if err != nil {
+			return "", err
+		}
+		if pid != payload.PID {
+			return agyApprovalCancelled, helpers.ErrAGYApprovalExpired
+		}
+		step, err = client.Step(snap.SessionID, payload.Step.Index)
 	}
-	if (pid != "" && pid != payload.PID) || errors.Is(err, helpers.ErrAGYNoConnection) || errors.Is(err, helpers.ErrAGYApprovalExpired) {
-		return agyApprovalCancelled, helpers.ErrAGYApprovalExpired
-	}
-	if err != nil {
-		return "", err
-	}
-	if pid != payload.PID {
-		return agyApprovalCancelled, helpers.ErrAGYApprovalExpired
-	}
-	step, err := client.Step(snap.SessionID, payload.Step.Index)
 	if errors.Is(err, helpers.ErrAGYApprovalExpired) || errors.Is(err, helpers.ErrAGYNoConnection) || errors.Is(err, helpers.ErrAGYStepUnavailable) {
 		return agyApprovalCancelled, helpers.ErrAGYApprovalExpired
 	}

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -246,6 +248,35 @@ func (c *AGYClient) ContextUsage(sessionID string, anchorStep int) (ContextUsage
 	return ContextUsage{}, fmt.Errorf("Antigravity native context window is unavailable for this turn")
 }
 
+type agyWireStep struct {
+	Status   string `json:"status"`
+	Metadata struct {
+		ToolCall struct {
+			ID string `json:"id"`
+		} `json:"toolCall"`
+	} `json:"metadata"`
+	RequestedInteraction struct {
+		Permission *struct {
+			Resource          AGYPermissionResource `json:"resource"`
+			ActionDescription string                `json:"actionDescription"`
+		} `json:"permission"`
+	} `json:"requestedInteraction"`
+	CompletedInteractions []struct {
+		Request struct {
+			Permission *struct {
+				Resource AGYPermissionResource `json:"resource"`
+			} `json:"permission"`
+		} `json:"request"`
+		Response struct {
+			TrajectoryID string `json:"trajectoryId"`
+			StepIndex    *int   `json:"stepIndex"`
+			Permission   *struct {
+				Allow *bool `json:"allow"`
+			} `json:"permission"`
+		} `json:"response"`
+	} `json:"completedInteractions"`
+}
+
 func (c *AGYClient) Step(sessionID string, index int) (AGYNativeStep, error) {
 	var step AGYNativeStep
 	if !ValidAGYID(sessionID) || index < 0 {
@@ -253,36 +284,9 @@ func (c *AGYClient) Step(sessionID string, index int) (AGYNativeStep, error) {
 	}
 	var response struct {
 		Trajectory struct {
-			TrajectoryID string `json:"trajectoryId"`
-			CascadeID    string `json:"cascadeId"`
-			Steps        []struct {
-				Status   string `json:"status"`
-				Metadata struct {
-					ToolCall struct {
-						ID string `json:"id"`
-					} `json:"toolCall"`
-				} `json:"metadata"`
-				RequestedInteraction struct {
-					Permission *struct {
-						Resource          AGYPermissionResource `json:"resource"`
-						ActionDescription string                `json:"actionDescription"`
-					} `json:"permission"`
-				} `json:"requestedInteraction"`
-				CompletedInteractions []struct {
-					Request struct {
-						Permission *struct {
-							Resource AGYPermissionResource `json:"resource"`
-						} `json:"permission"`
-					} `json:"request"`
-					Response struct {
-						TrajectoryID string `json:"trajectoryId"`
-						StepIndex    *int   `json:"stepIndex"`
-						Permission   *struct {
-							Allow *bool `json:"allow"`
-						} `json:"permission"`
-					} `json:"response"`
-				} `json:"completedInteractions"`
-			} `json:"steps"`
+			TrajectoryID string        `json:"trajectoryId"`
+			CascadeID    string        `json:"cascadeId"`
+			Steps        []agyWireStep `json:"steps"`
 		} `json:"trajectory"`
 	}
 	if err := c.call("GetCascadeTrajectory", map[string]string{"cascadeId": sessionID}, &response); err != nil {
@@ -301,12 +305,13 @@ func (c *AGYClient) Step(sessionID string, index int) (AGYNativeStep, error) {
 	if trajectory.CascadeID == "" || trajectory.TrajectoryID == "" {
 		return step, fmt.Errorf("Antigravity response is missing the native trajectory identity")
 	}
-	native := trajectory.Steps[index]
-	step = AGYNativeStep{
-		TrajectoryID: trajectory.TrajectoryID,
-		Index:        index,
-		ToolID:       native.Metadata.ToolCall.ID,
-		Status:       native.Status,
+	return trajectory.Steps[index].native(trajectory.TrajectoryID, index), nil
+}
+
+func (native agyWireStep) native(trajectoryID string, index int) AGYNativeStep {
+	step := AGYNativeStep{
+		TrajectoryID: trajectoryID, Index: index,
+		ToolID: native.Metadata.ToolCall.ID, Status: native.Status,
 	}
 	if permission := native.RequestedInteraction.Permission; permission != nil {
 		step.Permission = &AGYNativePermission{
@@ -326,7 +331,99 @@ func (c *AGYClient) Step(sessionID string, index int) (AGYNativeStep, error) {
 			Allow:    *response.Permission.Allow,
 		})
 	}
-	return step, nil
+	return step
+}
+
+func (c *AGYClient) WatchStep(ctx context.Context, sessionID string, index int, onStep func(AGYNativeStep) error) error {
+	if !ValidAGYID(sessionID) || index < 0 || index >= 1<<31-1 {
+		return fmt.Errorf("invalid Antigravity stream identity")
+	}
+	if err := c.checkProcess(); err != nil {
+		return err
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	id[6] = id[6]&0x0f | 0x40
+	id[8] = id[8]&0x3f | 0x80
+	empty := map[string]int{"startIndex": 0, "endIndexExclusive": 0}
+	data, err := json.Marshal(map[string]any{
+		"conversationId":                      sessionID,
+		"subscriberId":                        fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:]),
+		"initialStepsPageBounds":              map[string]int{"startIndex": index, "endIndexExclusive": index + 1},
+		"initialGeneratorMetadatasPageBounds": empty,
+		"initialExecutorMetadatasPageBounds":  empty,
+	})
+	if err != nil {
+		return err
+	}
+	body := binary.BigEndian.AppendUint32([]byte{0}, uint32(len(data)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		c.address+"/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates",
+		bytes.NewReader(append(body, data...)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/connect+json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	req.Header.Set("x-codeium-csrf-token", c.token)
+	client := http.Client{Transport: c.http.Transport, CheckRedirect: c.http.CheckRedirect}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("Antigravity step stream returned HTTP %d", resp.StatusCode)
+	}
+	for {
+		var header [5]byte
+		if _, err := io.ReadFull(resp.Body, header[:]); err != nil {
+			return err
+		}
+		if header[0] != 0 {
+			return fmt.Errorf("Antigravity step stream ended with flags %d", header[0])
+		}
+		frame := &io.LimitedReader{R: resp.Body, N: int64(binary.BigEndian.Uint32(header[1:]))}
+		var msg struct {
+			Update struct {
+				ConversationID       string
+				TrajectoryID         string
+				MainTrajectoryUpdate struct {
+					StepsUpdate struct {
+						Indices []int
+						Steps   []agyWireStep
+					}
+				}
+			}
+		}
+		if err := json.NewDecoder(frame).Decode(&msg); err != nil {
+			return err
+		}
+		if _, err := io.Copy(io.Discard, frame); err != nil {
+			return err
+		}
+		if frame.N != 0 {
+			return io.ErrUnexpectedEOF
+		}
+		u := msg.Update
+		page := u.MainTrajectoryUpdate.StepsUpdate
+		if len(page.Indices) != len(page.Steps) {
+			return fmt.Errorf("inconsistent Antigravity step update")
+		}
+		for j, idx := range page.Indices {
+			if idx != index {
+				continue
+			}
+			if u.ConversationID != sessionID || u.TrajectoryID == "" {
+				return ErrAGYApprovalExpired
+			}
+			if err := onStep(page.Steps[j].native(u.TrajectoryID, index)); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 func (c *AGYClient) Decide(sessionID string, original AGYNativeStep, allow bool) error {

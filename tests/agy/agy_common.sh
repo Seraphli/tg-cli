@@ -17,7 +17,7 @@ agy_sandbox() {
   export E2E_AGY_ISOLATED=1
   unset TMUX TMUX_PANE XDG_RUNTIME_DIR GOOGLE_APPLICATION_CREDENTIALS INVOCATION_ID
   echo "Antigravity evidence: $AGY_EVIDENCE"
-  exec bwrap --bind / / --proc /proc --dev /dev \
+  exec bwrap --bind / / --dev /dev \
     --bind "$AGY_EVIDENCE/gemini" "$HOME/.gemini" \
     --bind "$AGY_EVIDENCE/claude" "$HOME/.claude" \
     --bind "$AGY_EVIDENCE/xdg" "$HOME/.config" \

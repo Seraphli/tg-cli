@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 )
 
 type permissionAPIStub struct {
+	watch               func(context.Context, func(helpers.AGYNativeStep) error) error
 	mu                  sync.Mutex
 	step                helpers.AGYNativeStep
 	stepErr             error
@@ -44,6 +46,26 @@ func (a *permissionAPIStub) Step(string, int) (helpers.AGYNativeStep, error) {
 		step.Permission = &permission
 	}
 	return step, a.stepErr
+}
+
+func (a *permissionAPIStub) WatchStep(ctx context.Context, session string, index int, onStep func(helpers.AGYNativeStep) error) error {
+	if a.watch != nil {
+		return a.watch(ctx, onStep)
+	}
+	for {
+		step, err := a.Step(session, index)
+		if err != nil {
+			return err
+		}
+		if err := onStep(step); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func (a *permissionAPIStub) Decide(_ string, _ helpers.AGYNativeStep, allow bool) error {
@@ -291,6 +313,105 @@ func TestWatchAGYPermissionStopsAtNativeTerminalStep(t *testing.T) {
 			}
 			if pending != 0 || cards != 0 {
 				t.Fatal("terminal native tool created an approval")
+			}
+		})
+	}
+}
+
+func TestWatchAGYPermissionStream(t *testing.T) {
+	for _, mode := range []string{"reconnect", "session", "resolved"} {
+		t.Run(mode, func(t *testing.T) {
+			bs, server, api, p, target := newPermissionTest(t)
+			waiting := api.step
+			running := waiting
+			running.Status, running.Permission = "CORTEX_STEP_STATUS_RUNNING", nil
+			ready, answer := make(chan struct{}), make(chan struct{})
+			release := make(chan struct{})
+			defer close(release)
+			attempts := 0
+			api.watch = func(ctx context.Context, emit func(helpers.AGYNativeStep) error) error {
+				attempts++
+				if attempts == 1 {
+					if err := emit(running); err != nil {
+						return err
+					}
+					close(ready)
+					if mode == "session" {
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-release:
+							return helpers.ErrAGYApprovalExpired
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(1100 * time.Millisecond):
+					}
+					return errors.New("stream disconnected")
+				}
+				if err := emit(waiting); err != nil {
+					return err
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release:
+					return helpers.ErrAGYApprovalExpired
+				case <-answer:
+				}
+				if err := emit(waiting); err != nil {
+					return err
+				}
+				if err := emit(running); err != nil {
+					return err
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-release:
+					return helpers.ErrAGYApprovalExpired
+				}
+			}
+			done := runPermissionObserver(t, bs, p, target)
+			select {
+			case <-ready:
+			case <-time.After(time.Second):
+				t.Fatal("no initial step")
+			}
+			if mode == "session" {
+				bs.SessionState.Remove(p.SessionID)
+			} else {
+				var snap *stores.EntrySnapshot
+				waitPermissionTest(t, func() bool {
+					snap, _ = bs.PendingWait.FindByTmuxTarget(p.TmuxTarget)
+					return snap != nil && snap.MsgID != 0
+				})
+				if mode == "resolved" {
+					if err := DecideAGYPermission(bs, *snap, "allow"); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					close(answer)
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("subscription did not stop")
+			}
+			drainPermissionMessages(t, bs, p.SessionID)
+			cards, reads := 1, 0
+			if mode == "session" {
+				cards = 0
+			}
+			if mode == "resolved" {
+				reads = 1
+			}
+			if attempts != 1+cards || api.reads != reads || server.Count("sendRichMessage") != cards ||
+				server.Count("editMessageText") != cards {
+				t.Fatalf("attempts=%d reads=%d methods=%v", attempts, api.reads, server.Methods())
 			}
 		})
 	}

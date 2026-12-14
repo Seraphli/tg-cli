@@ -1,9 +1,12 @@
 package helpers
 
 import (
+	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,7 +60,11 @@ func agyAPIStep() AGYNativeStep {
 func agyAPITestClient(t *testing.T, handler http.HandlerFunc) *AGYClient {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("x-codeium-csrf-token") != "test-native-credential" {
+		content := "application/json"
+		if strings.HasSuffix(r.URL.Path, "/StreamAgentStateUpdates") {
+			content = "application/connect+json"
+		}
+		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != content || r.Header.Get("x-codeium-csrf-token") != "test-native-credential" {
 			t.Error("native request did not carry the expected method and headers")
 		}
 		handler(w, r)
@@ -76,6 +83,76 @@ func agyAPITestClient(t *testing.T, handler http.HandlerFunc) *AGYClient {
 		t.Fatal(err)
 	}
 	return client
+}
+
+func TestAGYWatchStepSinglePage(t *testing.T) {
+	var calls, extra atomic.Int32
+	client := agyAPITestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var q struct {
+			ConversationID         string
+			InitialStepsPageBounds struct{ StartIndex, EndIndexExclusive int }
+		}
+		var header [5]byte
+		if _, err := io.ReadFull(r.Body, header[:]); err != nil || !strings.HasSuffix(r.URL.Path, "/StreamAgentStateUpdates") ||
+			json.NewDecoder(io.LimitReader(r.Body, int64(binary.BigEndian.Uint32(header[1:])))).Decode(&q) != nil ||
+			q.ConversationID != agyAPIConversation {
+			t.Error("invalid step subscription")
+			return
+		}
+		bounds := q.InitialStepsPageBounds
+		w.Header().Set("Content-Type", "application/connect+json")
+		send := func(page string) {
+			data := fmt.Sprintf(`{"update":{"conversationId":%q,"trajectoryId":%q,"mainTrajectoryUpdate":{"stepsUpdate":%s}}}`, q.ConversationID, agyAPITrajectory, page)
+			frame := binary.BigEndian.AppendUint32([]byte{0}, uint32(len(data)))
+			if _, err := w.Write(append(frame, data...)); err != nil {
+				t.Error(err)
+			}
+			w.(http.Flusher).Flush()
+		}
+		if bounds.StartIndex != 4 || (bounds.EndIndexExclusive != 0 && bounds.EndIndexExclusive <= 4) {
+			t.Error("unexpected history range")
+			return
+		}
+		step := func(status, fields string) {
+			send(fmt.Sprintf(`{"indices":[4],"steps":[{"status":"CORTEX_STEP_STATUS_%s","metadata":{"toolCall":{"id":"call_native"}}%s}]}`, status, fields))
+		}
+		step("RUNNING", "")
+		if bounds.EndIndexExclusive == 0 || bounds.EndIndexExclusive > 5 {
+			output := strings.Repeat("x", 64<<10)
+			send(fmt.Sprintf(`{"indices":[5],"steps":[{"runCommand":{"output":%q}}],"totalLength":6}`, output))
+			extra.Add(int32(len(output)))
+		} else {
+			send(`{"totalLength":6}`)
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(3200 * time.Millisecond):
+		}
+		step("WAITING", `,"requestedInteraction":{"permission":{"resource":{"action":"command","target":"echo ok"}}}`)
+		step("RUNNING", fmt.Sprintf(`,"completedInteractions":[{"request":{"permission":{"resource":{"action":"command","target":"echo ok"}}},"response":{"trajectoryId":%q,"stepIndex":4,"permission":{"allow":true}}}]`, agyAPITrajectory))
+		step("DONE", "")
+		<-r.Context().Done()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	var got []AGYNativeStep
+	err := client.WatchStep(ctx, agyAPIConversation, 4, func(s AGYNativeStep) error {
+		got = append(got, s)
+		if s.Status == "CORTEX_STEP_STATUS_DONE" {
+			return io.EOF
+		}
+		return nil
+	})
+	if err != io.EOF || calls.Load() != 1 || extra.Load() != 0 || len(got) != 4 ||
+		got[0].Status != "CORTEX_STEP_STATUS_RUNNING" || got[1].Status != "CORTEX_STEP_STATUS_WAITING" ||
+		got[1].Index != 4 || got[1].TrajectoryID != agyAPITrajectory || got[1].ToolID != "call_native" ||
+		got[1].Permission == nil || got[1].Permission.Target != "echo ok" ||
+		got[2].Status != "CORTEX_STEP_STATUS_RUNNING" || len(got[2].CompletedPermissions) != 1 || !got[2].CompletedPermissions[0].Allow ||
+		got[3].Status != "CORTEX_STEP_STATUS_DONE" {
+		t.Fatalf("calls=%d unrelated bytes=%d steps=%+v err=%v", calls.Load(), extra.Load(), got, err)
+	}
 }
 
 func TestAGYAPIStepReadsNativePermission(t *testing.T) {
