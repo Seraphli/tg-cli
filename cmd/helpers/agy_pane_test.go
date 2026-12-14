@@ -63,6 +63,10 @@ func TestParseAGYViewBackgroundTasks(t *testing.T) {
 
 func TestParseAGYView(t *testing.T) {
 	box := agyTestInputBox
+	const checklist = "⡿  1/4 steps · 1 skipped · 1 failed · Running command... 1s\n" +
+		"  ⎿  ✓ Prepare\n     ● Review\n     ○ Report\n     – Optional\n     ✗ Check\n"
+	const queue = "▸ next request (alt+m to send immediately)\n"
+	const contextFooter = "Test Model · Context 2%"
 	for _, tc := range []struct {
 		name, pane, mode, draft string
 		state                   AGYInputState
@@ -79,6 +83,12 @@ func TestParseAGYView(t *testing.T) {
 		{"current spinner with time", "⣷  Running command... 4s\n" + box(">", "esc to cancel"), "", "", AGYWorking},
 		{"current spinner with time and tip", "⣷  Running command... 8s\n└ Tip: Sample tip\n" + box(">", "esc to cancel"), "", "", AGYWorking},
 		{"current spinner with combined time", "⣷  Working…\u00a01h2m 3s\n" + box(">", "esc to cancel"), "", "", AGYWorking},
+		{"active checklist", checklist + box(">", "esc to cancel    Test Model"), "", "", AGYWorking},
+		{"tip and native queue", "⢿  Running command...\n└ Tip: Sample tip\n" + queue + box(">", "  Press up to edit queued messages    Test Model"), "", "", AGYWorking},
+		{"queued checklist with context", checklist + queue + box(">", contextFooter), "", "", AGYWorking},
+		{"quoted status with context", "    ⣷  Reviewing an old transcript... 13s\n\n" + box(">", contextFooter), "default", "", AGYEmpty},
+		{"indented quote next to composer", "  ⣷  Reviewing an old transcript... 13s\n" + box(">", contextFooter), "default", "", AGYEmpty},
+		{"completed reply with context", "  Review complete.\n\n" + box(">", contextFooter), "default", "", AGYEmpty},
 		{"spinner with idle footer", "⣷  Generating...\n" + box(">", "? for shortcuts    Test Model"), "default", "", AGYEmpty},
 		{"spinner with time and tip and idle footer", "⣷  Running command... 4s\n└ Tip: Sample tip\n" + box(">", "? for shortcuts"), "default", "", AGYEmpty},
 		{"spinner in history", "⣷  Generating...\nPrevious output\n" + box(">", "esc to cancel    Test Model"), "default", "", AGYEmpty},

@@ -53,6 +53,9 @@ var agySpinner = regexp.MustCompile(`^[\x{2801}-\x{28ff}][ \x{00a0}]+\S.*(?:\.\.
 var agyCompactSpinner = regexp.MustCompile(`^[\x{2801}-\x{28ff}][ \x{00a0}]+Compacting conversation(?:\.\.\.|…)` +
 	`(?:[ \x{00a0}]+(?:` + agyElapsed + `|\(` + agyElapsed + `(?:[ \x{00a0}]+·[ \x{00a0}]+esc to cancel)?\)))?$`)
 var agyQueuedRow = regexp.MustCompile(`^▸ \S.* \(alt\+m to send immediately\)$`)
+var agyFirstStep = regexp.MustCompile(`^  ⎿  [✓●○–✗] \S.*$`)
+var agyNextStep = regexp.MustCompile(`^     [✓●○–✗] \S.*$`)
+var agyQueueFooter = regexp.MustCompile(`^Press up to edit queued messages(?:[ \t]+.*)?$`)
 
 func ValidAGYID(id string) bool { return agyID.MatchString(id) }
 
@@ -288,16 +291,8 @@ func ParseAGYView(content string) AGYView {
 			if len(footerLines) > 2 && !(strings.HasPrefix(draft, "/") && strings.Contains(footer, "tab Complete")) {
 				break
 			}
-			footerCancels := strings.HasPrefix(strings.TrimSpace(footer), "esc to cancel")
-			if agyCompactingAboveComposer(lines[:i], footerCancels) {
-				return AGYView{State: AGYCompacting}
-			}
-			spinner := i - 1
-			if spinner >= 0 && strings.HasPrefix(strings.TrimSpace(lines[spinner]), "└ Tip:") {
-				spinner--
-			}
-			if spinner >= 0 && (footerCancels || contextFooter) && agySpinner.MatchString(strings.TrimSpace(lines[spinner])) {
-				return AGYView{State: AGYWorking}
+			if state := agyActivityAboveComposer(lines[:i], strings.TrimSpace(footer), contextFooter); state != AGYUnknown {
+				return AGYView{State: state}
 			}
 			switch {
 			case strings.Contains(footer, "accept-edits ·") ||
@@ -362,20 +357,45 @@ func agyContextApproval(lines []string) bool {
 	return yesSelected != noSelected && strings.HasPrefix(yes, "1. Yes,") && strings.HasPrefix(no, "2. No,")
 }
 
-func agyCompactingAboveComposer(lines []string, footerCancels bool) bool {
-	// The native status and tip precede any queued rows, directly above the composer.
+func agyActivityAboveComposer(lines []string, footer string, contextFooter bool) AGYInputState {
+	// Only consume native controls directly adjacent to the current composer.
 	spinner := len(lines) - 1
 	for spinner >= 0 && agyQueuedRow.MatchString(lines[spinner]) {
 		spinner--
+	}
+	queued := spinner < len(lines)-1
+
+	// A continuation row is valid only with its native checklist header.
+	lastStep := spinner
+	for spinner >= 0 && agyNextStep.MatchString(lines[spinner]) {
+		spinner--
+	}
+	checklist := spinner >= 0 && agyFirstStep.MatchString(lines[spinner])
+	if checklist {
+		spinner--
+	} else if spinner != lastStep {
+		return AGYUnknown
 	}
 	if spinner >= 0 && strings.HasPrefix(lines[spinner], "└ Tip:") {
 		spinner--
 	}
 	if spinner < 0 {
-		return false
+		return AGYUnknown
 	}
+
 	line := lines[spinner]
-	return agyCompactSpinner.MatchString(line) && (footerCancels || strings.HasSuffix(line, "esc to cancel)"))
+	footerCancels := strings.HasPrefix(footer, "esc to cancel")
+	if agyCompactSpinner.MatchString(line) {
+		if !checklist && (footerCancels || strings.HasSuffix(line, "esc to cancel)")) {
+			return AGYCompacting
+		}
+		return AGYUnknown
+	}
+	queueFooter := queued && agyQueueFooter.MatchString(footer)
+	if agySpinner.MatchString(line) && (footerCancels || contextFooter || queueFooter) {
+		return AGYWorking
+	}
+	return AGYUnknown
 }
 
 func agySelected(lines []string) string {

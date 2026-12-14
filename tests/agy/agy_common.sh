@@ -359,7 +359,12 @@ agy_registered_idle() {
 agy_foreground_pane() {
   local label="$1" pane
   pane="$($TMUX_TEST capture-pane -p -t "$AGY_PANE")" || return 1
-  rg -qU '^[[:blank:]]*[⠁-⣿][[:blank:]]+Running command(\.\.\.|…)([[:blank:]]+[0-9]+[hms]([[:blank:]]*[0-9]+[hms])*)?[[:blank:]]*\n([[:blank:]]*└ Tip:[^\n]*\n)?[[:blank:]]*─{12,}[[:blank:]]*\n[[:blank:]]*>[[:blank:]]*\n[[:blank:]]*─{12,}[[:blank:]]*\n(([[:blank:]]*●[[:blank:]]+\[[0-9]{2}:[0-9]{2}:[0-9]{2}\][[:blank:]]+[^\n]+\n)+[[:blank:]]*─{12,}[[:blank:]]*\n)?[[:blank:]]*esc to cancel([[:blank:]]|$)' \
+  local progress='' steps=''
+  if [ "$AGY_FOREGROUND_MARKER" = AGY_SINGLE_FOREGROUND_RELEASED ]; then
+    progress='1/3 steps · '
+    steps='  ⎿  ✓ Prepare\n     ● Wait\n     ○ Finish\n'
+  fi
+  rg -qU '^[⠁-⣿][[:blank:]]+'"$progress"'Running command(\.\.\.|…)([[:blank:]]+[0-9]+[hms]([[:blank:]]*[0-9]+[hms])*)?[[:blank:]]*\n(└ Tip:[^\n]*\n)?'"$steps"'[[:blank:]]*─{12,}[[:blank:]]*\n[[:blank:]]*>[[:blank:]]*\n[[:blank:]]*─{12,}[[:blank:]]*\n(([[:blank:]]*●[[:blank:]]+\[[0-9]{2}:[0-9]{2}:[0-9]{2}\][[:blank:]]+[^\n]+\n)+[[:blank:]]*─{12,}[[:blank:]]*\n)?[[:blank:]]*esc to cancel([[:blank:]]|$)' \
     <<< "$pane" || return 1
   printf '%s\n' "$pane" > "$AGY_FOREGROUND_DIR/$label.txt"
 }
@@ -394,7 +399,11 @@ agy_start_foreground() {
   fi
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  agy_update "Run a foreground integration test. Repeatedly call run_command with WaitMsBeforeAsync=10000 and this exact command: $AGY_FOREGROUND_COMMAND
+  local instruction='Repeatedly'
+  if [ "$marker" = AGY_SINGLE_FOREGROUND_RELEASED ]; then
+    instruction='First call update_steps exactly once with three steps in order: Prepare (done), Wait (in_progress), Finish (pending). Keep these steps unchanged for the entire turn. After update_steps returns, repeatedly'
+  fi
+  agy_update "Run a foreground integration test. ${instruction} call run_command with WaitMsBeforeAsync=10000 and this exact command: $AGY_FOREGROUND_COMMAND
 Each invocation lasts only four seconds. Whenever its output is AGY_KEEP_WAITING, immediately make another identical foreground run_command call, up to 30 calls total. Do not schedule anything, use background jobs, modify the fixture script, create the prince-arrived sentinel, or end your turn before AGY_RELEASED. The test controller will create the sentinel.
 Once the command output contains AGY_RELEASED, immediately stop calling tools. Do not inspect, list, or stat the sentinel or fixture directory. Reply exactly $marker with no other text. Do not make any further tool calls."
   agy_wait 60 "native foreground fixture started" test -f "$fixture/started"
@@ -439,7 +448,10 @@ agy_assert_foreground_turn() {
     | [.[] | select(.type == "PLANNER_RESPONSE" and ((.content // "") | contains($marker)))] as $final
     | [.[] | select(.type == "GENERIC" and .status == "DONE"
         and ((.content // "") | contains("Command output:\nAGY_RELEASED")))] as $released
-    | ($runs | length) >= 1 and ($runs | length) <= 30 and ($calls | length) == ($runs | length)
+    | ($runs | length) >= 1 and ($runs | length) <= 30
+      and (if $marker == "AGY_SINGLE_FOREGROUND_RELEASED" then
+             $calls[0].name == "update_steps" and $calls[1:] == $runs
+           else $calls == $runs end)
       and all($runs[]; .args.CommandLine == $command and .args.WaitMsBeforeAsync == 10000)
       and all(.[]; .type != "GENERIC" or (.status != "RUNNING"
         and ((.content // "") | contains("running as a background task") | not)))

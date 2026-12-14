@@ -51,7 +51,7 @@ agy_working_route_drained() {
 
 # Do not release the foreground fixture before its next real tool event can exercise queue receipts.
 agy_single_queued_tool() {
-  python3 - "$LOG_FILE" "$AGY_BEGIN" "$AGY_CHAT" "$single_message" "$AGY_PANE" \
+  python3 - "$LOG_FILE" "$AGY_BEGIN" "$AGY_CHAT" "$single_message" "$(agy_pane_target)" \
     "$id" "$single_turn" "$AGY_FOREGROUND_COMMAND" <<'PY'
 import json
 from pathlib import Path
@@ -198,6 +198,7 @@ pass "TC5: quiet idle binding, native spinner, Working button re-float and stale
 
 agy_turn 'A later user message consisting only of 1 is an ordinary chat message. Reply to it exactly AGY_BUSY_SINGLE_ONE_DONE without tools. For this message, reply exactly AGY_BUSY_SINGLE_ONE_READY.' AGY_BUSY_SINGLE_ONE_READY
 single_pid="$(agy_pid)"
+agy_wait 60 "previous Working status settled before checklist" agy_working_route_drained
 agy_mark
 agy_start_foreground "$AGY_EVIDENCE/queue/single-foreground" AGY_SINGLE_FOREGROUND_RELEASED
 single_turn="$(jq -esr --arg marker "$AGY_FOREGROUND_MARKER" \
@@ -224,6 +225,7 @@ jq -se '[.[] | select(.type == "USER_INPUT") | (.content // "")
   fail "TC5: the foreground task finished before its queued single digit was checked"
 agy_tg_window > "$AGY_FOREGROUND_DIR/before-release-telegram.jsonl"
 agy_capture single-before-release
+agy_assert_no_idle_working_delete
 agy_release_foreground
 agy_capture single-after-release
 agy_expect_tg 'Task Completed.*AGY_SINGLE_FOREGROUND_RELEASED'
@@ -236,7 +238,7 @@ agy_assert_foreground_turn true
 cp "$transcript" "$AGY_FOREGROUND_DIR/after-release-transcript.jsonl"
 agy_tg_window > "$AGY_FOREGROUND_DIR/after-release-telegram.jsonl"
 tail -n "+$((AGY_BEGIN + 1))" "$LOG_FILE" > "$AGY_FOREGROUND_DIR/bot.log"
-python3 - "$AGY_FOREGROUND_DIR" "$AGY_CHAT" "$AGY_TOPIC" "$id" "$LOG_FILE" "$AGY_BEGIN" "$AGY_PANE" \
+python3 - "$AGY_FOREGROUND_DIR" "$AGY_CHAT" "$AGY_TOPIC" "$id" "$LOG_FILE" "$AGY_BEGIN" "$(agy_pane_target)" \
   <<'PY' > "$AGY_FOREGROUND_DIR/single-input-proof.json"
 import json
 from pathlib import Path
