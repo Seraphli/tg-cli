@@ -11,10 +11,12 @@ import (
 // (manual /compact) or "Auto-compacting..." (threshold compaction).
 var piCompactingLine = regexp.MustCompile(`^[\x{2800}-\x{28FF}] (Compacting context|Auto-compacting)\.\.\.`)
 
+const codexOptionalForeground = `(?:\x1b\[(?:3[0-79]|9[0-7]|38;5;[0-9]{1,3}|38;2;(?:[0-9]{1,3};){2}[0-9]{1,3})m)?`
+
 var (
 	codexQueueEntry      = regexp.MustCompile(`^  (?:↳ |\? [0-9]+ questions? *$)`)
 	codexStatusLine      = regexp.MustCompile(`^[•◦] (Working|Compacting context) \([0-9]+[hms](?: [0-9]+[hms])* • esc to interrupt\)(?:$| · )`)
-	codexEscKey          = regexp.MustCompile(`\x1b\[(?:0;)?1mesc\x1b\[(?:0;)?2m to interrupt\)`)
+	codexEscKey          = regexp.MustCompile(`\x1b\[(?:0;)?1m` + codexOptionalForeground + `esc\x1b\[(?:0;)?2m` + codexOptionalForeground + ` to interrupt\)`)
 	codexQuotaLine       = regexp.MustCompile(`^⚠ (?:5h|daily|weekly|monthly|usage)(?: limit: [0-9]{1,3}% left(?: · (?:resets at [^·]+ · )?/status)?| [0-9]{1,3}% left)$`)
 	codexQuotaForeground = regexp.MustCompile(`^(?: |\x1b\[[0-9;]*m)*\x1b\[(?:0;)?(?:3[0-7]|9[0-7]|38;5;[0-9]{1,3}|38;2;(?:[0-9]{1,3};){2}[0-9]{1,3})m⚠ `)
 )
@@ -28,6 +30,10 @@ func codexBusyFromViewport(viewport string, titleBusy bool) stores.BusyState {
 	for ; i >= 0 && lines[i] != "›" && !strings.HasPrefix(lines[i], "› "); i-- {
 	}
 	i--
+	bordered := i >= 0 && isRuleLine(strings.TrimSpace(lines[i])) && strings.Trim(strings.TrimSpace(lines[i]), "─") == ""
+	if bordered {
+		i--
+	}
 
 	quota := i
 	for ; quota >= 0 && strings.TrimSpace(lines[quota]) == ""; quota-- {
@@ -63,7 +69,7 @@ func codexBusyFromViewport(viewport string, titleBusy bool) stores.BusyState {
 			return stores.BusyWorking
 		}
 		// Preserve the older compaction check at its original position under a spinner title.
-		if titleBusy && !hasQueue && !skippedQuota && strings.HasPrefix(line, "• Compacting context (") {
+		if titleBusy && !bordered && !hasQueue && !skippedQuota && strings.HasPrefix(line, "• Compacting context (") {
 			return stores.BusyCompacting
 		}
 		break

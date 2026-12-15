@@ -60,7 +60,7 @@ func newHookRigAt(t *testing.T, backend, target string) *hookRig {
 	mux := http.NewServeMux()
 	hooks.Register(mux, bs, 0, hooks.Callbacks{
 		ResolveChat:              func(*types.BotState, string) (*tele.Chat, string, int) { return &tele.Chat{ID: 1}, "1", 0 },
-		ProcessTranscriptUpdates: func(*types.BotState, string, string, ...bool) string { return "" },
+		ProcessTranscriptUpdates: processTranscriptUpdates,
 		SendEventNotification:    deliverEventNotification, TypingLog: func(string, ...interface{}) {}, RouteInjectQueue: func(*types.BotState, string, string) {},
 		CheckSessionVersion: func(*types.BotState, string) {}, StreamFlush: streamFlush, StreamFlushAwaitNewText: streamFlushAwaitNewText, FlushStreamOp: flushStreamOp,
 	})

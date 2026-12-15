@@ -118,6 +118,37 @@ func ReadAGYTurn(path string) (AGYRecord, []AGYRecord, error) {
 	return anchor, records, nil
 }
 
+// ReadAGYContinuation finds unsent replies between an unfinished turn and a system wake.
+func ReadAGYContinuation(path, previous string, last, before int) []AGYRecord {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	reader, err := newBackwardLineReader(f)
+	if err != nil {
+		return nil
+	}
+	var records []AGYRecord
+	for line, ok := reader.next(); ok; line, ok = reader.next() {
+		var record AGYRecord
+		if json.Unmarshal([]byte(line), &record) != nil || record.Kind == "" || record.Step >= before {
+			continue
+		}
+		if record.Identity() == previous {
+			sort.SliceStable(records, func(i, j int) bool { return records[i].Step < records[j].Step })
+			return records
+		}
+		if record.Kind == "USER_INPUT" {
+			return nil
+		}
+		if record.Step > last && record.Kind == "PLANNER_RESPONSE" {
+			records = append(records, record)
+		}
+	}
+	return nil
+}
+
 func ParseAGYTranscript(f *os.File, noTools bool, filtered map[string]bool, detail func(string, map[string]interface{}) string) []TranscriptLogEntry {
 	records, _ := readAGYRecords(f)
 	var entries []TranscriptLogEntry

@@ -54,7 +54,11 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 		compactTurn = compactAnchor && p.TurnID != "" && p.Prompt == prompt
 	}
 	progress := bs.SessionCounts.AGYProgress(p.SessionID)
+	var prior []helpers.AGYRecord
 	if turn != "" && progress.Turn != turn {
+		if anchor.Kind == "SYSTEM_MESSAGE" && progress.Turn != "" && !progress.Stopped {
+			prior = helpers.ReadAGYContinuation(p.TranscriptPath, progress.Turn, progress.LastText, anchor.Step)
+		}
 		*progress = stores.AGYTurnProgress{Turn: turn, LastText: anchor.Step}
 		resetCompactAndScheduleDelete(bs, p.SessionID)
 		busyState := stores.BusyWorking
@@ -85,17 +89,15 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 			return nil
 		})
 	}
-	visible := func() string {
+	visible := func(records []helpers.AGYRecord, priorStep int) (string, int) {
 		var chunks []string
-		priorStep := progress.LastText
 		for _, record := range records {
 			if record.Kind == "PLANNER_RESPONSE" && record.Step > priorStep && strings.TrimSpace(record.Content) != "" {
 				chunks = append(chunks, record.Content)
 				priorStep = record.Step
 			}
 		}
-		progress.LastText = priorStep
-		return strings.Join(chunks, "\n\n")
+		return strings.Join(chunks, "\n\n"), priorStep
 	}
 	finishTools := func() {
 		for _, result := range progress.Tools {
@@ -119,13 +121,19 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 		}
 		progress.Tools = nil
 	}
+	if len(prior) > 0 {
+		text, _ := visible(prior, -1)
+		send("PreToolUse", text, false)
+	}
 	switch event {
 	case "PreInvocation":
 		bs.HookRunning.SetRunning(p.TmuxTarget)
 		cb.TypingLog("state: event=PreInvocation target=%s state=running", p.TmuxTarget)
 	case "PreToolUse":
 		if !progress.Stopped {
-			send("PreToolUse", visible(), false)
+			text, last := visible(records, progress.LastText)
+			progress.LastText = last
+			send("PreToolUse", text, false)
 			watchAGYPermission(bs, p, chat, topic)
 		}
 		return progress.Stopped
@@ -151,7 +159,8 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 		bs.InjectQueue.ClearHeld(p.TmuxTarget)
 		bs.StopCooldown.Record(p.TmuxTarget)
 		cb.TypingLog("state: event=Stop target=%s state=idle", p.TmuxTarget)
-		body := visible()
+		body, last := visible(records, progress.LastText)
+		progress.LastText = last
 		if p.Error != "" || p.StopReason == "ERROR" {
 			if body != "" {
 				send("Stop", body, false)

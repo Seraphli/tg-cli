@@ -118,6 +118,33 @@ func TestUnknownSessionStart(t *testing.T) {
 	})
 }
 
+func TestCodexToolBurstBeforeStop(t *testing.T) {
+	rig := newHookRig(t, "codex")
+	rig.bs.ReactionTracker = stores.NewReactionTrackerStore()
+	pagingConfig(t, `{"toolNotifyEnabled":true,"toolNotifyCompact":true,"toolNotifyList":["Bash"]}`)
+	path := rollout(t, 0, "Checking inputs")
+	rig.bs.SessionCounts.Offsets[rigSession] = 0
+	start := time.Now()
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		appendTo(t, path, codexCall)
+		rig.post("PreToolUse", map[string]interface{}{"tool_name": "Bash", "tool_use_id": name,
+			"transcript_path": path, "tool_input": map[string]string{"command": "cat " + name + ".txt"}})
+	}
+	rig.post("Stop", map[string]interface{}{"transcript_path": path, "last_assistant_message": "Checks complete"})
+	drainNotificationQueues(rig)
+	elapsed := time.Since(start)
+	var bodies []string
+	for _, call := range rig.tg.Calls() {
+		bodies = append(bodies, notificationRequest(t, call, true, 32000))
+	}
+	if elapsed >= 2*time.Second || fmt.Sprint(rig.tg.Methods()) != "[sendRichMessage sendRichMessage editMessageText sendRichMessage]" ||
+		!strings.Contains(bodies[0], "Checking inputs") || strings.Count(strings.Join(bodies, ""), "Checking inputs") != 1 ||
+		!strings.Contains(bodies[1], "alpha.txt") || !strings.Contains(bodies[2], "alpha.txt") || !strings.Contains(bodies[2], "beta.txt") ||
+		!strings.Contains(bodies[2], "gamma.txt") || !strings.Contains(bodies[3], "Checks complete") {
+		t.Fatalf("elapsed=%v methods=%v bodies=%q", elapsed, rig.tg.Methods(), bodies)
+	}
+}
+
 // The Stop and UserPromptSubmit hooks of a cc session on a 40 MB transcript read none of it; the Stop message still goes out.
 func TestCCHooksReadNoTranscript(t *testing.T) {
 	rig := newHookRig(t, "cc")

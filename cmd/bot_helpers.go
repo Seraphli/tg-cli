@@ -31,9 +31,10 @@ func processTranscriptUpdates(bs *BotState, sessionID, transcriptPath string, is
 	defer lock.Unlock()
 	var texts []string
 	offset, known := bs.SessionCounts.Offsets[sessionID]
+	question := len(isQuestion) > 0 && isQuestion[0]
 	// Start unknown sessions (e.g. after bot restart) without sending history
 	if !known {
-		if len(isQuestion) > 0 && isQuestion[0] {
+		if question {
 			// For AskUserQuestion, keep the last assistant message so it goes out with the question
 			all, end := helpers.ReadAssistantTextsFrom(transcriptPath, 0)
 			offset = end
@@ -45,10 +46,16 @@ func processTranscriptUpdates(bs *BotState, sessionID, transcriptPath string, is
 		}
 		logger.Debug(fmt.Sprintf("Initialized session offset: session=%s offset=%d", sessionID, offset))
 	}
-	// Read immediately first, then retry with shorter delays; every read starts at the stored offset
+	// Empty tool updates must not stall the hook queue. Allow one late write after restart.
 	more, end := helpers.ReadAssistantTextsFrom(transcriptPath, offset)
 	texts = append(texts, more...)
-	for retry := 0; len(texts) == 0 && retry < 5; retry++ {
+	retries := 0
+	if question {
+		retries = 5
+	} else if !known {
+		retries = 1
+	}
+	for retry := 0; len(texts) == 0 && retry < retries; retry++ {
 		time.Sleep(500 * time.Millisecond)
 		texts, end = helpers.ReadAssistantTextsFrom(transcriptPath, offset)
 	}

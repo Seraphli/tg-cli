@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
@@ -128,6 +129,8 @@ func TestBusyStateFor(t *testing.T) {
 		return body, nil
 	}
 	captureViewportANSI = captureViewport
+	rule := strings.Repeat("─", 205)
+	box := "\n\n" + rule + "\n› Ask Codex to do anything\n" + rule
 	const codexComposer = "\n\n\x1b[1m›\x1b[0m "
 	const codexQueue = "\n\x1b[2m• \x1b[0mQueued follow-up inputs\n\x1b[2m  ? \x1b[0;1m1 question\x1b[0m\n    \x1b[1mshift+←\x1b[0;2m to answer\x1b[0m"
 	const codexQuestion = codexQueue + codexComposer
@@ -148,6 +151,9 @@ func TestBusyStateFor(t *testing.T) {
 		{"cc done line, CCActive fresh", "cc", "x", fixture(t, "idle-doneline.txt"), false, stores.BusyIdle},
 		{"cc no decision, CCActive fresh", "cc", "x", "no input box", false, stores.BusyWorking},
 		{"codex compacting", "codex", "⠙ proj", fixture(t, "../codex-busy/compacting-0160.txt"), false, stores.BusyCompacting},
+		{"codex bordered compacting", "codex", "⠙ proj", strings.Replace(codexCompacting, "esc", "\x1b[38;2;23;168;139mesc", 1) + box, false, stores.BusyCompacting},
+		{"codex bordered compacting above queue and quota", "codex", "⠙ proj", strings.Replace(codexCompacting, "esc", "\x1b[39mesc", 1) + codexFollowUp + codexQuota + box, false, stores.BusyCompacting},
+		{"codex bordered transcript quote", "codex", "⠙ proj", "• Compacting context (2s • esc to interrupt)" + box, false, stores.BusyWorking},
 		{"codex normal turn, a compaction line in the history", "codex", "⠙ proj", fixture(t, "../codex-busy/working-quoted-0160.txt"), false, stores.BusyWorking},
 		{"codex question during work", "codex", "[ ! ] Action Required | project", codexWorking + codexQuestion, false, stores.BusyWorking},
 		{"codex question after quoted output", "codex", "[ . ] Action Required | project", "\x1b[2m• \x1b[0mWorking (1s • esc to interrupt)" + codexQuestion, false, stores.BusyIdle},

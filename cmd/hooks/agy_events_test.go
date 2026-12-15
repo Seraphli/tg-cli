@@ -160,6 +160,25 @@ func TestAGYEventStopRefreshesContextOnce(t *testing.T) {
 	}
 }
 
+func TestAGYEventBackgroundContinuation(t *testing.T) {
+	h := newAGYEventTest(t)
+	h.append(t, `{"step_index":0,"type":"USER_INPUT","content":"start task"}
+{"step_index":1,"type":"PLANNER_RESPONSE","content":"Reading","tool_calls":[{"id":"read","name":"read_file"}]}`)
+	h.readTurn(t)
+	h.event("PreInvocation")
+	h.event("PreToolUse")
+	h.append(t, `{"step_index":2,"type":"GENERIC","content":"result"}
+{"step_index":3,"type":"PLANNER_RESPONSE","content":"Ready"}
+{"step_index":4,"type":"SYSTEM_MESSAGE","content":"task completed"}`)
+	h.event("PostInvocation")
+	h.event("PreInvocation")
+	h.append(t, `{"step_index":5,"type":"PLANNER_RESPONSE","content":"Done"}`)
+	h.readTurn(t)
+	h.event("PostInvocation")
+	h.event("Stop")
+	h.checkNotices(t, agyEventNotice{"PreToolUse", "Reading"}, agyEventNotice{"PreToolUse", "Ready"}, agyEventNotice{"Stop", "Done"})
+}
+
 func TestAGYEventSystemWake(t *testing.T) {
 	h := newAGYEventTest(t)
 	h.append(t, `{"step_index":4,"type":"USER_INPUT","content":"old prompt"}
