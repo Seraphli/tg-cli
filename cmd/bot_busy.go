@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -16,7 +17,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/pairing"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 // liveBusyState classifies a session's pane; a variable so a test can answer without a live pane.
@@ -45,20 +46,6 @@ const (
 	busyDelete             // idle → delete the status message at the first idle tick
 )
 
-// isErrNotFoundToDelete reports whether err is the telebot "message to delete not found" error.
-func isErrNotFoundToDelete(err error) bool {
-	return errors.Is(err, tele.ErrNotFoundToDelete)
-}
-
-// isErrNotFoundToEdit reports whether err is a Telegram "message to edit not found" 400.
-// Telebot does not define this as a typed sentinel, so match by description string.
-func isErrNotFoundToEdit(err error) bool {
-	if err == nil {
-		return false
-	}
-	return strings.Contains(err.Error(), "message to edit not found")
-}
-
 // statusText builds the busy-status message body.
 // elapsed==0 renders as "(0s)"; elapsed>0 renders minutes+seconds like "2m15s" or "15s". Waiting renders the
 // cc stall banner text with the retry countdown copied from the pane; compacting renders its own text.
@@ -85,11 +72,6 @@ func statusText(label string, elapsed time.Duration, state stores.BusyState, cou
 		return fmt.Sprintf("🗜️ [%s] Compacting conversation (%s)", label, dStr)
 	}
 	return fmt.Sprintf("⏳ [%s] Working… (%s)", label, dStr)
-}
-
-// makeBusyMsg constructs a minimal tele.Message pointer for bot.Delete / bot.Edit.
-func makeBusyMsg(chatID int64, topicID, msgID int) *tele.Message {
-	return &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}, ThreadID: topicID}
 }
 
 // splitKey parses a "chatID:topicID" key into its components. Returns 0,0 on parse error.
@@ -181,8 +163,8 @@ func startBusyIndicatorLoop(ctx context.Context, bs *BotState) {
 // Message FIFO so a slow disk never delays the 1s tick. A rollout that cannot be read sends nothing and writes
 // one warn line.
 func notifyCodexTurnError(bs *BotState, sid string, info stores.SessionInfo) {
-	chat, chatID, topicID := helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
-	if chat == nil {
+	chat, topicID := helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
+	if chat == 0 {
 		return
 	}
 	bs.MessageQueue.DispatchAsync(sid, "msg:agent-error-notify", func() error {
@@ -197,7 +179,7 @@ func notifyCodexTurnError(bs *BotState, sid string, info stores.SessionInfo) {
 			if pending := bs.CompactTools.TakePending(sid); pending != nil {
 				hooks.EditCompact(bs, sid, *pending, true)
 			}
-			sendEventNotification(bs, chat, chatID, sid, "AgentError", filepath.Base(info.CWD), info.CWD, info.TmuxTarget, "⚠️ codex run error\n\n"+msg, "", info.Name, topicID)
+			sendEventNotification(bs, chat, sid, "AgentError", filepath.Base(info.CWD), info.CWD, info.TmuxTarget, "⚠️ codex run error\n\n"+msg, "", info.Name, topicID)
 		}
 		return nil
 	})
@@ -213,7 +195,7 @@ func notifyCodexActionRequired(bs *BotState, sid, target string, chatID int64, t
 		if info == nil || info.TmuxTarget != target {
 			return nil
 		}
-		sendEventNotification(bs, &tele.Chat{ID: chatID}, chatIDStr, sid, "CodexActionRequired", filepath.Base(info.CWD),
+		sendEventNotification(bs, chatID, sid, "CodexActionRequired", filepath.Base(info.CWD),
 			info.CWD, target, "Codex needs your attention. Open the terminal to take action.", "", busyDisplayName(info.Name, target), topicID)
 		return nil
 	})
@@ -252,13 +234,13 @@ func runBusyTick(bs *BotState) {
 			go flushInjectQueue(bs, target, "")
 		}
 
-		chat, _, topic := helpers.ResolveChat(bs.SessionState, target)
+		chat, topic := helpers.ResolveChat(bs.SessionState, target)
 		// The private chat (the paired user's own chat) gets no busy status message: a stored one is deleted at the
 		// first idle tick like any route with nothing running.
-		if chat == nil || strconv.FormatInt(chat.ID, 10) == privateChat {
+		if chat == 0 || strconv.FormatInt(chat, 10) == privateChat {
 			continue
 		}
-		key := routeKey(chat.ID, topic)
+		key := routeKey(chat, topic)
 		rs := snapshot[key]
 		if rs == nil {
 			rs = &routeSnapshot{}
@@ -298,7 +280,7 @@ func runBusyTick(bs *BotState) {
 
 	for key := range allKeys {
 		key := key // capture for goroutine
-		go func() {
+		bs.Bot.SendAsync(func() {
 			if !bs.BusyStatus.TryBeginAction(key) {
 				return
 			}
@@ -328,22 +310,10 @@ func runBusyTick(bs *BotState) {
 				label, countdown = rs.name, rs.countdown
 			}
 
-			// Config off: drive all persisted statuses to deletion, never create new ones.
 			if !cfg.BusyIndicatorEnabled() {
-				if ep != nil && ep.MsgID != 0 {
-					busyMsg := makeBusyMsg(chatID, topicID, ep.MsgID)
-					if err := bs.Bot.Delete(busyMsg); err == nil || isErrNotFoundToDelete(err) {
-						bs.BusyStatus.Delete(chatID, topicID)
-						logger.Info(fmt.Sprintf("busy indicator disabled: deleted status chat=%d topic=%d msg_id=%d", chatID, topicID, ep.MsgID))
-					} else {
-						logger.Warn(fmt.Sprintf("busy indicator disabled: delete failed (retry next tick) chat=%d topic=%d msg_id=%d err=%v", chatID, topicID, ep.MsgID, err))
-					}
-				} else if ep != nil && ep.MsgID == 0 {
-					bs.BusyStatus.Delete(chatID, topicID)
-				}
-				return
+				shown = stores.BusyIdle
+				running = false
 			}
-
 			lastMark := time.Time{}
 			if helpers.FloatMarker != nil {
 				lastMark = helpers.FloatMarker.LastMark(chatID, topicID)
@@ -356,118 +326,207 @@ func runBusyTick(bs *BotState) {
 			action := decideBusyAction(ep, shown, lastMark, inBackoff, now)
 			// Never transfer an existing message's button to a different session. Empty owners include
 			// legacy entries and consumed buttons; delete first and let the next tick create a new message.
-			if running && ep != nil && ep.MsgID != 0 && ep.SessionID != rs.sessionID {
+			if ep != nil && (!running || ep.SessionID != rs.sessionID || (ep.MsgID == 0 && ep.RandomID == 0)) {
 				action = busyDelete
 			}
-
 			switch action {
-			case busyCreate:
-				_, created := bs.BusyStatus.Reserve(chatID, topicID)
-				if !created {
-					// Race: another goroutine already reserved it; skip this tick.
-					return
-				}
-				sent, sendErr := helpers.RetrySendNoFloat(bs.Bot, &tele.Chat{ID: chatID},
-					statusText(label, 0, shown, countdown),
-					&tele.SendOptions{DisableNotification: true, ThreadID: topicID, ReplyMarkup: helpers.BusyInterruptKeyboard()})
-				if sendErr != nil || sent == nil {
-					// Non-retryable or nil: remove the placeholder so the next tick can retry.
-					bs.BusyStatus.Delete(chatID, topicID)
-					if sendErr != nil {
-						logger.Warn(fmt.Sprintf("busy status send failed (removed placeholder) chat=%d topic=%d err=%v", chatID, topicID, sendErr))
+			case busyCreate, busyRefloat:
+				start := now
+				if action == busyRefloat {
+					if err := bs.Bot.Delete(bs.Bot.Context, chatID, ep.MsgID); err != nil {
+						logger.Warn("busy refloat: delete failed")
+						return
+					}
+					start = ep.StartedAt
+				} else if _, created, err := bs.BusyStatus.Reserve(chatID, topicID); err != nil || !created {
+					if err != nil {
+						logger.Warn("busy reservation failed")
 					}
 					return
 				}
-				// f29 E: stamp SentAt/LastEditAt/LastFloatAt with a FRESH time.Now() taken AFTER the send
-				// completes. The tick `now` (captured at the top of runBusyTick BEFORE the network I/O) is
-				// stale, so a FloatMarker mark created DURING this send would never be consumed by SentAt and
-				// would spuriously re-float one tick later. StartedAt keeps the tick `now` (elapsed anchor).
-				sentNow := time.Now()
-				e := stores.BusyStatusEntry{
-					ChatID:      chatID,
-					TopicID:     topicID,
-					MsgID:       sent.ID,
-					SessionID:   rs.sessionID,
-					StartedAt:   now,
-					SentAt:      sentNow,
-					LastEditAt:  sentNow,
-					LastFloatAt: sentNow,
-					State:       shown,
-				}
-				bs.BusyStatus.Update(e)
-				logger.Info(fmt.Sprintf("busy status sent chat=%d topic=%d msg_id=%d label=%q", chatID, topicID, sent.ID, label))
-
-			case busyRefloat:
-				busyMsg := makeBusyMsg(chatID, topicID, ep.MsgID)
-				delErr := bs.Bot.Delete(busyMsg)
-				if delErr != nil && !isErrNotFoundToDelete(delErr) {
-					// Non-not-found error: skip resend this round to avoid duplicate status messages.
-					logger.Warn(fmt.Sprintf("busy refloat: delete failed (skip resend) chat=%d topic=%d msg_id=%d err=%v", chatID, topicID, ep.MsgID, delErr))
+				e := stores.BusyStatusEntry{ChatID: chatID, TopicID: topicID, StartedAt: start, SessionID: rs.sessionID, State: shown}
+				if err := bs.BusyStatus.Update(e); err != nil {
+					logger.Warn("busy placeholder failed")
 					return
 				}
-				// Proceed: either deleted ok or already-gone (both are fine for resend).
-				elapsed := now.Sub(ep.StartedAt)
-				sent, sendErr := helpers.RetrySendNoFloat(bs.Bot, &tele.Chat{ID: chatID},
-					statusText(label, elapsed, shown, countdown),
-					&tele.SendOptions{DisableNotification: true, ThreadID: topicID, ReplyMarkup: helpers.BusyInterruptKeyboard()})
-				if sendErr != nil || sent == nil {
-					// Resend failed: remove the entry so next tick starts fresh.
-					bs.BusyStatus.Delete(chatID, topicID)
-					if sendErr != nil {
-						logger.Warn(fmt.Sprintf("busy refloat: resend failed (removed entry) chat=%d topic=%d err=%v", chatID, topicID, sendErr))
+				id, err := helpers.RetrySendNoFloat(bs.Bot, chatID, statusText(label, now.Sub(start), shown, countdown), helpers.SendOpts{
+					TopicID: topicID, Silent: true, Markup: helpers.BusyInterruptKeyboard(),
+					Owner:    telegram.Owner{Kind: "busy", SessionID: e.SessionID, StartedAt: start, State: int(shown)},
+					Prepared: func(randomID int64) error { e.RandomID = randomID; return bs.BusyStatus.Update(e) },
+				})
+				if err != nil {
+					var pending *telegram.PendingError
+					if !errors.As(err, &pending) {
+						if bs.BusyStatus.Delete(chatID, topicID) != nil {
+							logger.Warn("busy placeholder removal failed")
+						}
 					}
 					return
 				}
-				// f29 E: fresh post-send stamp (see busyCreate) so the mark that triggered THIS re-float — or
-				// a mark created during the delete+resend window — is consumed by SentAt and does not re-fire
-				// one tick (~2s) later. StartedAt is untouched so the elapsed display stays anchored.
-				sentNow := time.Now()
-				ep.MsgID = sent.ID
-				ep.SessionID = rs.sessionID
-				ep.SentAt = sentNow
-				ep.LastFloatAt = sentNow
-				ep.LastEditAt = sentNow
-				ep.State = shown
-				bs.BusyStatus.Update(*ep)
-				logger.Info(fmt.Sprintf("busy status re-floated chat=%d topic=%d new_msg_id=%d label=%q", chatID, topicID, sent.ID, label))
-
+				if err := acceptBusy(bs, e, id); err != nil {
+					_ = bs.Bot.Retry(context.WithoutCancel(bs.Bot.Context), e.RandomID)
+					return
+				}
+				_ = helpers.FinishPrepared(bs.Bot, e.RandomID, id)
+				if action == busyCreate {
+					logger.Info(fmt.Sprintf("busy status sent chat=%d topic=%d msg_id=%d label=%q", chatID, topicID, id, label))
+				} else {
+					logger.Info(fmt.Sprintf("busy status re-floated chat=%d topic=%d new_msg_id=%d label=%q", chatID, topicID, id, label))
+				}
 			case busyEdit:
 				elapsed := now.Sub(ep.StartedAt)
-				busyMsg := makeBusyMsg(chatID, topicID, ep.MsgID)
-				_, editErr := helpers.RetryEdit(bs.Bot, busyMsg, statusText(label, elapsed, shown, countdown), helpers.BusyInterruptKeyboard())
-				if editErr != nil {
-					if isErrNotFoundToEdit(editErr) {
-						// Message was externally deleted; recreate next tick.
-						bs.BusyStatus.Delete(chatID, topicID)
-						logger.Info(fmt.Sprintf("busy status edit: not-found, deleted entry chat=%d topic=%d msg_id=%d", chatID, topicID, ep.MsgID))
-					} else {
-						logger.Warn(fmt.Sprintf("busy status edit failed (retry next tick) chat=%d topic=%d msg_id=%d err=%v", chatID, topicID, ep.MsgID, editErr))
+				if err := helpers.RetryEdit(bs.Bot, telegram.MessageAt(chatID, ep.MsgID), statusText(label, elapsed, shown, countdown), helpers.SendOpts{Markup: helpers.BusyInterruptKeyboard()}); err != nil {
+					if bs.Bot.MessageAbsent(bs.Bot.Context, chatID, ep.MsgID) {
+						_ = bs.BusyStatus.Delete(chatID, topicID)
 					}
 					return
 				}
-				ep.LastEditAt = now
-				ep.State = shown
-				bs.BusyStatus.Update(*ep)
-				logger.Info(fmt.Sprintf("busy status edited chat=%d topic=%d msg_id=%d elapsed=%v", chatID, topicID, ep.MsgID, elapsed))
-
-			case busyDelete:
-				busyMsg := makeBusyMsg(chatID, topicID, ep.MsgID)
-				delErr := bs.Bot.Delete(busyMsg)
-				if delErr == nil || isErrNotFoundToDelete(delErr) {
-					bs.BusyStatus.Delete(chatID, topicID)
-					reason := "session idle"
-					if running {
-						reason = "expired owner"
-					}
-					logger.Info(fmt.Sprintf("busy status deleted chat=%d topic=%d msg_id=%d (%s)", chatID, topicID, ep.MsgID, reason))
-				} else {
-					// Retain entry; the 1s loop retries because the key remains in the persisted set.
-					logger.Warn(fmt.Sprintf("busy status delete failed (retained, retry next tick) chat=%d topic=%d msg_id=%d err=%v", chatID, topicID, ep.MsgID, delErr))
+				ep.State, ep.LastEditAt = shown, time.Now()
+				if bs.BusyStatus.Update(*ep) != nil {
+					logger.Warn("busy edit persistence failed")
+					return
 				}
-
-			case busyNone:
-				// Nothing to do this tick.
+				logger.Info(fmt.Sprintf("busy status edited chat=%d topic=%d msg_id=%d elapsed=%v", chatID, topicID, ep.MsgID, elapsed))
+			case busyDelete:
+				if err := removeBusy(bs, *ep); err != nil {
+					logger.Warn("busy status delete failed")
+					return
+				}
+				reason := "session idle"
+				if running {
+					reason = "expired owner"
+				}
+				logger.Info(fmt.Sprintf("busy status deleted chat=%d topic=%d msg_id=%d (%s)", chatID, topicID, ep.MsgID, reason))
 			}
-		}()
+		})
 	}
+}
+
+func acceptBusy(bs *BotState, e stores.BusyStatusEntry, id int) error {
+	now := time.Now()
+	e.MsgID, e.SentAt, e.LastEditAt, e.LastFloatAt = id, now, now, now
+	return bs.BusyStatus.Update(e)
+}
+
+func removeBusy(bs *BotState, e stores.BusyStatusEntry) error {
+	b := bs.Bot
+	if e.MsgID > 0 {
+		if err := b.Delete(b.Context, e.ChatID, e.MsgID); err != nil {
+			return err
+		}
+	} else if e.RandomID != 0 {
+		if err := b.Park(b.Context, e.RandomID); err != nil {
+			return err
+		}
+	}
+	return bs.BusyStatus.Delete(e.ChatID, e.TopicID)
+}
+
+// Match a crash between Prepare and the JSON update by the exact reservation.
+func restoreBusyStatus(bs *BotState) error {
+	b := bs.Bot
+	if err := bs.BusyStatus.Load(b.BotID); err != nil {
+		return err
+	}
+	rows, err := b.PendingSends(b.Context)
+	if err != nil {
+		return err
+	}
+	for _, p := range rows {
+		if p.Owner.Kind != "busy" || p.Owner.Superseded {
+			continue
+		}
+		e, ok := bs.BusyStatus.Get(p.ChatID, p.TopicID)
+		if ok && e.SessionID == p.Owner.SessionID && e.StartedAt.Equal(p.Owner.StartedAt) && (e.RandomID == 0 || e.RandomID == p.RandomID) {
+			if e.MsgID > 0 && e.MsgID == p.MsgID {
+				if err := helpers.FinishPrepared(b, p.RandomID, p.MsgID); err != nil {
+					return err
+				}
+				continue
+			}
+			e.RandomID = p.RandomID
+			if err := bs.BusyStatus.Update(e); err != nil {
+				return err
+			}
+		} else if err := b.Park(b.Context, p.RandomID); err != nil {
+			return err
+		}
+	}
+	for _, e := range bs.BusyStatus.GetAll() {
+		if e.MsgID == 0 && e.RandomID != 0 {
+			p, err := b.Pending(b.Context, e.RandomID)
+			if err == nil && !p.Owner.Superseded && p.Owner.Kind == "busy" && p.ChatID == e.ChatID && p.TopicID == e.TopicID && p.Owner.SessionID == e.SessionID && e.StartedAt.Equal(p.Owner.StartedAt) {
+				info := bs.SessionState.FindInfoByID(e.SessionID)
+				if info != nil {
+					state, countdown, _ := liveBusyState(bs.HookRunning, info.TmuxTarget)
+					if info.Backend == "agy" && bs.PendingWait != nil {
+						if pending, ok := bs.PendingWait.FindByTmuxTarget(info.TmuxTarget); ok && pending.SessionID == e.SessionID {
+							state, countdown = stores.BusyApproval, ""
+						}
+					}
+					bs.HookRunning.SetBusyState(info.TmuxTarget, state, countdown)
+				}
+				valid, err := busyOwnerLive(bs, e)
+				if err != nil {
+					return err
+				}
+				if valid {
+					continue
+				}
+			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			} else {
+				// Never park a row referenced by a stale or malformed card.
+				e.RandomID = 0
+			}
+		}
+		if err := removeBusy(bs, e); err != nil {
+			logger.Warn("busy startup sweep failed")
+		}
+	}
+	return nil
+}
+
+func busyOwnerLive(bs *BotState, e stores.BusyStatusEntry) (bool, error) {
+	cfg, err := config.LoadAppConfig()
+	if err != nil {
+		return false, err
+	}
+	info := bs.SessionState.FindInfoByID(e.SessionID)
+	if !cfg.BusyIndicatorEnabled() || info == nil || strconv.FormatInt(e.ChatID, 10) == pairing.GetDefaultChatID() || !helpers.OwnsExclusiveSessionRoute(bs.SessionState, e.SessionID, info.TmuxTarget, e.ChatID, e.TopicID) {
+		return false, nil
+	}
+	state, _ := bs.HookRunning.GetBusyState(info.TmuxTarget)
+	return state != stores.BusyIdle, nil
+}
+
+func completeBusy(ctx context.Context, bs *BotState, p telegram.PendingSend) error {
+	key := routeKey(p.ChatID, p.TopicID)
+	if !bs.BusyStatus.TryBeginAction(key) {
+		return errors.New("busy action in progress")
+	}
+	defer bs.BusyStatus.EndAction(key)
+	e, ok := bs.BusyStatus.Get(p.ChatID, p.TopicID)
+	same := ok && e.BotID == bs.Bot.BotID && e.RandomID == p.RandomID && e.SessionID == p.Owner.SessionID && e.StartedAt.Equal(p.Owner.StartedAt)
+	if same && !p.Owner.Superseded {
+		valid, err := busyOwnerLive(bs, e)
+		if err != nil {
+			return err
+		}
+		if valid {
+			if e.MsgID == p.MsgID {
+				return nil
+			}
+			if e.MsgID == 0 {
+				return acceptBusy(bs, e, p.MsgID)
+			}
+		}
+	}
+	if err := bs.Bot.Delete(ctx, p.ChatID, p.MsgID); err != nil {
+		return err
+	}
+	if same && (e.MsgID == 0 || e.MsgID == p.MsgID) {
+		return bs.BusyStatus.Delete(p.ChatID, p.TopicID)
+	}
+	return nil
 }

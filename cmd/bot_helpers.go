@@ -18,8 +18,9 @@ import (
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/pairing"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 	"gopkg.in/natefinch/lumberjack.v2"
-	tele "gopkg.in/telebot.v3"
 )
 
 func processTranscriptUpdates(bs *BotState, sessionID, transcriptPath string, isQuestion ...bool) string {
@@ -69,15 +70,67 @@ func processTranscriptUpdates(bs *BotState, sessionID, transcriptPath string, is
 	return strings.Join(newTexts, "\n\n")
 }
 
-func sendEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) int {
-	sent := deliverEventNotification(bs, chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName, topicID)
-	if sent == nil {
-		return 0
-	}
-	return sent.ID
+func sendEventNotification(bs *BotState, chat int64, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) int {
+	id, _ := deliverEventNotification(bs, chat, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName, topicID)
+	return id
 }
 
-func deliverEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) *tele.Message {
+func deliverEventNotification(bs *BotState, chat int64, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int, owners ...telegram.Owner) (int, error) {
+	chatID := strconv.FormatInt(chat, 10)
+	var opts helpers.RichSendOpts
+	var randomID int64
+	if len(owners) > 0 {
+		o := owners[0]
+		opts.Owner = o
+		opts.Prepared = func(id int64) error { randomID = id; return nil }
+		if o.Kind == "stop" {
+			var directID int64
+			if o.TurnID == "" && o.PromptID == "" && o.MessageID == "" && bs.Streams != nil {
+				ss := bs.Streams.Session(sessionID)
+				ss.DataMu.Lock()
+				directID = ss.DirectStopID
+				ss.DataMu.Unlock()
+				opts.Prepared = func(id int64) error {
+					randomID = id
+					ss.DataMu.Lock()
+					ss.DirectStopID = id
+					ss.DataMu.Unlock()
+					return nil
+				}
+			}
+			rows, err := bs.Bot.PendingSends(bs.Bot.Context)
+			if err != nil {
+				return 0, err
+			}
+			for _, row := range rows {
+				r := row.Owner
+				if row.ChatID != chat || row.TopicID != topicID || r.SessionID != o.SessionID {
+					continue
+				}
+				if r.Kind != "stop" && (r.Kind != "final" || o.Mismatch) {
+					continue
+				}
+				if o.TurnID != "" && r.TurnID != "" {
+					if o.TurnID != r.TurnID {
+						continue
+					}
+				} else if o.PromptID != "" && r.PromptID != "" {
+					if o.PromptID != r.PromptID {
+						continue
+					}
+				} else if row.RandomID != directID && (o.MessageID == "" || o.MessageID != r.MessageID) {
+					continue
+				}
+				return 0, &telegram.PendingError{RandomID: row.RandomID}
+			}
+		}
+	}
+	finish := func(id int) (int, error) {
+		if randomID != 0 {
+			_ = helpers.FinishPrepared(bs.Bot, randomID, id)
+		}
+		return id, nil
+	}
 	backend := "cc"
 	info := bs.SessionState.FindInfoByID(sessionID)
 	backendInfo := info
@@ -102,7 +155,7 @@ func deliverEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, 
 		entry, err := helpers.BuildNotificationPages(nd, helpers.PageRich, cfg.RichMaxRunes)
 		if err != nil {
 			logger.Error(fmt.Sprintf("Failed to build notification: event=%s session=%s chat=%s: %v", event, sessionID, chatID, err))
-			return nil
+			return 0, err
 		}
 		fullBody := body
 		if len(entry.Chunks) == 1 {
@@ -114,53 +167,50 @@ func deliverEventNotification(bs *BotState, chat *tele.Chat, chatID, sessionID, 
 			logger.Debug(fmt.Sprintf("TG message [%s] full_body:\n%s", event, helpers.FinalizeRichHTML(fullBody)))
 		}
 		entry.TopicID = topicID
-		sent, delivery, err := helpers.SendNotificationPage(bs.Bot, chat, entry)
+		sent, delivery, err := helpers.SendNotificationPage(bs.Bot, chat, entry, opts)
 		if err != nil {
 			logger.Error(fmt.Sprintf("Failed to send notification: %v", err))
-			return nil
+			return 0, err
 		}
-		if sent == nil || sent.ID == 0 {
-			return nil
+		if sent <= 0 {
+			return 0, err
 		}
 		if len(entry.Chunks) > 1 || event == "ToolUse" {
-			bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, sessionID, entry)
+			bs.Pages.Store(chat, sent, sessionID, entry)
 		}
-		logEventNotification(nd, chatID, sent.ID, len(entry.Chunks), fullBody, delivery.HTML)
-		return sent
+		logEventNotification(nd, chatID, sent, len(entry.Chunks), fullBody, delivery.HTML)
+		return finish(sent)
 	}
 
 	// Raw mode sends the original body without HTML conversion or parse mode.
 	budget := notify.NotificationBodyBudget(&nd, cfg.PaginationMaxRunes, false)
 	if budget == 0 {
 		logger.Error(fmt.Sprintf("Notification header exceeds transport budget: event=%s session=%s chat=%s pane_runes=%d", event, sessionID, chatID, utf8.RuneCountInString(tmuxTarget)))
-		return nil
+		return 0, telegram.ErrRejected
 	}
 	logger.Debug(fmt.Sprintf("TG message [%s] full_body:\n%s", event, body))
 	chunks := helpers.SplitBody(body, budget)
-	var sendOpts []interface{}
-	if topicID > 0 {
-		sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
-	}
+	sendOpts := helpers.SendOpts{TopicID: topicID, Owner: opts.Owner, Prepared: opts.Prepared}
 	if len(chunks) > 1 {
 		nd.Body, nd.Page, nd.TotalPages = chunks[0], 1, len(chunks)
-		sendOpts = append(sendOpts, helpers.BuildPageKeyboard(1, len(chunks)))
+		sendOpts.Markup = helpers.BuildPageKeyboard(1, len(chunks))
 	}
 	text := notify.BuildNotificationText(nd)
-	sent, err := helpers.RetrySend(bs.Bot, chat, text, sendOpts...)
+	sent, err := helpers.RetrySend(bs.Bot, chat, text, sendOpts)
 	if err != nil {
 		logger.Error(fmt.Sprintf("Failed to send notification: %v html=%s", err, text))
-		return nil
+		return 0, err
 	}
-	if sent == nil || sent.ID == 0 {
-		return nil
+	if sent <= 0 {
+		return 0, err
 	}
 	if len(chunks) > 1 || event == "ToolUse" {
 		entry := stores.NewNotificationPageEntry(nd, chunks, false)
 		entry.CurrentPage, entry.TopicID = 1, topicID
-		bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, sessionID, entry)
+		bs.Pages.Store(chat, sent, sessionID, entry)
 	}
-	logEventNotification(nd, chatID, sent.ID, len(chunks), body, text)
-	return sent
+	logEventNotification(nd, chatID, sent, len(chunks), body, text)
+	return finish(sent)
 }
 
 func logEventNotification(data notify.NotificationData, chatID string, msgID, pages int, body, text string) {
@@ -196,21 +246,16 @@ func typingLog(format string, args ...interface{}) {
 
 // sendTypingForTarget sends typing action for a specific session target.
 // Returns the chatID key used (for dedup tracking), or 0 if not sent.
-func sendTypingForTarget(bot *tele.Bot, info stores.SessionInfo, routes *config.Routes, sentChats map[int64]bool) int64 {
+func sendTypingForTarget(bot *telegram.Client, info stores.SessionInfo, routes *config.Routes, sentChats map[int64]bool) int64 {
 	if info.Name != "" {
 		if route, ok := routes.NameRouteMap[info.Name]; ok {
 			key := route.ChatID*1000 + int64(route.TopicID)
 			if sentChats != nil && sentChats[key] {
 				return 0
 			}
-			var err error
-			if route.TopicID > 0 {
-				err = bot.Notify(&tele.Chat{ID: route.ChatID}, tele.Typing, route.TopicID)
-			} else {
-				err = bot.Notify(&tele.Chat{ID: route.ChatID}, tele.Typing)
-			}
+			err := typing(bot, route.ChatID, route.TopicID)
 			if err != nil {
-				typingLog("Typing send failed: chat=%d topic=%d target=%s err=%v", route.ChatID, route.TopicID, info.TmuxTarget, err)
+				typingLog("Typing send failed: chat=%d topic=%d target=%s err=%v", route.ChatID, route.TopicID, info.TmuxTarget, telegram.ErrorCategory(err))
 				return 0
 			}
 			typingLog("Typing sent: chat=%d topic=%d target=%s", route.ChatID, route.TopicID, info.TmuxTarget)
@@ -229,9 +274,9 @@ func sendTypingForTarget(bot *tele.Bot, info stores.SessionInfo, routes *config.
 	if sentChats != nil && sentChats[chatID] {
 		return 0
 	}
-	err := bot.Notify(&tele.Chat{ID: chatID}, tele.Typing)
+	err := typing(bot, chatID, 0)
 	if err != nil {
-		typingLog("Typing send failed: chat=%d target=%s err=%v", chatID, info.TmuxTarget, err)
+		typingLog("Typing send failed: chat=%d target=%s err=%v", chatID, info.TmuxTarget, telegram.ErrorCategory(err))
 		return 0
 	}
 	typingLog("Typing sent: chat=%d target=%s", chatID, info.TmuxTarget)
@@ -434,8 +479,8 @@ func deliverInjectQueue(bs *BotState, tmuxTarget, toolUseID string, mode stores.
 	holdRest := func() {
 		bs.InjectQueue.ReEnqueue(tmuxTarget, items[k:])
 		edit(partial(k), items[:k], k, "")
-		chat, _, topicID := helpers.ResolveChat(bs.SessionState, tmuxTarget)
-		if chat != nil {
+		chat, topicID := helpers.ResolveChat(bs.SessionState, tmuxTarget)
+		if chat != 0 {
 			helpers.NotifyQueued(bs.Bot, bs.InjectQueue, chat, topicID, tmuxTarget, pane)
 		}
 	}
@@ -468,7 +513,7 @@ func deliverInjectQueue(bs *BotState, tmuxTarget, toolUseID string, mode stores.
 			HookSessionLocks: &bs.HookSessionLocks,
 			SessionEvents:    bs.SessionEvents,
 			PendingMsgStore:  bs.PendingMsgStore,
-			ResolveChat: func(t string) (*tele.Chat, string, int) {
+			ResolveChat: func(t string) (int64, int) {
 				return helpers.ResolveChat(bs.SessionState, t)
 			},
 			FormatPaneID:   notify.FormatPaneID,
@@ -570,10 +615,10 @@ func injectNoticeSource(items []stores.InjectItem, k int, rest string) string {
 	return strings.Join(lines, "\n")
 }
 
-func sendInjectReceipt(bot *tele.Bot, notice stores.InjectQueueNotice, injectID, head, pane, source string) {
+func sendInjectReceipt(bot *telegram.Client, notice stores.InjectQueueNotice, injectID, head, pane, source string) {
 	cfg, _ := config.LoadAppConfig()
-	chat := &tele.Chat{ID: notice.ChatID}
-	msg := &tele.Message{ID: notice.MsgID, Chat: chat}
+	chat := notice.ChatID
+	msg := telegram.MessageAt(chat, notice.MsgID)
 	format := helpers.PageRich
 	if notice.Legacy {
 		format = helpers.PageLegacy
@@ -587,14 +632,14 @@ func sendInjectReceipt(bot *tele.Bot, notice stores.InjectQueueNotice, injectID,
 			if err := helpers.CheckLegacyPageHTML(html); err != nil {
 				return err
 			}
-			_, err := helpers.RetryEdit(bot, msg, html, tele.ModeHTML)
+			err := helpers.RetryEdit(bot, msg, html, helpers.SendOpts{HTML: true})
 			return err
 		}
 		if err := helpers.CheckRichPageHTML(html, cfg.RichMaxRunes); err != nil {
 			return err
 		}
 		var delivery helpers.RichDelivery
-		_, err := helpers.RetryEditRich(bot, msg, html, helpers.RichSendOpts{Delivery: &delivery})
+		err := helpers.RetryEditRich(bot, msg, html, helpers.RichSendOpts{Delivery: &delivery})
 		if delivery.Legacy || errors.Is(err, helpers.ErrLegacyPageLimit) {
 			format = helpers.PageLegacy
 		}
@@ -619,7 +664,7 @@ func sendInjectReceipt(bot *tele.Bot, notice stores.InjectQueueNotice, injectID,
 	}
 }
 
-func sendInjectReceiptPages(bot *tele.Bot, chat *tele.Chat, topicID int, source, head string, wrap func(string, string) string, format helpers.PageFormat, maxRunes int) error {
+func sendInjectReceiptPages(bot *telegram.Client, chat int64, topicID int, source, head string, wrap func(string, string) string, format helpers.PageFormat, maxRunes int) error {
 	offset, sent := 0, 0
 	for {
 		pages, err := helpers.BuildSourcePagesFrom(source, offset, helpers.PagePlainText, format, maxRunes,
@@ -630,7 +675,7 @@ func sendInjectReceiptPages(bot *tele.Bot, chat *tele.Chat, topicID int, source,
 			return err
 		}
 		for _, page := range pages {
-			var msg *tele.Message
+			var msg int
 			if format == helpers.PageRich {
 				msg, err = helpers.RetrySendRich(bot, chat, page.HTML, helpers.RichSendOpts{TopicID: topicID})
 				if errors.Is(err, helpers.ErrLegacyPageLimit) {
@@ -639,12 +684,12 @@ func sendInjectReceiptPages(bot *tele.Bot, chat *tele.Chat, topicID int, source,
 					break
 				}
 			} else {
-				msg, err = helpers.RetrySend(bot, chat, page.HTML, &tele.SendOptions{ThreadID: topicID, ParseMode: tele.ModeHTML})
+				msg, err = helpers.RetrySend(bot, chat, page.HTML, helpers.SendOpts{TopicID: topicID, HTML: true})
 			}
 			if err != nil {
 				return fmt.Errorf("page %d: %w", sent+1, err)
 			}
-			if msg == nil || msg.ID <= 0 {
+			if msg <= 0 {
 				return fmt.Errorf("page %d response has no message ID", sent+1)
 			}
 			offset, sent = page.End, sent+1
@@ -680,13 +725,12 @@ func checkSessionVersion(bs *BotState, tmuxTarget string) {
 }
 
 func sendVersionNotification(bs *BotState, tmuxTarget, current, latest string) {
-	chat, _, topicID := helpers.ResolveChat(bs.SessionState, tmuxTarget)
-	if chat == nil {
+	chat, topicID := helpers.ResolveChat(bs.SessionState, tmuxTarget)
+	if chat == 0 {
 		return
 	}
-	sel := &tele.ReplyMarkup{}
-	sel.Inline(sel.Row(
-		sel.Data("🔄 Upgrade", "upgrade", tmuxTarget),
+	sel := helpers.Keyboard(helpers.Row(
+		helpers.Button("🔄 Upgrade", "upgrade", tmuxTarget),
 	))
 	paneLabel := notify.FormatPaneID(tmuxTarget)
 	if info := bs.SessionState.FindInfoByTarget(tmuxTarget); info != nil && info.Name != "" {
@@ -703,5 +747,19 @@ func sendVersionNotification(bs *BotState, tmuxTarget, current, latest string) {
 		TopicID:    topicID,
 		Markup:     sel,
 		LegacyHTML: text,
+	})
+}
+
+func typing(b *telegram.Client, id int64, topic int) error {
+	return b.WithPeer(b.Context, id, func(peer tg.InputPeerClass) error {
+		r := &tg.MessagesSetTypingRequest{Peer: peer, Action: &tg.SendMessageTypingAction{}}
+		if topic > 0 {
+			r.SetTopMsgID(topic)
+		}
+		ok, err := b.MessagesSetTyping(b.Context, r)
+		if err == nil && !ok {
+			return telegram.ErrRejected
+		}
+		return err
 	})
 }

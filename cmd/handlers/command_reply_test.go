@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,8 +15,10 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 func scriptCommandFlood(s *tgfake.Server, beforeFlood func()) <-chan time.Time {
@@ -33,12 +34,12 @@ func scriptCommandFlood(s *tgfake.Server, beforeFlood func()) <-chan time.Time {
 		case 2:
 			requestTimes <- time.Now()
 		}
-		return tgfake.Reply{Result: map[string]int{"message_id": 9001}}
+		return tgfake.Sent(int(9001))
 	})
 	return requestTimes
 }
 
-func assertCommandFloodReplies(t *testing.T, s *tgfake.Server, requestTimes <-chan time.Time, msg *tele.Message, wantText string) {
+func assertCommandFloodReplies(t *testing.T, s *tgfake.Server, requestTimes <-chan time.Time, msg *tg.Message, wantText string) {
 	t.Helper()
 	var sends []tgfake.Call
 	for _, call := range s.Calls() {
@@ -54,10 +55,10 @@ func assertCommandFloodReplies(t *testing.T, s *tgfake.Server, requestTimes <-ch
 		t.Errorf("reply retried after %v, want at least 1s", delay)
 	}
 	for i, send := range sends {
-		if callText(send) != wantText || send.Params["chat_id"] != strconv.FormatInt(msg.Chat.ID, 10) ||
-			send.Params["reply_to_message_id"] != strconv.Itoa(msg.ID) {
+		if callText(send) != wantText || send.Params["chat_id"] != telegram.ChatID(msg.PeerID) ||
+			send.Params["reply_to_message_id"] != msg.ID {
 			t.Errorf("sendMessage request %d = %v, want %q replying to message %d in chat %d",
-				i+1, send.Params, wantText, msg.ID, msg.Chat.ID)
+				i+1, send.Params, wantText, msg.ID, telegram.ChatID(msg.PeerID))
 		}
 	}
 }
@@ -76,18 +77,19 @@ func TestBindConfirmationFloodRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		command string
-		replyTo *tele.Message
+		replyTo *tg.Message
 	}{
 		{name: "by name", command: "/bot_bind alpha"},
-		{name: "reply to notification", command: "/bot_bind", replyTo: &tele.Message{ID: 625, Chat: forumChat, Text: "📟 main:1.0"}},
+		{name: "reply to notification", command: "/bot_bind", replyTo: tgfake.Text(forumChat.ID, 625, 77, "📟 main:1.0")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, bot, _ := forumBindEnv(t)
-			msg := &tele.Message{
-				ID: 700, Chat: forumChat, Sender: &tele.User{ID: 1},
-				ThreadID: 77, TopicMessage: true, Text: tc.command, ReplyTo: tc.replyTo,
+			msg := tgfake.Text(forumChat.ID, 700, 77, tc.command)
+			if tc.replyTo != nil {
+				msg.ReplyTo = &tg.MessageReplyHeader{ForumTopic: true, ReplyToTopID: 77, ReplyToMsgID: 625}
+				s.On("getMessages", func(map[string]any) tgfake.Reply { return tgfake.Messages(tc.replyTo) })
 			}
-			want := config.NameRoute{ChatID: msg.Chat.ID, TopicID: msg.ThreadID, Title: msg.Chat.Title}
+			want := config.NameRoute{ChatID: telegram.ChatID(msg.PeerID), TopicID: topicOf(msg), Title: forumChat.Title}
 			updated := want
 			updated.Title = "Saved after command"
 			requestTimes := scriptCommandFlood(s, func() {
@@ -104,10 +106,10 @@ func TestBindConfirmationFloodRetry(t *testing.T) {
 				}
 			})
 
-			bot.ProcessUpdate(tele.Update{Message: msg})
+			deliverBindCommand(t, bot, msg)
 
 			assertCommandFloodReplies(t, s, requestTimes, msg,
-				fmt.Sprintf("✅ Bound to this chat.\n🏷 alpha → %d, topic=%d", msg.Chat.ID, msg.ThreadID))
+				fmt.Sprintf("✅ Bound to this chat.\n🏷 alpha → %d, topic=%d", telegram.ChatID(msg.PeerID), topicOf(msg)))
 			wantRoute(t, "alpha", updated)
 		})
 	}
@@ -157,8 +159,8 @@ func TestAGYInterruptConfirmationFloodRetry(t *testing.T) {
 	if err := bs.SessionState.RegisterAGY("1dbb224a-cd21-40c5-8262-942840246729", injector.FormatTarget(target), dir, ""); err != nil {
 		t.Fatal(err)
 	}
-	msg := &tele.Message{ID: 701, Chat: forumChat, Text: "/t", ThreadID: 77, TopicMessage: true}
-	ctx := bot.NewContext(tele.Update{Message: msg})
+	msg := tgfake.Text(forumChat.ID, 701, 77, "/t")
+	ctx := messageContext(bot, msg)
 	requestTimes := scriptCommandFlood(s, nil)
 
 	if err := handleInterruptCommand(bs, ctx, target); err != nil {
@@ -185,14 +187,14 @@ func TestAGYInterruptConfirmationFloodRetry(t *testing.T) {
 func TestCommandReplyDoesNotRetryBadRequest(t *testing.T) {
 	s := tgfake.New(t)
 	s.On("sendMessage", func(_ map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: reply message not found"}
+		return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 	})
 	bot := s.Bot(t)
-	ctx := bot.NewContext(tele.Update{Message: &tele.Message{ID: 702, Chat: forumChat}})
+	ctx := messageContext(bot, telegram.MessageAt(forumChat.ID, 702))
 
 	err := replyCommandResult(ctx, "confirmation")
 
-	var apiErr *tele.Error
+	var apiErr *tgerr.Error
 	if !errors.As(err, &apiErr) || apiErr.Code != 400 {
 		t.Errorf("reply error = %v, want HTTP 400", err)
 	}
@@ -269,8 +271,8 @@ func TestPermCommandFloodRetriesOnlyReply(t *testing.T) {
 			target, keysPath, paint := commandPermissionPane(t, tc.screen)
 			s := tgfake.New(t)
 			bot := s.Bot(t)
-			msg := &tele.Message{ID: 703, Chat: forumChat, Text: tc.command, ThreadID: 77, TopicMessage: true}
-			ctx := bot.NewContext(tele.Update{Message: msg})
+			msg := tgfake.Text(forumChat.ID, 703, 77, tc.command)
+			ctx := messageContext(bot, msg)
 			// Change the pane after the action: repeating detection/switching would
 			// change the response or emit BTab instead of retrying the original reply.
 			requestTimes := scriptCommandFlood(s, func() { paint(tc.afterFlood) })
@@ -294,12 +296,12 @@ func TestPermCommandDoesNotRetryBadRequest(t *testing.T) {
 	target, _, _ := commandPermissionPane(t, rule+"\n>\n"+rule+"\n? for shortcuts    Test Model\n")
 	s := tgfake.New(t)
 	s.On("sendMessage", func(_ map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: reply message not found"}
+		return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 	})
 	bot := s.Bot(t)
-	ctx := bot.NewContext(tele.Update{Message: &tele.Message{ID: 704, Chat: forumChat, Text: "/bot_perm_status"}})
+	ctx := messageContext(bot, tgfake.Text(forumChat.ID, 704, 0, "/bot_perm_status"))
 	err := handlePermCommand(ctx, target)
-	var apiErr *tele.Error
+	var apiErr *tgerr.Error
 	if !errors.As(err, &apiErr) || apiErr.Code != 400 || s.Count("sendMessage") != 1 {
 		t.Fatalf("permission bad request: err=%v sends=%d", err, s.Count("sendMessage"))
 	}

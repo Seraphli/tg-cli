@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,17 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/markdown"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
-
-// smokeCredentials holds the minimal credential fields needed for the smoke test.
-type smokeCredentials struct {
-	BotToken     string `json:"botToken"`
-	PairingAllow struct {
-		DefaultChatID string `json:"defaultChatId"`
-	} `json:"pairingAllow"`
-}
 
 // buildWideTableMD builds a 20-column markdown pipe table (Telegram's documented max).
 // Header row: C1..C20, two data rows with sequential values.
@@ -69,36 +64,39 @@ func TestTableSmoke(t *testing.T) {
 	if err != nil {
 		t.Skipf("cannot read test credentials at %s: %v", credPath, err)
 	}
-	var creds smokeCredentials
+	var creds config.Credentials
 	if err := json.Unmarshal(data, &creds); err != nil {
 		t.Skipf("cannot parse credentials JSON at %s: %v", credPath, err)
 	}
 	if creds.BotToken == "" {
 		t.Skip("botToken is empty in test credentials — configure the test bot first")
 	}
-	if creds.PairingAllow.DefaultChatID == "" {
-		t.Skip("pairingAllow.defaultChatId is empty in test credentials — pair the bot first")
+	chat, err := strconv.ParseInt(os.Getenv("E2E_FORUM_CHAT_ID"), 10, 64)
+	if err != nil || chat >= -1000000000000 {
+		t.Fatal("test forum required")
 	}
+	err = telegram.Run(t.Context(), t.TempDir(), creds, tg.NewUpdateDispatcher(), nil, func(ctx context.Context, bot *telegram.Client) error {
+		topic, err := CreateForumTopic(bot, chat, fmt.Sprintf("table-test-%d", time.Now().UnixNano()))
+		if err != nil {
+			return err
+		}
+		defer func() {
+			peer, err := bot.ResolvePeer(ctx, chat)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if _, err = bot.MessagesDeleteTopicHistory(ctx, &tg.MessagesDeleteTopicHistoryRequest{Peer: peer, TopMsgID: topic}); err != nil {
+				t.Error(err)
+			}
+		}()
+		// Three smoke shapes: name, markdown source
+		type smokeCase struct {
+			name string
+			md   string
+		}
 
-	// Create a real sending bot (no poller needed — sending is stateless via HTTP API)
-	bot, err := tele.NewBot(tele.Settings{Token: creds.BotToken})
-	if err != nil {
-		t.Fatalf("NewBot: %v", err)
-	}
-
-	chatIDInt, err := strconv.ParseInt(creds.PairingAllow.DefaultChatID, 10, 64)
-	if err != nil {
-		t.Fatalf("cannot parse defaultChatId %q as int64: %v", creds.PairingAllow.DefaultChatID, err)
-	}
-	chat := &tele.Chat{ID: chatIDInt}
-
-	// Three smoke shapes: name, markdown source
-	type smokeCase struct {
-		name string
-		md   string
-	}
-
-	normalMD := `# 🔬 T2.0 smoke [1/3] normal table
+		normalMD := `# 🔬 T2.0 smoke [1/3] normal table
 
 | Language | Paradigm       | Year |
 | -------- | -------------- | ---- |
@@ -106,9 +104,9 @@ func TestTableSmoke(t *testing.T) {
 | Python   | Interpreted    | 1991 |
 | Rust     | Systems / Safe | 2010 |`
 
-	wideMD := "# 🔬 T2.0 smoke [2/3] wide table (20 columns)\n\n" + buildWideTableMD()
+		wideMD := "# 🔬 T2.0 smoke [2/3] wide table (20 columns)\n\n" + buildWideTableMD()
 
-	cjkMD := `# 🔬 T2.0 smoke [3/3] CJK + inline formatting
+		cjkMD := `# 🔬 T2.0 smoke [3/3] CJK + inline formatting
 
 | 名称         | 描述                   | 状态          |
 | ------------ | ---------------------- | ------------- |
@@ -116,47 +114,52 @@ func TestTableSmoke(t *testing.T) {
 | 普通文本     | 普通中文描述           | 进行中        |
 | *斜体内容*   | 混合 CJK 与 formatting | 待处理        |`
 
-	cases := []smokeCase{
-		{name: "normal", md: normalMD},
-		{name: "wide-20col", md: wideMD},
-		{name: "cjk+bold", md: cjkMD},
-	}
-
-	for i, tc := range cases {
-		html := markdown.RenderRichHTML(tc.md)
-
-		// Capture stderr to detect RICH_FALLBACK (fallback = Telegram rejected the rich table)
-		origStderr := os.Stderr
-		pr, pw, pipeErr := os.Pipe()
-		if pipeErr != nil {
-			t.Fatalf("os.Pipe: %v", pipeErr)
+		cases := []smokeCase{
+			{name: "normal", md: normalMD},
+			{name: "wide-20col", md: wideMD},
+			{name: "cjk+bold", md: cjkMD},
 		}
-		os.Stderr = pw
 
-		msg, sendErr := RetrySendRich(bot, chat, html, RichSendOpts{})
+		for i, tc := range cases {
+			html := markdown.RenderRichHTML(tc.md)
 
-		pw.Close()
-		os.Stderr = origStderr
-		stderrBytes, _ := io.ReadAll(pr)
-		stderrOutput := string(stderrBytes)
+			// Capture stderr to detect RICH_FALLBACK (fallback = Telegram rejected the rich table)
+			origStderr := os.Stderr
+			pr, pw, pipeErr := os.Pipe()
+			if pipeErr != nil {
+				t.Fatalf("os.Pipe: %v", pipeErr)
+			}
+			os.Stderr = pw
 
-		if sendErr != nil {
-			t.Errorf("smoke [%s] send error: %v", tc.name, sendErr)
-			continue
-		}
-		if msg == nil || msg.ID == 0 {
-			t.Errorf("smoke [%s] got nil or zero-ID message", tc.name)
-			continue
-		}
-		if strings.Contains(stderrOutput, "RICH_FALLBACK") {
-			t.Errorf("smoke [%s] triggered RICH_FALLBACK — Telegram rejected the rich table; stderr: %s", tc.name, stderrOutput)
-			continue
-		}
-		t.Logf("smoke [%s] OK msg_id=%d", tc.name, msg.ID)
+			msg, sendErr := RetrySendRich(bot, chat, html, RichSendOpts{TopicID: topic})
 
-		// Avoid flood limit between sends (skip sleep after last)
-		if i < len(cases)-1 {
-			time.Sleep(1 * time.Second)
+			pw.Close()
+			os.Stderr = origStderr
+			stderrBytes, _ := io.ReadAll(pr)
+			stderrOutput := string(stderrBytes)
+
+			if sendErr != nil {
+				t.Errorf("smoke [%s] send error: %v", tc.name, sendErr)
+				continue
+			}
+			if msg == 0 {
+				t.Errorf("smoke [%s] got nil or zero-ID message", tc.name)
+				continue
+			}
+			if strings.Contains(stderrOutput, "RICH_FALLBACK") {
+				t.Errorf("smoke [%s] triggered RICH_FALLBACK — Telegram rejected the rich table; stderr: %s", tc.name, stderrOutput)
+				continue
+			}
+			t.Logf("smoke [%s] OK msg_id=%d", tc.name, msg)
+
+			// Avoid flood limit between sends (skip sleep after last)
+			if i < len(cases)-1 {
+				time.Sleep(1 * time.Second)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(telegram.ErrorCategory(err))
 	}
 }

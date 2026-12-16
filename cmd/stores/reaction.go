@@ -5,7 +5,8 @@ import (
 	"sync"
 
 	"github.com/Seraphli/tg-cli/internal/logger"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 // ReactionEntry tracks a Telegram message that is showing the ✍ receipt-acknowledgement reaction.
@@ -15,12 +16,12 @@ type ReactionEntry struct {
 }
 
 // Acknowledge sets the receipt reaction on the original Telegram message.
-func (e ReactionEntry) Acknowledge(bot *tele.Bot) {
+func (e ReactionEntry) Acknowledge(bot *telegram.Client) {
 	setReaction(bot, e.ChatID, e.MsgID, "✍")
 }
 
 // Clear removes the receipt reaction from the original Telegram message.
-func (e ReactionEntry) Clear(bot *tele.Bot) {
+func (e ReactionEntry) Clear(bot *telegram.Client) {
 	setReaction(bot, e.ChatID, e.MsgID)
 }
 
@@ -42,7 +43,7 @@ func NewReactionTrackerStore() *ReactionTrackerStore {
 // RecordPending records a received/injected message for the given tmux target and immediately sets
 // the ✍ reaction to acknowledge receipt. The reaction is cleared once CC starts processing the
 // prompt (ClearReactions).
-func (rt *ReactionTrackerStore) RecordPending(bot *tele.Bot, tmuxTarget string, chatID int64, msgID int) {
+func (rt *ReactionTrackerStore) RecordPending(bot *telegram.Client, tmuxTarget string, chatID int64, msgID int) {
 	entry := ReactionEntry{ChatID: chatID, MsgID: msgID}
 	rt.mu.Lock()
 	rt.showing[tmuxTarget] = append(rt.showing[tmuxTarget], entry)
@@ -64,7 +65,7 @@ func (rt *ReactionTrackerStore) TakeReactions(tmuxTarget string) []ReactionEntry
 
 // ApplyClear removes the ✍ reaction from each captured entry — the pure I/O half of the clear (B.7).
 // Runs inside a Message-FIFO op (INV2).
-func (rt *ReactionTrackerStore) ApplyClear(bot *tele.Bot, entries []ReactionEntry) {
+func (rt *ReactionTrackerStore) ApplyClear(bot *telegram.Client, entries []ReactionEntry) {
 	for _, e := range entries {
 		e.Clear(bot)
 	}
@@ -77,28 +78,28 @@ func (rt *ReactionTrackerStore) ApplyClear(bot *tele.Bot, entries []ReactionEntr
 // records. Called when CC has started processing the prompt (via UserPromptSubmit), so the receipt
 // acknowledgement is no longer needed. Retained for the OFF-Hook-FIFO callers (SafeInjectText background
 // injects) — the Hook-FIFO PreToolUse path uses the TakeReactions/ApplyClear split instead (B.7).
-func (rt *ReactionTrackerStore) ClearReactions(bot *tele.Bot, tmuxTarget string) {
+func (rt *ReactionTrackerStore) ClearReactions(bot *telegram.Client, tmuxTarget string) {
 	rt.ApplyClear(bot, rt.TakeReactions(tmuxTarget))
 }
 
-// buildReactionPayload builds the setMessageReaction payload. With no emojis the reaction list is an
-// empty (non-nil) slice, which serializes to [] and Telegram interprets as "remove all reactions".
-func buildReactionPayload(chatID int64, msgID int, emojis ...string) map[string]interface{} {
-	reaction := make([]interface{}, 0, len(emojis))
-	for _, e := range emojis {
-		reaction = append(reaction, map[string]interface{}{"type": "emoji", "emoji": e})
-	}
-	return map[string]interface{}{
-		"chat_id":    chatID,
-		"message_id": msgID,
-		"reaction":   reaction,
-	}
-}
-
-// setReaction sets the given emoji reactions on a message; passing no emojis clears all reactions.
-func setReaction(bot *tele.Bot, chatID int64, msgID int, emojis ...string) {
+func setReaction(bot *telegram.Client, chatID int64, msgID int, emojis ...string) {
 	if bot == nil {
 		return
 	}
-	bot.Raw("setMessageReaction", buildReactionPayload(chatID, msgID, emojis...))
+	err := bot.WithPeer(bot.Context, chatID, func(peer tg.InputPeerClass) error {
+		r := &tg.MessagesSendReactionRequest{Peer: peer, MsgID: msgID}
+		list := make([]tg.ReactionClass, 0, len(emojis))
+		for _, emoji := range emojis {
+			list = append(list, &tg.ReactionEmoji{Emoticon: emoji})
+		}
+		r.SetReaction(list)
+		u, err := bot.MessagesSendReaction(bot.Context, r)
+		if u != nil && bot.OnSentUpdates != nil {
+			bot.OnSentUpdates(u)
+		}
+		return err
+	})
+	if err != nil {
+		logger.Warn(fmt.Sprintf("Telegram reaction failed chat=%d msg=%d category=%s", chatID, msgID, telegram.ErrorCategory(err)))
+	}
 }

@@ -238,19 +238,19 @@ elif [ -n "$PHASE_NUM" ]; then
     echo "ERROR: Phase $PHASE_NUM not found"
     exit 1
   fi
+  trap cleanup_sessions EXIT
   build_test_binary
   start_bot
   export LOG_BEFORE=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
   setup_hooks
-  trap cleanup_sessions EXIT
   run_phase "$MATCHED"
 elif [ -n "$PHASE_START" ]; then
   # Range: --start N [--end M]
+  trap cleanup_sessions EXIT
   build_test_binary
   start_bot
   export LOG_BEFORE=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
   setup_hooks
-  trap cleanup_sessions EXIT
   ALL_PHASES=( $(build_phase_list) )
   for phase in "${ALL_PHASES[@]}"; do
     num=$(basename "$phase" | grep -oP 'phase\K[0-9]+' || true)
@@ -261,11 +261,11 @@ elif [ -n "$PHASE_START" ]; then
   done
 else
   # Run all phases for selected backend
+  trap cleanup_sessions EXIT
   build_test_binary
   start_bot
   export LOG_BEFORE=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
   setup_hooks
-  trap cleanup_sessions EXIT
 
   # Run common phases first (API-only, no CC/Codex needed)
   for phase in $(ls "$SCRIPT_DIR/common"/phase*.sh 2>/dev/null | sort -V); do

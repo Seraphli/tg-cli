@@ -8,7 +8,8 @@ import (
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 var ErrPermissionPageExpired = errors.New("permission page expired")
@@ -42,19 +43,17 @@ func BuildPermissionPages(entry *stores.PageEntry, format PageFormat, richMax in
 }
 
 // PermissionPageView renders the current approval page and its controls.
-func PermissionPageView(entry *stores.PageEntry) (string, *tele.ReplyMarkup) {
+func PermissionPageView(entry *stores.PageEntry) (string, *tg.ReplyInlineMarkup) {
 	page, total := entry.CurrentPage, len(entry.Chunks)
 	text := entry.Chunks[page-1] + permissionPageFooter(page, total)
 	if total > 1 {
 		return text, BuildPageKeyboardWithExtra(page, total, entry.PermRows)
 	}
-	markup := &tele.ReplyMarkup{}
-	markup.Inline(entry.PermRows...)
-	return text, markup
+	return text, Keyboard(entry.PermRows...)
 }
 
 // LegacyPermissionPageView keeps the selected source position if the page needs new boundaries.
-func LegacyPermissionPageView(entry *stores.PageEntry) (string, *tele.ReplyMarkup, error) {
+func LegacyPermissionPageView(entry *stores.PageEntry) (string, *tg.ReplyInlineMarkup, error) {
 	text, markup := PermissionPageView(entry)
 	err := CheckLegacyPageHTML(text)
 	if err == nil || entry.Source == nil {
@@ -89,15 +88,15 @@ func NavigatePermissionPage(bs *types.BotState, msgID int, entry *stores.PageEnt
 	})
 }
 
-func editPermissionPage(bs *types.BotState, msgID int, entry *stores.PageEntry, page int, rows []tele.Row) error {
+func editPermissionPage(bs *types.BotState, msgID int, entry *stores.PageEntry, page int, rows []tg.KeyboardInlineButtonRow) error {
 	next := *entry
 	next.CurrentPage, next.PermRows = page, rows
 	text, markup := PermissionPageView(&next)
-	msg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: entry.ChatID}}
+	msg := telegram.MessageAt(entry.ChatID, msgID)
 	var err error
 	if next.Rich {
 		var delivery RichDelivery
-		_, err = RetryEditRich(bs.Bot, msg, text, RichSendOpts{
+		err = RetryEditRich(bs.Bot, msg, text, RichSendOpts{
 			Markup: markup, SkipEntityDetection: true, LegacyHTML: text, Delivery: &delivery,
 		})
 		if delivery.Legacy {
@@ -108,7 +107,7 @@ func editPermissionPage(bs *types.BotState, msgID int, entry *stores.PageEntry, 
 		next.Rich = false
 		text, markup, err = LegacyPermissionPageView(&next)
 		if err == nil {
-			_, err = RetryFreezeEdit(bs.Bot, msg, text, markup)
+			err = RetryFreezeEdit(bs.Bot, msg, text, markup)
 		}
 	}
 	if err != nil {

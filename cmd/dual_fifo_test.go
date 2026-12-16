@@ -2,18 +2,16 @@ package cmd
 
 import (
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
 
 // waitUntil polls pred within a timeout; fails the test if it never holds. Deterministic synchronization
@@ -101,28 +99,26 @@ func TestOrderingUnderMessageFIFOStall(t *testing.T) {
 func TestSnapshotOrdering(t *testing.T) {
 	var mu sync.Mutex
 	var order []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		s := string(b)
-		mu.Lock()
-		switch {
-		case strings.Contains(s, "alpha"):
-			order = append(order, "alpha")
-		case strings.Contains(s, "bravo"):
-			order = append(order, "bravo")
-		}
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true,"result":{"message_id":1,"chat":{"id":1}}}`)
-	}))
-	defer srv.Close()
-	bot, err := tele.NewBot(tele.Settings{Token: "test", URL: srv.URL, Offline: true, Client: srv.Client()})
-	if err != nil {
-		t.Fatalf("NewBot: %v", err)
+	srv := tgfake.New(t)
+	for _, method := range []string{"sendMessage", "sendRichMessage", "editMessageText"} {
+		srv.On(method, func(p map[string]any) tgfake.Reply {
+			s := fmt.Sprint(p)
+			mu.Lock()
+			switch {
+			case strings.Contains(s, "alpha"):
+				order = append(order, "alpha")
+			case strings.Contains(s, "bravo"):
+				order = append(order, "bravo")
+			}
+			mu.Unlock()
+			return tgfake.Sent(77)
+		})
 	}
+	bot := srv.Bot(t)
 	bs := &types.BotState{Bot: bot, Streams: stores.NewStreamStore(),
 		MessageQueue: stores.NewSessionEventStore(), MsgIDMap: stores.NewMsgIDMap(), CompactTools: stores.NewCompactToolStore()}
 	sid := "sess-snap"
+	t.Cleanup(func() { drainStream(t, bs, sid) })
 	// First flush: one entry "alpha" — its render op is enqueued first.
 	bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: "m1", ChatID: 1}, 0, "alpha body", true)
 	if !flushSession(bs, sid, false, false, flushAsync) {
@@ -138,6 +134,8 @@ func TestSnapshotOrdering(t *testing.T) {
 		defer mu.Unlock()
 		return len(order) == 2
 	})
+	// The RPC recorder runs before the receipt and page writes.
+	drainStream(t, bs, sid)
 	mu.Lock()
 	got := strings.Join(order, ",")
 	mu.Unlock()
@@ -153,30 +151,28 @@ func TestTickerSealedStopRelabel(t *testing.T) {
 	var mu sync.Mutex
 	var sends, edits int
 	var lastRelabel bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		s := string(b)
-		mu.Lock()
-		if strings.Contains(r.URL.Path, "editMessageText") {
-			edits++
-			if strings.Contains(s, "\\u2705") || strings.Contains(s, "✅") {
-				lastRelabel = true
+	srv := tgfake.New(t)
+	for _, method := range []string{"sendMessage", "sendRichMessage", "editMessageText"} {
+		srv.On(method, func(p map[string]any) tgfake.Reply {
+			s := fmt.Sprint(p)
+			mu.Lock()
+			if method == "editMessageText" {
+				edits++
+				if strings.Contains(s, "\\u2705") || strings.Contains(s, "✅") {
+					lastRelabel = true
+				}
+			} else {
+				sends++
 			}
-		} else {
-			sends++
-		}
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true,"result":{"message_id":77,"chat":{"id":1}}}`)
-	}))
-	defer srv.Close()
-	bot, err := tele.NewBot(tele.Settings{Token: "test", URL: srv.URL, Offline: true, Client: srv.Client()})
-	if err != nil {
-		t.Fatalf("NewBot: %v", err)
+			mu.Unlock()
+			return tgfake.Sent(77)
+		})
 	}
+	bot := srv.Bot(t)
 	bs := &types.BotState{Bot: bot, Streams: stores.NewStreamStore(),
 		MessageQueue: stores.NewSessionEventStore(), MsgIDMap: stores.NewMsgIDMap(), CompactTools: stores.NewCompactToolStore()}
 	sid := "sess-relabel"
+	t.Cleanup(func() { drainStream(t, bs, sid) })
 	// A COMPLETE MD stream (final=true) so the normal flush seals it (💬, not relabeled).
 	bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: "m1", ChatID: 1}, 0, "assistant text complete", true)
 	// Normal (non-stop) flush via the Message FIFO: sends + seals the last entry, NOT relabeled.
@@ -232,22 +228,20 @@ func TestTickerSealedStopRelabel(t *testing.T) {
 func TestLifecycleFence(t *testing.T) {
 	var mu sync.Mutex
 	var events []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.ReadAll(r.Body)
-		mu.Lock()
-		events = append(events, "send")
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true,"result":{"message_id":9,"chat":{"id":1}}}`)
-	}))
-	defer srv.Close()
-	bot, err := tele.NewBot(tele.Settings{Token: "test", URL: srv.URL, Offline: true, Client: srv.Client()})
-	if err != nil {
-		t.Fatalf("NewBot: %v", err)
+	srv := tgfake.New(t)
+	for _, method := range []string{"sendMessage", "sendRichMessage", "editMessageText"} {
+		srv.On(method, func(p map[string]any) tgfake.Reply {
+			mu.Lock()
+			events = append(events, "send")
+			mu.Unlock()
+			return tgfake.Sent(77)
+		})
 	}
+	bot := srv.Bot(t)
 	bs := &types.BotState{Bot: bot, Streams: stores.NewStreamStore(),
 		MessageQueue: stores.NewSessionEventStore(), MsgIDMap: stores.NewMsgIDMap(), CompactTools: stores.NewCompactToolStore()}
 	sid := "sess-fence"
+	t.Cleanup(func() { drainStream(t, bs, sid) })
 	bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: "m1", ChatID: 1}, 0, "text before rotate", true)
 	// Enqueue the SLOW render op first (async), then the lifecycle-rotate op — same Message FIFO, so rotate
 	// runs strictly after render finishes. Wrap the render enqueue so it records "render" ordering.
@@ -258,7 +252,7 @@ func TestLifecycleFence(t *testing.T) {
 		events = append(events, "render")
 		mu.Unlock()
 		// Do a real send to the pre-rotate entry.
-		bs.Bot.Send(&tele.Chat{ID: 1}, "x")
+		helpers.RetrySend(bs.Bot, 1, "x")
 		return nil
 	})
 	rotated := make(chan struct{})
@@ -277,6 +271,7 @@ func TestLifecycleFence(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("rotate op never ran")
 	}
+	drainStream(t, bs, sid)
 	mu.Lock()
 	got := strings.Join(events, ",")
 	mu.Unlock()

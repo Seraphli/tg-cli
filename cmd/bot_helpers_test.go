@@ -20,7 +20,6 @@ import (
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 func TestSendVersionNotification_BoundedName(t *testing.T) {
@@ -46,7 +45,7 @@ func TestSendVersionNotification_BoundedName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var controls tele.ReplyMarkup
+	var controls tgfake.Buttons
 	if err := json.Unmarshal(markup, &controls); err != nil {
 		t.Fatal(err)
 	}
@@ -224,14 +223,14 @@ func TestDeliverInjectQueue_SlashCommandInjectedAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The three messages were queued while the agent was busy: one "⏳ Queued" message holds them.
-	queued, err := helpers.RetrySendRich(bs.Bot, &tele.Chat{ID: 1}, "⏳ Queued [a] (3)", helpers.RichSendOpts{})
+	queued, err := helpers.RetrySendRich(bs.Bot, int64(1), "⏳ Queued [a] (3)", helpers.RichSendOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, text := range []string{"/compact", "/compact", wake} {
 		bs.InjectQueue.Enqueue(target, stores.InjectItem{Text: text})
 	}
-	bs.InjectQueue.SetNotifyMsg(target, bs.InjectQueue.GetInjectID(target), stores.InjectQueueNotice{ChatID: 1, MsgID: queued.ID})
+	bs.InjectQueue.SetNotifyMsg(target, bs.InjectQueue.GetInjectID(target), stores.InjectQueueNotice{ChatID: 1, MsgID: queued})
 	pasted := func() string { got, _ := os.ReadFile(rec); return string(got) }
 	check := func(after string) {
 		t.Helper()
@@ -248,7 +247,7 @@ func TestDeliverInjectQueue_SlashCommandInjectedAlone(t *testing.T) {
 	go func() { deliverInjectQueue(bs, target, "", stores.InjectModeQueuedCommand); close(flushed) }()
 	waitUntil(t, 3*time.Second, func() bool { return !bs.InjectQueue.HasItems(target) }) // the flush took the three items
 	bs.InjectQueue.Enqueue(target, stores.InjectItem{Text: late})
-	helpers.NotifyQueued(bs.Bot, bs.InjectQueue, &tele.Chat{ID: 1}, 0, target, target)
+	helpers.NotifyQueued(bs.Bot, bs.InjectQueue, int64(1), 0, target, target)
 	<-flushed
 	check("the first flush")
 	deliverInjectQueue(bs, target, "", stores.InjectModeQueuedCommand)
@@ -400,7 +399,7 @@ func TestDeliverInjectQueue_ReceiptPages(t *testing.T) {
 					if err := injector.TmuxCmd(pane, "kill-pane", "-t", pane.PaneID).Run(); err != nil {
 						t.Errorf("close isolated recorder: %v", err)
 					}
-					return tgfake.Reply{Result: true}
+					return tgfake.Updated()
 				})
 			}
 			for _, item := range items {
@@ -408,29 +407,27 @@ func TestDeliverInjectQueue_ReceiptPages(t *testing.T) {
 			}
 			if tc.legacyPreview {
 				rig.tg.On("sendRichMessage", func(map[string]any) tgfake.Reply {
-					return tgfake.Reply{Err: "Bad Request: rich preview rejected"}
+					return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 				})
 			}
-			helpers.NotifyQueued(bs.Bot, bs.InjectQueue, &tele.Chat{ID: 1}, 17, target, target)
+			helpers.NotifyQueued(bs.Bot, bs.InjectQueue, int64(1), 17, target, target)
 			_, id, notice := bs.InjectQueue.Preview(target)
 			if id == "" || notice.MsgID == 0 || notice.ChatID != 1 || notice.TopicID != 17 || notice.Legacy != tc.legacyPreview {
 				t.Fatalf("unexpected original queue preview: %q %+v", id, notice)
 			}
 			previewCalls := len(rig.tg.Calls())
 			bind(2, 27)
-			reply := tgfake.Reply{Result: map[string]any{
-				"message_id": notice.MsgID, "chat": map[string]any{"id": notice.ChatID},
-			}}
+			reply := tgfake.Sent(int(notice.MsgID))
 			if tc.g2 {
 				rig.tg.On("editMessageText", func(p map[string]any) tgfake.Reply {
 					if p["rich_message"] != nil {
-						return tgfake.Reply{Err: "Bad Request: rich receipt rejected"}
+						return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 					}
 					return reply
 				})
 			}
 			if tc.failDetails {
-				reject := func(map[string]any) tgfake.Reply { return tgfake.Reply{Err: "Bad Request: detail rejected"} }
+				reject := func(map[string]any) tgfake.Reply { return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"} }
 				rig.tg.On("sendRichMessage", reject)
 				rig.tg.On("sendMessage", reject)
 			}
@@ -546,28 +543,26 @@ func TestDeliverInjectQueue_ReceiptPages(t *testing.T) {
 func TestNotifyQueued_LegacyPreviewFollowsTopic(t *testing.T) {
 	rig := newHookRig(t, "cc")
 	const target = "%900"
-	chat := &tele.Chat{ID: 1}
+	chat := int64(1)
 	iq := rig.bs.InjectQueue
 	iq.Enqueue(target, stores.InjectItem{Text: "tgcli-archive-id\n" + strings.Repeat("界<&>", 3500)})
 	rig.tg.On("sendRichMessage", func(map[string]any) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: rich preview rejected"}
+		return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 	})
 	rig.tg.On("sendMessage", func(p map[string]any) tgfake.Reply {
-		msgID, topicID := 9001, 18
+		msgID := 9001
 		if fmt.Sprint(p["message_thread_id"]) == "27" {
-			msgID, topicID = 9002, 27
+			msgID = 9002
 		}
-		return tgfake.Reply{Result: map[string]any{
-			"message_id": msgID, "message_thread_id": topicID, "chat": map[string]any{"id": 1},
-		}}
+		return tgfake.Sent(int(msgID))
 	})
 	helpers.NotifyQueued(rig.bs.Bot, iq, chat, 17, target, target)
 	_, id, first := iq.Preview(target)
-	if first != (stores.InjectQueueNotice{ChatID: 1, TopicID: 18, MsgID: 9001, Legacy: true}) {
+	if first != (stores.InjectQueueNotice{ChatID: 1, TopicID: 17, MsgID: 9001, Legacy: true}) {
 		t.Fatalf("stored preview coordinates and format = %+v", first)
 	}
 	iq.Enqueue(target, stores.InjectItem{Text: "later"})
-	helpers.NotifyQueued(rig.bs.Bot, iq, chat, 18, target, target)
+	helpers.NotifyQueued(rig.bs.Bot, iq, chat, 17, target, target)
 	helpers.NotifyQueued(rig.bs.Bot, iq, chat, 27, target, target)
 	_, currentID, currentPreview := iq.Preview(target)
 	if currentID != id || currentPreview != (stores.InjectQueueNotice{ChatID: 1, TopicID: 27, MsgID: 9002, Legacy: true}) {
@@ -604,16 +599,16 @@ func TestNotifyQueued_LegacyPreviewFollowsTopic(t *testing.T) {
 func TestSendInjectReceiptPages_G2PreservesAcceptedPrefix(t *testing.T) {
 	rig := newHookRig(t, "cc")
 	const head = "✅ Injected [receipt] (1)"
-	reply := tgfake.Reply{Result: map[string]any{"message_id": 9001, "chat": map[string]any{"id": 1}}}
+	reply := tgfake.Sent(int(9001))
 	rig.tg.On("sendRichMessage", func(p map[string]any) tgfake.Reply {
 		body := p["rich_message"].(map[string]any)["html"].(string)
 		if strings.HasPrefix(body, head+" (page 1)") {
 			return reply
 		}
-		return tgfake.Reply{Err: "Bad Request: rich detail rejected"}
+		return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 	})
 	source := "first " + strings.Repeat("首<&>", 2400) + "\nsecond " + strings.Repeat("尾<&>", 2400) + "\nreceipt tail"
-	err := sendInjectReceiptPages(rig.bs.Bot, &tele.Chat{ID: 1}, 19, source, head,
+	err := sendInjectReceiptPages(rig.bs.Bot, int64(1), 19, source, head,
 		func(title, body string) string { return title + "\n" + markdown.EscapeHTML(body) }, helpers.PageRich, 0)
 	if err != nil {
 		t.Fatal(err)

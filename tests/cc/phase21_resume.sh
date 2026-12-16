@@ -31,9 +31,9 @@ if [ "${E2E_CONTEXT_CHECK:-}" = 1 ]; then
   jq -e '.context_window | .used_percentage == null and
     .current_usage == null and (.total_input_tokens // 0) == 0' "$CC_NATIVE" >/dev/null || fail 'CC startup did not have an empty window'
   e2e_tg_receipts_since "$LOG_BEFORE" | jq -ces --arg chat "$DEFAULT_CHAT_ID" '
-    map(select(.http == 200 and .ok and (.result.chat.id | tostring) == $chat and
+    map(select(.ok and (.result.chat.id | tostring) == $chat and
       (.request.rich_message.html // "" | contains("🟢 Session Started")))) | last |
-    select(.result.rich_message.blocks[1].summary == "📋 Session" and
+    select(.result.rich_message.blocks[1].title == "📋 Session" and
       (.request.rich_message.html | contains("📊 Context:") | not))' > "$CONTEXT_EVIDENCE/cc-startup-receipt.json" ||
     fail 'CC startup notification did not show missing usage'
 fi

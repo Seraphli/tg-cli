@@ -81,7 +81,7 @@ agy_compact_prime() {
   agy_expect_tg "Task Completed.*$reply"
   if [ "${E2E_CONTEXT_CHECK:-0}" = 1 ]; then
     agy_tg "Task Completed.*$reply" | jq -e '
-      .result.rich_message.blocks[1].summary | startswith("📋 C:")' >/dev/null ||
+      .result.rich_message.blocks[1].title | startswith("📋 C:")' >/dev/null ||
       fail "TC5_COMPACT: ordinary reply $reply did not show native context"
   fi
   agy_idle
@@ -113,7 +113,7 @@ compact_arg='/compact keep R17_COMPACT_CHOICE'
 compact_text='R17_COMPACT_QUEUE_TEXT: Reply exactly R17_COMPACT_TEXT_DONE without tools.'
 compact_caption='R17_COMPACT_QUEUE_PHOTO: Inspect the attached photo. If it is red, reply exactly R17_COMPACT_PHOTO_RED without tools.'
 
-# Prepare every input before starting compact so Bot API sends cannot consume the spinner window.
+# Prepare every input before starting compact so Telegram RPC sends cannot consume the spinner window.
 agy_compact_prepare_text bare '/compact'
 agy_compact_prepare_text parameter "$compact_arg"
 agy_compact_prepare_text text "$compact_text"
@@ -247,15 +247,17 @@ for case in ("bare", "parameter", "interrupt"):
                 hooks.append((number, event, hook))
         if "] [DEBUG] TG API: " in line:
             row = json.loads(line.split("] [DEBUG] TG API: ", 1)[1])
-            if row["http"] == 200 and row.get("ok") is True:
+            if not row.get("control") and row.get("ok") is True:
+                if "readback" in row:
+                    row["result"] = row["readback"]
                 receipts.append((number, row))
-    assert receipts, (case, "no successful Bot API receipts")
+    assert receipts, (case, "no successful Telegram RPC receipts")
     messages = [(line, row) for line, row in receipts if routed(row)]
 
     def reactions(name, start, before=None):
         msg = inputs[name]["msg_id"]
         matching = [(line, row["request"]["reaction"]) for line, row in receipts
-                    if row["method"] == "setMessageReaction" and row["result"] is True
+                    if row["method"] == "setMessageReaction" and row["result"]["type"] in ("Updates", "UpdatesCombined", "UpdateShort")
                     and int(row["request"]["chat_id"]) == chat and int(row["request"]["message_id"]) == msg]
         added = only([line for line, value in matching if value == [{"type": "emoji", "emoji": "✍"}]],
                      f"{name}: successful reaction add")
@@ -266,7 +268,7 @@ for case in ("bare", "parameter", "interrupt"):
         return {"message_id": msg, "added_line": added, "cleared_line": cleared}
 
     def delete_lines(message_id):
-        return [line for line, row in receipts if row["method"] == "deleteMessage" and row["result"] is True
+        return [line for line, row in receipts if row["method"] == "deleteMessage" and row["result"]["type"] == "MessagesAffectedMessages"
                 and int(row["request"]["chat_id"]) == chat and int(row["request"]["message_id"]) == message_id]
 
     passed = records(f"{case}-before.jsonl")

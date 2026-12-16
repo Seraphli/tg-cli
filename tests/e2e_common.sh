@@ -31,17 +31,17 @@ export TMUX_TEST="tmux -u -L $TMUX_SERVER_NAME -f /dev/null"
 tool_notify_list_json() {
   echo '["Edit","Write","Bash","Read","Glob","Grep","Agent","WebFetch","WebSearch","MCP","Skill","TaskCreate","TaskUpdate","TaskGet","TaskList","TaskStop","TaskOutput","NotebookEdit","EnterPlanMode","ExitPlanMode","EnterWorktree","ExitWorktree","AskUserQuestion","Other"]'
 }
-# Per-run dirs nest under one parent (~/.tg-cli-test/<run-id>) instead of cluttering $HOME with
-# ~/.tg-cli-test-<run-id>. The parent doubles as _E2E_SHARED_CONFIG (holds the shared credentials.json);
-# the shared creds file and the per-run subdirs coexist, and cleanup only removes the specific run subdir.
-TEST_CONFIG_DIR="${TEST_CONFIG_DIR:-$HOME/.tg-cli-test/${E2E_RUN_ID}}"
+# Never share a live session or a binary with another invocation.
+umask 077
+TEST_CONFIG_DIR="${TEST_CONFIG_DIR:-$(mktemp -d /tmp/tg-cli-e2e.XXXXXXXX)}"
 export TEST_CONFIG_DIR
 _E2E_SHARED_CONFIG="$HOME/.tg-cli-test"
+_E2E_SESSION_TOOL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/e2e_session.py"
 
 e2e_validate_config_dir() {
   case "$TEST_CONFIG_DIR" in
-    "$_E2E_SHARED_CONFIG/"*|/tmp/*) ;;
-    *) echo "E2E config directory must be under $_E2E_SHARED_CONFIG or /tmp" >&2; return 1 ;;
+    /tmp/?*) ;;
+    *) echo "E2E config directory must be under /tmp" >&2; return 1 ;;
   esac
   if [ "$(realpath -m -- "$TEST_CONFIG_DIR")" != "$TEST_CONFIG_DIR" ]; then
     echo "E2E config directory must use an absolute path without symlinks: $TEST_CONFIG_DIR" >&2
@@ -51,8 +51,13 @@ e2e_validate_config_dir() {
 
 e2e_validate_config_dir || return 1
 mkdir -p "$TEST_CONFIG_DIR"
+[[ ! -L "$_E2E_SHARED_CONFIG" ]] || return 1
+for path in "$_E2E_SHARED_CONFIG/credentials.json" "$TEST_CONFIG_DIR/credentials.json"; do
+  [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || return 1
+done
 if [ ! -f "$TEST_CONFIG_DIR/credentials.json" ] && [ -f "$_E2E_SHARED_CONFIG/credentials.json" ]; then
-  cp "$_E2E_SHARED_CONFIG/credentials.json" "$TEST_CONFIG_DIR/credentials.json"
+  jq '{botToken,pairingAllow,apiToken,api_id,api_hash} | with_entries(select(.value!=null))' \
+    "$_E2E_SHARED_CONFIG/credentials.json" > "$TEST_CONFIG_DIR/credentials.json" || return 1
 fi
 TEST_CLAUDE_CONFIG_DIR="${TEST_CLAUDE_CONFIG_DIR:-$TEST_CONFIG_DIR/claude-config}"
 export TEST_CLAUDE_CONFIG_DIR
@@ -83,30 +88,32 @@ export PI_E2E_BASE_URL="${PI_E2E_BASE_URL:-https://newapi.seraphli.eu.cc/v1}"
 # flattened per boss ruling 2026-07-31 so a range run gives codex the same 180 the all-phases branch already did.
 TIMEOUT=180
 
-# Read Bot API receipts newer than a bot.log line watermark.
+# Keep the original RPC result and use the synchronous readback for message assertions.
 e2e_tg_receipts_since() {
   local offset="$1"
-  awk -v offset="$offset" 'NR > offset && sub(/^\[[^]]+\] \[PID=[0-9]+\] \[DEBUG\] TG API: /, "")' "$LOG_FILE"
+  awk -v offset="$offset" 'NR > offset && sub(/^\[[^]]+\] \[PID=[0-9]+\] \[DEBUG\] TG API: /, "")' "$LOG_FILE" |
+    jq -c 'select(.control != true and .simulated != true)
+      | if .ok and (.method | test("^(send(Message|RichMessage|Document|Photo|Audio|Voice)|editMessage.*)$"))
+        then .rpc_result=.result | .result=.readback else . end'
 }
 
-# Test control requests use the real Bot API without a forwarding server.
+# The loopback endpoint accepts a limited set of operations in this run-specific forum topics.
 e2e_telegram() {
   local method="$1"
   shift
-  local token response data status delay remaining deadline=$((SECONDS + TIMEOUT))
-  token="$(jq -er '.botToken' "$CREDENTIALS")" || return 1
+  local response data status delay remaining deadline=$((SECONDS + TIMEOUT))
   while (( (remaining = deadline - SECONDS) > 0 )); do
-    response="$(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$token" "$method" |
-      curl -q -sS --config - --max-time "$remaining" -w '\n%{http_code}' "$@")" || return 1
+    response="$(curl -q -sS --noproxy '*' --max-time "$remaining" -w '\n%{http_code}' \
+      "http://127.0.0.1:$TEST_PORT/test/telegram?method=$method" "$@")" || return 1
     data="${response%$'\n'*}"
     status="${response##*$'\n'}"
     if [[ "$status" == 2[0-9][0-9] ]] && jq -e '.ok == true' >/dev/null <<< "$data"; then
       printf '%s\n' "$data"
       return 0
     fi
-    if [[ "$status" != 429 ]] ||
-       ! delay="$(jq -er '.parameters.retry_after | numbers | select(. > 0 and . == floor)' <<< "$data")"; then
-      echo "Telegram $method failed (HTTP $status)" >&2
+    if [[ "$status" != 2[0-9][0-9] ]] ||
+       ! delay="$(jq -er 'select(.error=="FLOOD_WAIT") | .retry_after | numbers | select(. > 0 and . == floor)' <<< "$data")"; then
+      echo "Telegram $method failed (local HTTP $status, $(jq -r '.error // "unknown"' <<< "$data"))" >&2
       return 1
     fi
     if (( delay >= deadline - SECONDS )); then
@@ -284,9 +291,14 @@ inject_prompt() {
 
 wait_for_bot_ready() {
   local timeout=${1:-$TIMEOUT}
-  local elapsed=0
+  local elapsed=0 reason
   while [ $elapsed -lt $timeout ]; do
-    if curl -sf -o /dev/null "http://127.0.0.1:$TEST_PORT/session/idle" 2>/dev/null; then
+    if [[ "$($TMUX_TEST list-panes -t "=$BOT_SESSION:" -F '#{pane_dead}' 2>/dev/null)" != 0 ]]; then
+      reason=$(grep -Eo 'Telegram bot (status|login|identity) failed(: (ACCESS_TOKEN_EXPIRED|ACCESS_TOKEN_INVALID|API_ID_INVALID|API_ID_PUBLISHED_FLOOD|FLOOD_WAIT|AUTH_KEY_UNREGISTERED|SESSION_REVOKED)( \(wait=[1-9][0-9]*s\))?)?' "$LOG_FILE" 2>/dev/null | tail -1) || true
+      echo "Bot exited before ready: ${reason:-startup failed}" >&2
+      return 1
+    fi
+    if curl -sf --max-time 1 -o /dev/null "http://127.0.0.1:$TEST_PORT/health" 2>/dev/null; then
       echo "  bot ready after ${elapsed}s (port $TEST_PORT responding)"
       return 0
     fi
@@ -304,8 +316,8 @@ wait_for_bot_ready() {
     echo "=== wait_for_bot_ready TIMEOUT (${timeout}s) at $ts ==="
     echo "--- last bot launch command ---"
     echo "${_LAST_BOT_LAUNCH_CMD:-<unknown>}"
-    echo "--- startup probe: curl http://127.0.0.1:$TEST_PORT/session/idle ---"
-    curl -sS -m 5 "http://127.0.0.1:$TEST_PORT/session/idle" 2>&1 || echo "(probe failed: rc=$?)"
+    echo "--- startup probe: curl http://127.0.0.1:$TEST_PORT/health ---"
+    curl -sS -m 5 "http://127.0.0.1:$TEST_PORT/health" 2>&1 || echo "(probe failed: rc=$?)"
     echo ""
     echo "--- bot tmux pane ($BOT_SESSION) ---"
     $TMUX_TEST capture-pane -t "$BOT_SESSION" -p -S - 2>&1 || echo "(pane capture failed)"
@@ -622,17 +634,21 @@ start_bot() {
   > "$LOG_FILE"
   > "$TYPING_LOG_FILE"
   # Clean stale state from previous runs
-  rm -f /tmp/.tg-cli-test/pending/*.json 2>/dev/null || true
+  rm -f "$TEST_CONFIG_DIR"/pending/*.json 2>/dev/null || true
   rm -f "$TEST_CONFIG_DIR/inject-queue.json" "$TEST_CONFIG_DIR/merge-buffers.json" "$TEST_CONFIG_DIR/sessions.json" "$TEST_CONFIG_DIR/at-channels.json" 2>/dev/null || true
   rm -rf "$TEST_CONFIG_DIR/mailbox" 2>/dev/null || true
   # Record the launch command so wait_for_bot_ready's failure diagnostics can report it.
-  _LAST_BOT_LAUNCH_CMD="cd $(pwd) && ./tg-cli --config-dir $TEST_CONFIG_DIR bot --port $TEST_PORT --tmux-server $TMUX_SERVER_NAME --debug 2>&1"
+  [[ "${E2E_FORUM_CHAT_ID:-}" =~ ^-100[0-9]+$ && "$E2E_RUN_ID" =~ ^[[:alnum:]_-]+$ ]] || fail "Invalid test forum or run ID"
+  [[ -f "$CREDENTIALS" && ! -L "$CREDENTIALS" ]] || fail "Missing test credentials"
+  python3 "$_E2E_SESSION_TOOL" restore "$TEST_CONFIG_DIR" || fail "Cannot restore dedicated test session"
+  printf -v _LAST_BOT_LAUNCH_CMD 'cd %q && exec env E2E_FORUM_CHAT_ID=%q E2E_RUN_ID=%q ./tg-cli --config-dir %q bot --port %q --tmux-server %q --debug 2>&1' \
+    "$PWD" "$E2E_FORUM_CHAT_ID" "$E2E_RUN_ID" "$TEST_CONFIG_DIR" "$TEST_PORT" "$TMUX_SERVER_NAME"
   export _LAST_BOT_LAUNCH_CMD
   echo "  Bot launch command: $_LAST_BOT_LAUNCH_CMD"
-  $TMUX_TEST new-session -d -s "$BOT_SESSION" 2>/dev/null || true
-  $TMUX_TEST send-keys -t "$BOT_SESSION" "$_LAST_BOT_LAUNCH_CMD" Enter
+  $TMUX_TEST new-session -d -s "$BOT_SESSION" "$_LAST_BOT_LAUNCH_CMD" || fail "Cannot launch isolated bot"
   echo "Waiting for bot to start..."
-  wait_for_bot_ready
+  wait_for_bot_ready || fail "Test bot startup failed"
+  python3 "$_E2E_SESSION_TOOL" save "$TEST_CONFIG_DIR" || fail "Cannot save dedicated test session"
 }
 
 e2e_validate_install_paths() {
@@ -769,6 +785,8 @@ cleanup_sessions() {
   sleep 2
   $TMUX_TEST kill-session -t "=$BOT_SESSION" 2>/dev/null || true
   $TMUX_TEST kill-server 2>/dev/null || true
+  rm -rf "$TEST_CONFIG_DIR/mtproto"
+  rm -f "$CREDENTIALS" "$CREDENTIALS.pre-routes" "$TEST_CONFIG_DIR/codex-home/auth.json" "$TEST_CLAUDE_CONFIG_DIR/.credentials.json"
   if [ $exit_code -eq 0 ]; then
     rm -rf "$TEST_CONFIG_DIR" 2>/dev/null || true
   else
@@ -784,12 +802,18 @@ build_test_binary() {
   echo "build_test_binary: cwd=$(pwd)"
   echo "build_test_binary: git toplevel=$(git rev-parse --show-toplevel 2>/dev/null || echo '<not a git repo>')"
   echo "Building binary..."
-  go build -o tg-cli 2>&1 || { echo "Build failed (cwd=$(pwd))"; exit 1; }
+  local root candidate options=()
+  root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+  candidate="$(mktemp -d "$TEST_CONFIG_DIR/candidate.XXXXXXXX")"
+  if [[ -n "${E2E_MUTATION_OVERLAY:-}" ]]; then options+=(--mutation "$E2E_MUTATION_OVERLAY"); fi
+  python3 "$root/tests/build_overlay.py" "$candidate/tg-cli" "${options[@]}" || exit 1
+  sha256sum "$candidate/tg-cli"
+  cd "$candidate" || exit 1
   echo "Built binary: $(pwd)/tg-cli"
   ls -l tg-cli 2>/dev/null || echo "  WARN: tg-cli binary not found after build"
   # TC14 (v14): the chromedp table-image dependency must be fully removed. A clean build plus a
   # chromedp-free go.mod/go.sum proves the native rich <table> path replaced the PNG renderer.
-  if grep -iq chromedp go.mod go.sum 2>/dev/null; then
+  if grep -iq chromedp "$root/go.mod" "$root/go.sum" 2>/dev/null; then
     echo "Build check FAILED: chromedp still present in go.mod/go.sum after migration"
     exit 1
   fi
@@ -801,11 +825,11 @@ ensure_infrastructure() {
   # had it done once by e2e.sh. The config baseline below runs UNCONDITIONALLY at the COMMON TAIL.
   if [ "${E2E_ORCHESTRATED:-}" != "1" ]; then
     ensure_credentials
+    trap cleanup_sessions EXIT
     build_test_binary
     start_bot
     export LOG_BEFORE=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
     setup_hooks
-    trap cleanup_sessions EXIT
   fi
   # FIX 2 (r9): bot-notification config baseline. toolNotifyList / toolNotifyCompact / busyIndicator live
   # in the TEST config.json and are read by the bot daemon per hook event (register.go ShouldNotifyTool);

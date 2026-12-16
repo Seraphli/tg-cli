@@ -2,8 +2,10 @@ package hooks
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +17,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 // budget and b2Floor restore the boss-approved 56e071f tool-boundary values that were silently replaced by a
@@ -132,13 +134,13 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 			if hookInfo != nil {
 				hookAgentName = hookInfo.Name
 			}
-			chat, chatID, hookTopicID := cb.ResolveChat(bs, p.TmuxTarget)
-			if p.Backend == "agy" && handleAGYEvent(bs, cb, p, event, chat, chatID, cwdForRoute, hookAgentName, hookTopicID) {
+			chat, hookTopicID := cb.ResolveChat(bs, p.TmuxTarget)
+			if p.Backend == "agy" && handleAGYEvent(bs, cb, p, event, chat, cwdForRoute, hookAgentName, hookTopicID) {
 				return nil
 			}
 			switch event {
 			case notify.PostCompactEvent:
-				queueCompactionNotice(bs, cb, p, chat, chatID, cwdForRoute, hookAgentName, hookTopicID)
+				queueCompactionNotice(bs, cb, p, chat, cwdForRoute, hookAgentName, hookTopicID)
 			case "SessionStart":
 				// Skip temp usage sessions
 				if p.TmuxTarget != "" {
@@ -154,7 +156,7 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 				if p.Source == "compact" && p.TmuxTarget != "" {
 					bs.InjectQueue.ClearHeld(p.TmuxTarget)
 				}
-				if chat == nil || p.TmuxTarget == "" {
+				if chat == 0 || p.TmuxTarget == "" {
 					return nil
 				}
 				resetCompactAndScheduleDelete(bs, p.SessionID)
@@ -166,7 +168,7 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 					}
 					// Send on the Message FIFO so Telegram I/O does not delay registration.
 					bs.MessageQueue.DispatchAsync(p.SessionID, "msg:sessionstart-notify", func() error {
-						cb.SendEventNotification(bs, chat, chatID, p.SessionID, "SessionStart", p.Project, cwdForRoute, p.TmuxTarget, body, "", hookAgentName, hookTopicID)
+						cb.SendEventNotification(bs, chat, p.SessionID, "SessionStart", p.Project, cwdForRoute, p.TmuxTarget, body, "", hookAgentName, hookTopicID)
 						return nil
 					})
 				}
@@ -212,27 +214,22 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 				// notice below is enqueued, so its pending lines are edited in first. resetCompactAndScheduleDelete
 				// enqueues the pending edit and the Message-FIFO msg:id-delete for its mapping.
 				resetCompactAndScheduleDelete(bs, p.SessionID)
-				if chat != nil {
+				if chat != 0 {
 					text := notify.BuildNotificationText(notify.NotificationData{
 						Event: "SessionEnd", Project: p.Project, CWD: cwdForRoute, TmuxTarget: p.TmuxTarget,
 						AgentName: hookAgentName,
 					})
-					var sessionEndOpts []interface{}
-					sessionEndOpts = append(sessionEndOpts, tele.ModeHTML)
-					if hookTopicID > 0 {
-						sessionEndOpts = append(sessionEndOpts, &tele.SendOptions{ThreadID: hookTopicID})
-					}
+					sessionEndOpts := helpers.SendOpts{TopicID: hookTopicID, HTML: true}
 					// §F #1: the SessionEnd MAIN notification is a blocking send reachable on the Hook FIFO —
 					// route it onto the Message FIFO. The msg_id is not reused, so DispatchAsync (fire-and-forget,
 					// enqueued in Hook-FIFO order).
 					endChat := chat
-					endChatID := chatID
 					endText := text
 					endProject := p.Project
 					endTarget := p.TmuxTarget
 					bs.MessageQueue.DispatchAsync(p.SessionID, "msg:sessionend-main", func() error {
-						helpers.RetrySend(bs.Bot, endChat, endText, sessionEndOpts...)
-						logger.Info(fmt.Sprintf("Notification sent to chat %s: SessionEnd [%s] tmux=%s", endChatID, endProject, endTarget))
+						helpers.RetrySend(bs.Bot, endChat, endText, sessionEndOpts)
+						logger.Info(fmt.Sprintf("Notification sent to chat %d: SessionEnd [%s] tmux=%s", endChat, endProject, endTarget))
 						return nil
 					})
 				}
@@ -245,19 +242,16 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 							continue
 						}
 						msg := helpers.BuildAtMsg(hookAgentName, peer, "", "session ended, channel closed")
-						peerChat, _, peerTopicID := cb.ResolveChat(bs, peerInfo.TmuxTarget)
-						if peerChat != nil {
-							var sendOpts []interface{}
-							if peerTopicID > 0 {
-								sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: peerTopicID})
-							}
+						peerChat, peerTopicID := cb.ResolveChat(bs, peerInfo.TmuxTarget)
+						if peerChat != 0 {
+							sendOpts := helpers.SendOpts{TopicID: peerTopicID}
 							// §F #2 STATE/IO SPLIT: capture peerChat+msg+opts on the Hook FIFO (state), enqueue the
 							// blocking peer-notify send onto the Message FIFO (DispatchAsync — the msg_id is not reused).
 							peerSendChat := peerChat
 							peerSendMsg := msg
 							peerSendOpts := sendOpts
 							bs.MessageQueue.DispatchAsync(p.SessionID, "msg:sessionend-peer", func() error {
-								helpers.RetrySend(bs.Bot, peerSendChat, peerSendMsg, peerSendOpts...)
+								helpers.RetrySend(bs.Bot, peerSendChat, peerSendMsg, peerSendOpts)
 								return nil
 							})
 						}
@@ -275,7 +269,7 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 								HookSessionLocks: &bs.HookSessionLocks,
 								SessionEvents:    bs.SessionEvents,
 								PendingMsgStore:  bs.PendingMsgStore,
-								ResolveChat: func(t string) (*tele.Chat, string, int) {
+								ResolveChat: func(t string) (int64, int) {
 									return cb.ResolveChat(bs, t)
 								},
 								FormatPaneID: notify.FormatPaneID,
@@ -351,11 +345,12 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 					// The turn is over: a held queue (a slash command went in, later items wait) no longer holds past it.
 					bs.InjectQueue.ClearHeld(p.TmuxTarget)
 				}
-				if chat != nil {
+				if chat != 0 {
 					// S9a: discard the compact entry (Hook FIFO) before any message below is enqueued, so its pending
 					// lines are edited in first; the ordered map-delete follows on the Message FIFO.
 					resetCompactAndScheduleDelete(bs, p.SessionID)
 					body := p.LastAssistantMessage
+					stopOwner := telegram.Owner{Kind: "stop", SessionID: p.SessionID, TurnID: p.TurnID, PromptID: p.PromptID, MessageID: p.MessageID}
 					// Only codex Updates read the transcript: the final reply goes out below, so it counts as handled
 					if p.Backend == "codex" && p.SessionID != "" && p.TranscriptPath != "" {
 						lock := bs.SessionCounts.GetLock(p.SessionID)
@@ -371,10 +366,9 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 							// DispatchAsync in Hook-FIFO order. Distinct from the CC-branch msg:stop-direct op below
 							// (mutually exclusive backends → no double-send).
 							stopChat := chat
-							stopChatID := chatID
 							stopBody := body
 							bs.MessageQueue.DispatchAsync(p.SessionID, "msg:stop-codex", func() error {
-								cb.SendEventNotification(bs, stopChat, stopChatID, p.SessionID, "Stop", p.Project, cwdForRoute, p.TmuxTarget, stopBody, "", hookAgentName, hookTopicID)
+								cb.SendEventNotification(bs, stopChat, p.SessionID, "Stop", p.Project, cwdForRoute, p.TmuxTarget, stopBody, "", hookAgentName, hookTopicID, stopOwner)
 								return nil
 							})
 						}
@@ -388,24 +382,23 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 						if finalizeRes == stores.FinalizeNoEntry && body != "" {
 							directBody := body
 							directChat := chat
-							directChatID := chatID
 							bs.MessageQueue.Dispatch(p.SessionID, "msg:stop-direct", func() error {
-								cb.SendEventNotification(bs, directChat, directChatID, p.SessionID, "Stop", p.Project, cwdForRoute, p.TmuxTarget, directBody, "", hookAgentName, hookTopicID)
+								cb.SendEventNotification(bs, directChat, p.SessionID, "Stop", p.Project, cwdForRoute, p.TmuxTarget, directBody, "", hookAgentName, hookTopicID, stopOwner)
 								return nil
 							})
 							bs.Streams.MarkStopped(p.SessionID)
 							logger.Info(fmt.Sprintf("Stop terminal: outcome=direct_send session=%s", p.SessionID))
 						} else {
 							if finalizeRes == stores.FinalizeSealedMismatch && body != "" {
+								stopOwner.Mismatch = true
 								// The sealed last stream entry carries an EARLIER message (a distinct post-tool text that
 								// raced Stop and was dropped). Direct-send the Stop authoritative text so it is not lost;
 								// the StreamFlush below still relabels the sealed entry and runs MarkStopped. A late MD of this
 								// reply (any cut, any order) lies inside LastStopBody, so stoppedMachine does not send it again.
 								directBody := body
 								directChat := chat
-								directChatID := chatID
 								bs.MessageQueue.Dispatch(p.SessionID, "msg:stop-direct", func() error {
-									cb.SendEventNotification(bs, directChat, directChatID, p.SessionID, "Stop", p.Project, cwdForRoute, p.TmuxTarget, directBody, "", hookAgentName, hookTopicID)
+									cb.SendEventNotification(bs, directChat, p.SessionID, "Stop", p.Project, cwdForRoute, p.TmuxTarget, directBody, "", hookAgentName, hookTopicID, stopOwner)
 									return nil
 								})
 								logger.Info(fmt.Sprintf("Stop terminal: outcome=direct_send_sealed_mismatch session=%s", p.SessionID))
@@ -449,20 +442,17 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 									HookSessionLocks: &bs.HookSessionLocks,
 									SessionEvents:    bs.SessionEvents,
 									PendingMsgStore:  bs.PendingMsgStore,
-									ResolveChat: func(t string) (*tele.Chat, string, int) {
+									ResolveChat: func(t string) (int64, int) {
 										return cb.ResolveChat(bs, t)
 									},
 									FormatPaneID: notify.FormatPaneID,
 								}
 								helpers.SafeInjectText(p, target, text)
-								peerChat, _, peerTopicID := cb.ResolveChat(bs, target)
-								if peerChat != nil {
-									var sendOpts []interface{}
-									if peerTopicID > 0 {
-										sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: peerTopicID})
-									}
+								peerChat, peerTopicID := cb.ResolveChat(bs, target)
+								if peerChat != 0 {
+									sendOpts := helpers.SendOpts{TopicID: peerTopicID}
 									targetHeader := helpers.BuildAtHeader(hookAgentName, peer) + "\n---\n" + instr + "\n---\n"
-									helpers.SendPagedForward(bs.Bot, peerChat, targetHeader, cnt, bs.Pages, "", sendOpts...)
+									helpers.SendPagedForward(bs.Bot, peerChat, targetHeader, cnt, bs.Pages, "", sendOpts)
 								}
 							}(peerInfo.TmuxTarget, msg, instructions, content, peerName)
 						}
@@ -497,11 +487,11 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 					// The turn is over (no Stop follows): the held queue no longer holds past it.
 					bs.InjectQueue.ClearHeld(p.TmuxTarget)
 				}
-				if chat != nil {
+				if chat != 0 {
 					body := "⚠️ cc run error\n\n" + p.LastAssistantMessage
 					flushCompactPending(bs, p.SessionID)
 					bs.MessageQueue.DispatchAsync(p.SessionID, "msg:agent-error-notify", func() error {
-						cb.SendEventNotification(bs, chat, chatID, p.SessionID, "AgentError", p.Project, cwdForRoute, p.TmuxTarget, body, "", hookAgentName, hookTopicID)
+						cb.SendEventNotification(bs, chat, p.SessionID, "AgentError", p.Project, cwdForRoute, p.TmuxTarget, body, "", hookAgentName, hookTopicID)
 						return nil
 					})
 					// A weekly-window rate limit opens a popup and waits for a choice; the 5-hour window shows none and
@@ -517,14 +507,11 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 							time.Sleep(500 * time.Millisecond)
 							injector.SendKeys(t, "Enter")
 							logger.Info(fmt.Sprintf("Rate-limit auto-handled: sent 1 + Enter to %s", p.TmuxTarget))
-							var sendOpts []interface{}
-							if hookTopicID > 0 {
-								sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: hookTopicID})
-							}
+							sendOpts := helpers.SendOpts{TopicID: hookTopicID}
 							text := fmt.Sprintf("⚠️ Rate limit detected\n📟 %s\n\nAuto-selected \"Stop and wait\"", notify.FormatPaneID(p.TmuxTarget))
 							flushCompactPending(bs, p.SessionID)
 							bs.MessageQueue.DispatchAsync(p.SessionID, "msg:rate-limit", func() error {
-								helpers.RetrySend(bs.Bot, chat, text, sendOpts...)
+								helpers.RetrySend(bs.Bot, chat, text, sendOpts)
 								return nil
 							})
 						}()
@@ -553,26 +540,24 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 					// The run ended (interrupted or on an error) and no Stop follows: the held queue no longer holds past it.
 					bs.InjectQueue.ClearHeld(p.TmuxTarget)
 				}
-				if chat != nil {
+				if chat != 0 {
 					switch p.StopReason {
 					case "aborted":
 						// §I3: route the AgentInterrupted send onto the Message FIFO instead of inline on the Hook FIFO.
 						aiChat := chat
-						aiChatID := chatID
 						flushCompactPending(bs, p.SessionID)
 						bs.MessageQueue.DispatchAsync(p.SessionID, "msg:agent-interrupted-notify", func() error {
-							cb.SendEventNotification(bs, aiChat, aiChatID, p.SessionID, "AgentInterrupted", p.Project, cwdForRoute, p.TmuxTarget, "⏹ pi run interrupted", "", hookAgentName, hookTopicID)
+							cb.SendEventNotification(bs, aiChat, p.SessionID, "AgentInterrupted", p.Project, cwdForRoute, p.TmuxTarget, "⏹ pi run interrupted", "", hookAgentName, hookTopicID)
 							return nil
 						})
 					case "error":
 						errBody := "⚠️ pi run error\n\n" + p.ErrorMessage
 						// §I3: route the AgentError send onto the Message FIFO instead of inline on the Hook FIFO.
 						aeChat := chat
-						aeChatID := chatID
 						aeBody := errBody
 						flushCompactPending(bs, p.SessionID)
 						bs.MessageQueue.DispatchAsync(p.SessionID, "msg:agent-error-notify", func() error {
-							cb.SendEventNotification(bs, aeChat, aeChatID, p.SessionID, "AgentError", p.Project, cwdForRoute, p.TmuxTarget, aeBody, "", hookAgentName, hookTopicID)
+							cb.SendEventNotification(bs, aeChat, p.SessionID, "AgentError", p.Project, cwdForRoute, p.TmuxTarget, aeBody, "", hookAgentName, hookTopicID)
 							return nil
 						})
 					}
@@ -619,7 +604,7 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 				// Codex uses transcript-based Update; CC uses streaming boundary flush
 				var body string
 				if p.Backend == "codex" {
-					if chat != nil && p.ToolName != "AskUserQuestion" {
+					if chat != 0 && p.ToolName != "AskUserQuestion" {
 						body = cb.ProcessTranscriptUpdates(bs, p.SessionID, p.TranscriptPath)
 						if body != "" {
 							// §F #6: the codex PreToolUse Update is a blocking send reachable on the Hook FIFO —
@@ -630,10 +615,9 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 							// edited in first.
 							resetCompactAndScheduleDelete(bs, p.SessionID)
 							updChat := chat
-							updChatID := chatID
 							updBody := body
 							bs.MessageQueue.DispatchAsync(p.SessionID, "msg:codex-update", func() error {
-								cb.SendEventNotification(bs, updChat, updChatID, p.SessionID, "PreToolUse", p.Project, cwdForRoute, p.TmuxTarget, updBody, "", hookAgentName, hookTopicID)
+								cb.SendEventNotification(bs, updChat, p.SessionID, "PreToolUse", p.Project, cwdForRoute, p.TmuxTarget, updBody, "", hookAgentName, hookTopicID)
 								return nil
 							})
 							// Accumulate Update text for @ channel forwarding
@@ -768,15 +752,15 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 					// S7 shared PreToolUse point: a tool notification WILL be emitted (compact or standard),
 					// so record the tool-notify mark BEFORE the branch for the late-MD residual observability.
 					bs.Streams.SetLastToolNotify(p.SessionID, p.PromptID)
-					toolChat, toolChatID, toolTopicID := chat, chatID, hookTopicID
-					if chat != nil && helpers.IsRouteToolNotifyOff(bs.SessionState, p.TmuxTarget) {
-						toolChat, toolChatID, toolTopicID = helpers.GetPrivateChat()
+					toolChat, toolTopicID := chat, hookTopicID
+					if chat != 0 && helpers.IsRouteToolNotifyOff(bs.SessionState, p.TmuxTarget) {
+						toolChat, toolTopicID = helpers.GetPrivateChat()
 					}
-					if toolChat == nil {
+					if toolChat == 0 {
 						// Fix 13c: no target chat resolved (routing off / no configured chat). Log the skip.
 						logger.Debug(fmt.Sprintf("ToolUse: no target chat, skipping notification for tool=%s", p.ToolName))
 					} else if toolCfg.ToolNotifyCompact {
-						enqueueCompactTool(bs, p, toolChat, toolChatID, toolTopicID, cwdForRoute, hookAgentName, toolCfg)
+						enqueueCompactTool(bs, p, toolChat, toolTopicID, cwdForRoute, hookAgentName, toolCfg)
 					} else {
 						// Standard detailed mode
 						toolText := notify.BuildToolNotifyText(p.ToolName, p.ToolInput, cwdForRoute)
@@ -791,13 +775,17 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 								session := p.SessionID
 								toolName := p.ToolName
 								sendChat := toolChat
-								sendChatID := toolChatID
 								sendTopicID := toolTopicID
 								bs.MessageQueue.DispatchAsync(session, "msg:tool-send", func() error {
-									sent := cb.SendEventNotification(bs, sendChat, sendChatID, session, "ToolUse", p.Project, cwdForRoute, p.TmuxTarget, toolText, toolName, hookAgentName, sendTopicID)
-									if sent != nil && sent.ID > 0 {
-										entry.ChatID = helpers.MessageChatID(sent, sendChat)
-										bs.MsgIDMap.Set(internalID, sent.ID, session)
+									owner := telegram.Owner{Kind: "tool", SessionID: session, InternalID: internalID, ToolID: p.ToolUseID}
+									sent, err := cb.SendEventNotification(bs, sendChat, session, "ToolUse", p.Project, cwdForRoute, p.TmuxTarget, toolText, toolName, hookAgentName, sendTopicID, owner)
+									var unresolved *telegram.PendingError
+									if errors.As(err, &unresolved) {
+										bs.MsgIDMap.Await(internalID, unresolved.RandomID, session, owner.ToolID, func(rich bool) { entry.ChatID = sendChat; entry.Rich = rich })
+									}
+									if sent > 0 {
+										entry.ChatID = sendChat
+										bs.MsgIDMap.Set(internalID, sent, session)
 									}
 									return nil
 								})
@@ -881,15 +869,14 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 				// Unknown event — send notification if possible.
 				// §F #7: route the default/unknown-event notification onto the Message FIFO (DispatchAsync — the
 				// msg_id is not reused).
-				if chat != nil {
+				if chat != 0 {
 					body := cb.ProcessTranscriptUpdates(bs, p.SessionID, p.TranscriptPath)
 					defChat := chat
-					defChatID := chatID
 					defEvent := event
 					defBody := body
 					flushCompactPending(bs, p.SessionID)
 					bs.MessageQueue.DispatchAsync(p.SessionID, "msg:default-notify", func() error {
-						cb.SendEventNotification(bs, defChat, defChatID, p.SessionID, defEvent, p.Project, cwdForRoute, p.TmuxTarget, defBody, "", hookAgentName, hookTopicID)
+						cb.SendEventNotification(bs, defChat, p.SessionID, defEvent, p.Project, cwdForRoute, p.TmuxTarget, defBody, "", hookAgentName, hookTopicID)
 						return nil
 					})
 				}
@@ -900,13 +887,13 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 	})
 }
 
-func queueCompactionNotice(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, chat *tele.Chat, chatID, cwd, name string, topic int) {
-	if chat == nil || p.SessionID == "" || p.TmuxTarget == "" {
+func queueCompactionNotice(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, chat int64, cwd, name string, topic int) {
+	if chat == 0 || p.SessionID == "" || p.TmuxTarget == "" {
 		return
 	}
 	resetCompactAndScheduleDelete(bs, p.SessionID)
 	bs.MessageQueue.DispatchAsync(p.SessionID, "msg:compaction-notice", func() error {
-		cb.SendEventNotification(bs, chat, chatID, p.SessionID, notify.PostCompactEvent, p.Project, cwd, p.TmuxTarget, "Conversation compacted.", "", name, topic)
+		cb.SendEventNotification(bs, chat, p.SessionID, notify.PostCompactEvent, p.Project, cwd, p.TmuxTarget, "Conversation compacted.", "", name, topic)
 		return nil
 	})
 }
@@ -919,7 +906,7 @@ func readHookContextUsage(bs *types.BotState, p *helpers.HookPayload) (helpers.C
 	return helpers.ReadSessionContextUsage(p.SessionID, info)
 }
 
-func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat *tele.Chat, chatID string, topicID int, cwd, agentName string, cfg config.AppConfig) {
+func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat int64, topicID int, cwd, agentName string, cfg config.AppConfig) {
 	line := notify.BuildCompactToolDetails(p.ToolName, p.ToolInput, cwd, cfg.CompactToolMaxLen)
 	nd := notify.NotificationData{
 		Event: "CompactTool", Project: p.Project, CWD: cwd, TmuxTarget: p.TmuxTarget, AgentName: agentName,
@@ -935,8 +922,8 @@ func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat *tele.C
 			bs.CompactTools.Append(p.SessionID, combined, p.ToolName, line)
 			return
 		}
-		chat = &tele.Chat{ID: existing.ChatID}
-		chatID, topicID = chat.Recipient(), existing.TopicID
+		chat = existing.ChatID
+		topicID = existing.TopicID
 	}
 
 	view, err := helpers.BuildNotificationPages(nd, helpers.PageRich, cfg.RichMaxRunes)
@@ -949,7 +936,7 @@ func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat *tele.C
 	var group *stores.CompactToolEntry
 	if len(view.Chunks) == 1 {
 		group = &stores.CompactToolEntry{
-			InternalID: bs.MsgIDMap.Allocate(), ChatID: chat.ID, TopicID: topicID,
+			InternalID: bs.MsgIDMap.Allocate(), ChatID: chat, TopicID: topicID,
 			Lines: []string{line}, Rich: true, Data: nd, Tool: p.ToolName, LastEdit: time.Now(),
 		}
 		bs.CompactTools.Store(p.SessionID, group)
@@ -965,22 +952,34 @@ func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat *tele.C
 		if oldID != 0 {
 			bs.MsgIDMap.Delete(oldID)
 		}
-		sent, delivery, err := helpers.SendNotificationPage(bs.Bot, chat, view)
+		var opt helpers.RichSendOpts
+		var randomID int64
+		if group != nil {
+			opt.Owner = telegram.Owner{Kind: "compact", SessionID: p.SessionID, InternalID: group.InternalID, ToolID: p.ToolUseID}
+			opt.Prepared = func(id int64) error { randomID = id; return nil }
+		}
+		sent, delivery, err := helpers.SendNotificationPage(bs.Bot, chat, view, opt)
+		var unresolved *telegram.PendingError
+		if group != nil && errors.As(err, &unresolved) {
+			bs.MsgIDMap.Await(group.InternalID, unresolved.RandomID, p.SessionID, opt.Owner.ToolID, func(rich bool) { bs.CompactTools.MarkDelivered(group, group.InternalID, chat, rich) })
+			return nil
+		}
 		if err != nil {
 			logger.Error(fmt.Sprintf("compact tool send failed: %v", err))
 			return nil
 		}
-		if sent == nil || sent.ID == 0 {
+		if sent == 0 {
 			return nil
 		}
-		deliveredChatID := helpers.MessageChatID(sent, chat)
-		bs.Pages.Store(deliveredChatID, sent.ID, p.SessionID, view)
+		deliveredChatID := chat
+		bs.Pages.Store(deliveredChatID, sent, p.SessionID, view)
 		if group != nil {
 			bs.CompactTools.MarkDelivered(group, group.InternalID, deliveredChatID, view.Rich)
-			bs.MsgIDMap.Set(group.InternalID, sent.ID, p.SessionID)
+			bs.MsgIDMap.Set(group.InternalID, sent, p.SessionID)
+			_ = helpers.FinishPrepared(bs.Bot, randomID, sent)
 		}
 		logger.Debug(fmt.Sprintf("compact tool %s: session=%s msg_id=%d tool=%s chat=%s fmt=%s\n<<<BODY\n%s\nBODY>>>",
-			action, p.SessionID, sent.ID, p.ToolName, chatID, notificationFormat(view.Rich), delivery.HTML))
+			action, p.SessionID, sent, p.ToolName, strconv.FormatInt(chat, 10), notificationFormat(view.Rich), delivery.HTML))
 		return nil
 	})
 }
@@ -1029,6 +1028,9 @@ func flushCompactPending(bs *types.BotState, session string) {
 func EditCompact(bs *types.BotState, session string, e stores.CompactEdit, mustLand bool) {
 	tgMsgID, ok := bs.MsgIDMap.Get(e.InternalID)
 	if !ok {
+		if bs.MsgIDMap.DeferEdit(e.InternalID, session, func(int) { EditCompact(bs, session, e, mustLand) }) {
+			return
+		}
 		logger.Info(fmt.Sprintf("compact tool edit skipped: no mapping session=%s internal_id=%d tool=%s", session, e.InternalID, e.Tool))
 		return
 	}
@@ -1054,7 +1056,7 @@ func EditCompact(bs *types.BotState, session string, e stores.CompactEdit, mustL
 	}
 	view.TopicID = e.TopicID
 	helpers.KeepNotificationPagePosition(view, previous)
-	editMsg := &tele.Message{ID: tgMsgID, Chat: &tele.Chat{ID: chatID}}
+	editMsg := telegram.MessageAt(chatID, tgMsgID)
 	delivery, err := helpers.EditNotificationPage(bs.Bot, editMsg, view, !mustLand)
 	if wait, flooded := helpers.FloodWait(err); flooded {
 		if bs.CompactTools.Retry(session, e.InternalID, time.Now().Add(wait)) {
@@ -1138,8 +1140,8 @@ func handleMessageDisplay(bs *types.BotState, cb Callbacks, p *helpers.HookPaylo
 			if p.TmuxTarget != "" && bs.SessionState.FindInfoByTarget(p.TmuxTarget) == nil {
 				bs.SessionState.Add(p.SessionID, p.TmuxTarget, p.CWD, p.TranscriptPath)
 			}
-			chat, _, topicID := cb.ResolveChat(bs, p.TmuxTarget)
-			if chat == nil {
+			chat, topicID := cb.ResolveChat(bs, p.TmuxTarget)
+			if chat == 0 {
 				bs.Streams.DropStopped(p.SessionID, p.MessageID)
 				return
 			}
@@ -1156,7 +1158,7 @@ func handleMessageDisplay(bs *types.BotState, cb Callbacks, p *helpers.HookPaylo
 			}
 			_, complete := bs.Streams.ArmStopped(p.SessionID, p.MessageID, stores.StreamMeta{
 				MessageID: p.MessageID, TurnID: p.TurnID, PromptID: p.PromptID, TmuxTarget: p.TmuxTarget,
-				Project: p.Project, CWD: cwd, AgentName: agentName, Backend: backend, ChatID: chat.ID, TopicID: topicID,
+				Project: p.Project, CWD: cwd, AgentName: agentName, Backend: backend, ChatID: chat, TopicID: topicID,
 			})
 			logger.Info(fmt.Sprintf("post-stop late MD accepted (stream): session=%s message_id=%s turn_id=%s index=%d",
 				p.SessionID, p.MessageID, p.TurnID, p.Index))
@@ -1188,8 +1190,8 @@ func handleMessageDisplay(bs *types.BotState, cb Callbacks, p *helpers.HookPaylo
 	if p.TmuxTarget != "" && bs.SessionState.FindInfoByTarget(p.TmuxTarget) == nil {
 		bs.SessionState.Add(p.SessionID, p.TmuxTarget, p.CWD, p.TranscriptPath)
 	}
-	chat, _, topicID := cb.ResolveChat(bs, p.TmuxTarget)
-	if chat == nil {
+	chat, topicID := cb.ResolveChat(bs, p.TmuxTarget)
+	if chat == 0 {
 		return
 	}
 	info := bs.SessionState.FindInfoByTarget(p.TmuxTarget)
@@ -1216,7 +1218,7 @@ func handleMessageDisplay(bs *types.BotState, cb Callbacks, p *helpers.HookPaylo
 		CWD:        cwd,
 		AgentName:  agentName,
 		Backend:    backend,
-		ChatID:     chat.ID,
+		ChatID:     chat,
 		TopicID:    topicID,
 	}, p.Index, p.Delta, p.Final)
 	logDelta()
@@ -1240,18 +1242,20 @@ func insertBeforeLastDetails(body, text string) string {
 func enqueueToolResultEdit(bs *types.BotState, sessionID, project, cwd, tmuxTarget, toolName, agentName, backend, toolUseID string, entry *stores.ToolUseMsgEntry, toolResponse json.RawMessage, inline bool) {
 	internalID := entry.InternalID
 	bs.MessageQueue.DispatchAsync(sessionID, "msg:tool-result", func() error {
-		tgMsgID, ok := bs.MsgIDMap.Get(internalID)
-		if !ok {
+		edit := func(tgMsgID int) {
+			rl := applyToolResultEditAt(bs, sessionID, project, cwd, tmuxTarget, toolName, agentName, backend, tgMsgID, entry, toolResponse)
+			if rl >= 0 && inline {
+				logger.Info(fmt.Sprintf("PostToolUse: updated msg_id=%d tool=%s tool_use_id=%s result_len=%d (inline: PostToolUse beat PreToolUse under async)", tgMsgID, toolName, toolUseID, rl))
+			} else if rl >= 0 {
+				logger.Info(fmt.Sprintf("PostToolUse: updated msg_id=%d tool=%s tool_use_id=%s result_len=%d", tgMsgID, toolName, toolUseID, rl))
+			}
+			bs.MsgIDMap.Delete(internalID)
+		}
+		if msgID, ok := bs.MsgIDMap.Get(internalID); ok {
+			edit(msgID)
+		} else if !bs.MsgIDMap.DeferEdit(internalID, sessionID, edit) {
 			logger.Info(fmt.Sprintf("PostToolUse: tool-result skipped, no mapping session=%s internal_id=%d tool=%s tool_use_id=%s", sessionID, internalID, toolName, toolUseID))
-			return nil
 		}
-		rl := applyToolResultEditAt(bs, sessionID, project, cwd, tmuxTarget, toolName, agentName, backend, tgMsgID, entry, toolResponse)
-		if rl >= 0 && inline {
-			logger.Info(fmt.Sprintf("PostToolUse: updated msg_id=%d tool=%s tool_use_id=%s result_len=%d (inline: PostToolUse beat PreToolUse under async)", tgMsgID, toolName, toolUseID, rl))
-		} else if rl >= 0 {
-			logger.Info(fmt.Sprintf("PostToolUse: updated msg_id=%d tool=%s tool_use_id=%s result_len=%d", tgMsgID, toolName, toolUseID, rl))
-		}
-		bs.MsgIDMap.Delete(internalID)
 		return nil
 	})
 }
@@ -1297,7 +1301,7 @@ func applyToolResultEditAt(bs *types.BotState, sessionID, project, cwd, tmuxTarg
 	if err == nil {
 		view.TopicID = entry.TopicID
 		helpers.KeepNotificationPagePosition(view, previous)
-		editMsg := &tele.Message{ID: tgMsgID, Chat: &tele.Chat{ID: entry.ChatID}}
+		editMsg := telegram.MessageAt(entry.ChatID, tgMsgID)
 		_, err = helpers.EditNotificationPage(bs.Bot, editMsg, view, false)
 	}
 	if err != nil {

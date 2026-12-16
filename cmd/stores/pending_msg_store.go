@@ -9,6 +9,7 @@ import (
 
 // SendResult holds the outcome of a TG send operation.
 type SendResult struct {
+	RandomID      int64
 	MsgID         int
 	ChatID        int64
 	TopicID       int
@@ -137,4 +138,10 @@ func (s *PendingMsgStore) Sweep(ttl time.Duration) {
 			delete(s.closed, u)
 		}
 	}
+}
+
+func (s *PendingMsgStore) HasDeferred(uuid string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deferred[uuid] != nil
 }

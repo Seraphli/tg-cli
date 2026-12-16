@@ -16,7 +16,8 @@ import (
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 // ErrInjectNotConfirmed is returned when inject confirmation fails (CapturePane miss + channel timeout).
@@ -26,7 +27,7 @@ var ErrInjectNotConfirmed = fmt.Errorf("inject not confirmed")
 // Uses the snapshot of the resolved action card.
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
 func DoRespondAsk(
-	bot *tele.Bot,
+	bot *telegram.Client,
 	pendingWait *stores.PendingWaitStore,
 	reactionTracker *stores.ReactionTrackerStore,
 	pendingMsgStore *stores.PendingMsgStore,
@@ -42,7 +43,7 @@ func DoRespondAsk(
 	}
 	ccOutput := BuildAskCCOutput(waitEntry.Payload, answers)
 	// Pre-build frozen markup before CAS using snap.Questions
-	var frozenMarkup *tele.ReplyMarkup
+	var frozenMarkup *tg.ReplyInlineMarkup
 	if len(snap.Questions) > 0 {
 		frozenMarkup = BuildFrozenMarkup(snap.Questions, frozenLabel, snap.MsgText)
 		reactionTracker.RecordPending(bot, snap.TmuxTarget, snap.ChatID, msgID)
@@ -57,9 +58,9 @@ func DoRespondAsk(
 	if frozenMarkup != nil && pendingMsgStore != nil {
 		capturedMarkup := frozenMarkup
 		capturedLabel := frozenLabel
-		pendingMsgStore.EditOrDefer(uuid, func(eID int, chatID int64, _ string, _ int) {
-			editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: chatID}}
-			_, err := RetryEdit(bot, editMsg, capturedMarkup)
+		pendingMsgStore.EditOrDefer(uuid, func(eID int, chatID int64, body string, _ int) {
+			editMsg := telegram.MessageAt(chatID, eID)
+			err := RetryFreezeEdit(bot, editMsg, "", capturedMarkup)
 			if err != nil {
 				logger.Error(fmt.Sprintf("DoRespondAsk: EDIT failed msg_id=%d label=%s err=%v", eID, capturedLabel, err))
 			} else {
@@ -68,8 +69,8 @@ func DoRespondAsk(
 		})
 	} else if frozenMarkup != nil {
 		// Fallback: direct edit using snap coordinates
-		editMsg := &tele.Message{ID: snap.MsgID, Chat: &tele.Chat{ID: snap.ChatID}}
-		RetryEdit(bot, editMsg, frozenMarkup)
+		editMsg := telegram.MessageAt(snap.ChatID, snap.MsgID)
+		RetryFreezeEdit(bot, editMsg, "", frozenMarkup)
 	}
 	logger.Info(fmt.Sprintf("AskUserQuestion responded: msg_id=%d uuid=%s answers=%v", msgID, uuid, answers))
 	return nil
@@ -79,14 +80,14 @@ func DoRespondAsk(
 // Uses the snapshot of the resolved action card.
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
 func DoCancelAsk(
-	bot *tele.Bot,
+	bot *telegram.Client,
 	pendingWait *stores.PendingWaitStore,
 	pendingMsgStore *stores.PendingMsgStore,
 	snap stores.EntrySnapshot,
 ) string {
 	uuid, msgID := snap.UUID, snap.MsgID
 	// Pre-build frozen markup before CAS using snap.Questions
-	var frozenMarkup *tele.ReplyMarkup
+	var frozenMarkup *tg.ReplyInlineMarkup
 	if len(snap.Questions) > 0 {
 		frozenMarkup = BuildFrozenMarkup(snap.Questions, "❌ Cancelled", snap.MsgText)
 		if snap.TmuxTarget != "" {
@@ -101,9 +102,9 @@ func DoCancelAsk(
 	if won && frozenMarkup != nil {
 		if pendingMsgStore != nil {
 			capturedMarkup := frozenMarkup
-			pendingMsgStore.EditOrDefer(uuid, func(eID int, eChatID int64, _ string, _ int) {
-				editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-				_, err := RetryEdit(bot, editMsg, capturedMarkup)
+			pendingMsgStore.EditOrDefer(uuid, func(eID int, eChatID int64, body string, _ int) {
+				editMsg := telegram.MessageAt(eChatID, eID)
+				err := RetryFreezeEdit(bot, editMsg, "", capturedMarkup)
 				if err != nil {
 					logger.Error(fmt.Sprintf("DoCancelAsk: EDIT failed msg_id=%d err=%v", eID, err))
 				} else {
@@ -111,8 +112,8 @@ func DoCancelAsk(
 				}
 			})
 		} else {
-			editMsg := &tele.Message{ID: snap.MsgID, Chat: &tele.Chat{ID: snap.ChatID}}
-			RetryEdit(bot, editMsg, frozenMarkup)
+			editMsg := telegram.MessageAt(snap.ChatID, snap.MsgID)
+			RetryFreezeEdit(bot, editMsg, "", frozenMarkup)
 		}
 	}
 	logger.Info(fmt.Sprintf("AskUserQuestion cancelled: msg_id=%d uuid=%s", msgID, uuid))
@@ -123,7 +124,7 @@ func DoCancelAsk(
 // Uses the snapshot of the resolved action card.
 // EditFunc uses PendingMsgStore-provided msgID and chatID parameters.
 func DoChatAsk(
-	bot *tele.Bot,
+	bot *telegram.Client,
 	pendingWait *stores.PendingWaitStore,
 	reactionTracker *stores.ReactionTrackerStore,
 	pendingMsgStore *stores.PendingMsgStore,
@@ -138,7 +139,7 @@ func DoChatAsk(
 	answers := map[string]string{"__chat": "true"}
 	ccOutput := BuildAskCCOutput(waitEntry.Payload, answers)
 	// Pre-build frozen markup before CAS using snap.Questions
-	var frozenMarkup *tele.ReplyMarkup
+	var frozenMarkup *tg.ReplyInlineMarkup
 	if len(snap.Questions) > 0 {
 		frozenMarkup = BuildFrozenMarkup(snap.Questions, "💬 Chat mode selected", snap.MsgText)
 		reactionTracker.RecordPending(bot, snap.TmuxTarget, snap.ChatID, msgID)
@@ -152,9 +153,9 @@ func DoChatAsk(
 	}
 	if frozenMarkup != nil && pendingMsgStore != nil {
 		capturedMarkup := frozenMarkup
-		pendingMsgStore.EditOrDefer(uuid, func(eID int, chatID int64, _ string, _ int) {
-			editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: chatID}}
-			_, err := RetryEdit(bot, editMsg, capturedMarkup)
+		pendingMsgStore.EditOrDefer(uuid, func(eID int, chatID int64, body string, _ int) {
+			editMsg := telegram.MessageAt(chatID, eID)
+			err := RetryFreezeEdit(bot, editMsg, "", capturedMarkup)
 			if err != nil {
 				logger.Error(fmt.Sprintf("DoChatAsk: EDIT failed msg_id=%d err=%v", eID, err))
 			} else {
@@ -163,8 +164,8 @@ func DoChatAsk(
 		})
 	} else if frozenMarkup != nil {
 		// Fallback: direct edit using snap coordinates
-		editMsg := &tele.Message{ID: snap.MsgID, Chat: &tele.Chat{ID: snap.ChatID}}
-		RetryEdit(bot, editMsg, frozenMarkup)
+		editMsg := telegram.MessageAt(snap.ChatID, snap.MsgID)
+		RetryFreezeEdit(bot, editMsg, "", frozenMarkup)
 	}
 	logger.Info(fmt.Sprintf("AskUserQuestion chat mode: msg_id=%d uuid=%s", msgID, uuid))
 	return nil
@@ -185,7 +186,7 @@ func CheckSessionAlive(tmuxTarget string, cleanDead func(string)) bool {
 
 // SafeInjectTextParams holds all parameters for SafeInjectText to avoid a large arg list.
 type SafeInjectTextParams struct {
-	Bot              *tele.Bot
+	Bot              *telegram.Client
 	PendingWait      *stores.PendingWaitStore
 	InjectQueue      *stores.InjectQueueStore
 	InjectConfirm    *stores.InjectConfirmStore
@@ -196,7 +197,7 @@ type SafeInjectTextParams struct {
 	HookSessionLocks *sync.Map
 	SessionEvents    *stores.SessionEventStore
 	PendingMsgStore  *stores.PendingMsgStore // Deferred EDIT after AskQ answer
-	ResolveChat      func(string) (*tele.Chat, string, int)
+	ResolveChat      func(string) (int64, int)
 	FormatPaneID     func(string) string
 	Force            bool   // Skip busy check — used by flushInjectQueue
 	AltSnippet       string // Alternative snippet for CapturePane (e.g. "[Image" for image inject)
@@ -359,16 +360,16 @@ func piCaptureConfirms(pane, snippet, altSnippet string) bool {
 }
 
 // NotifyQueued updates the preview of the target's current queue in the requested topic.
-func NotifyQueued(bot *tele.Bot, iq *stores.InjectQueueStore, chat *tele.Chat, topicID int, tmuxTarget, pane string) {
+func NotifyQueued(bot *telegram.Client, iq *stores.InjectQueueStore, chat int64, topicID int, tmuxTarget, pane string) {
 	notifyQueued(bot, iq, chat, topicID, tmuxTarget, pane, "")
 }
 
-func notifyQueued(bot *tele.Bot, iq *stores.InjectQueueStore, chat *tele.Chat, topicID int, tmuxTarget, pane, status string) {
+func notifyQueued(bot *telegram.Client, iq *stores.InjectQueueStore, chat int64, topicID int, tmuxTarget, pane, status string) {
 	texts, injectID, notice := iq.Preview(tmuxTarget)
 	if len(texts) == 0 {
 		return
 	}
-	sameTopic := notice.MsgID != 0 && notice.ChatID == chat.ID && notice.TopicID == topicID
+	sameTopic := notice.MsgID != 0 && notice.ChatID == chat && notice.TopicID == topicID
 	head := fmt.Sprintf("⏳ Queued [%s] (%d)\n📟 %s%s", injectID, len(texts), markdown.EscapeHTML(pane), status)
 	source := []rune(strings.Join(texts, "\n"))
 	legacy, err := fitQueuePreview(head, source, len(texts), CheckLegacyPageHTML)
@@ -385,17 +386,17 @@ func notifyQueued(bot *tele.Bot, iq *stores.InjectQueueStore, chat *tele.Chat, t
 		})
 		useLegacy = err != nil
 	}
-	var sent *tele.Message
+	var sent int
 	var delivery RichDelivery
 	if sameTopic {
-		msg := &tele.Message{ID: notice.MsgID, Chat: chat}
+		msg := telegram.MessageAt(chat, notice.MsgID)
 		if useLegacy {
-			sent, err = RetryEdit(bot, msg, legacy, tele.ModeHTML)
+			err = RetryEdit(bot, msg, legacy, SendOpts{HTML: true})
 		} else {
-			sent, err = RetryEditRich(bot, msg, rich, RichSendOpts{LegacyHTML: legacy, Delivery: &delivery})
+			err = RetryEditRich(bot, msg, rich, RichSendOpts{LegacyHTML: legacy, Delivery: &delivery})
 		}
 	} else if useLegacy {
-		sent, err = RetrySend(bot, chat, legacy, &tele.SendOptions{ThreadID: topicID, ParseMode: tele.ModeHTML})
+		sent, err = RetrySend(bot, chat, legacy, SendOpts{TopicID: topicID, HTML: true})
 	} else {
 		sent, err = RetrySendRich(bot, chat, rich, RichSendOpts{TopicID: topicID, LegacyHTML: legacy, Delivery: &delivery})
 	}
@@ -403,18 +404,16 @@ func notifyQueued(bot *tele.Bot, iq *stores.InjectQueueStore, chat *tele.Chat, t
 		logger.Error(fmt.Sprintf("notifyQueued: [%s] preview failed: %v", injectID, err))
 		return
 	}
-	if useLegacy && sent != nil {
+	if useLegacy {
 		delivery = RichDelivery{Legacy: true, HTML: legacy}
 	}
 	if sameTopic && delivery.HTML != "" {
 		notice.Legacy = delivery.Legacy
 		iq.SetNotifyMsg(tmuxTarget, injectID, notice)
-	} else if !sameTopic && sent != nil && sent.ID > 0 {
-		if sent.ThreadID > 0 {
-			topicID = sent.ThreadID
-		}
+	} else if !sameTopic && sent > 0 {
+
 		iq.SetNotifyMsg(tmuxTarget, injectID, stores.InjectQueueNotice{
-			ChatID: MessageChatID(sent, chat), TopicID: topicID, MsgID: sent.ID, Legacy: delivery.Legacy,
+			ChatID: chat, TopicID: topicID, MsgID: sent, Legacy: delivery.Legacy,
 		})
 	}
 }
@@ -604,17 +603,11 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 		}
 	}
 	if (agy && !hasPermission && (agyState != AGYEmpty || agyCompact && hasAskQ)) || (!agy && !p.Force && IsSessionRunning(p.HookRunning, tmuxTarget) && !hasPending) {
-		chat, chatIDStr, topicID := p.ResolveChat(tmuxTarget)
-		chatIDInt := int64(0)
-		for _, c := range chatIDStr {
-			if c >= '0' && c <= '9' {
-				chatIDInt = chatIDInt*10 + int64(c-'0')
-			}
-		}
+		chat, topicID := p.ResolveChat(tmuxTarget)
 		if len(p.RequeueItems) > 0 {
 			p.InjectQueue.ReEnqueue(tmuxTarget, p.RequeueItems)
 		} else {
-			p.InjectQueue.Enqueue(tmuxTarget, p.queueItem(text, chatIDInt, topicID))
+			p.InjectQueue.Enqueue(tmuxTarget, p.queueItem(text, chat, topicID))
 		}
 		count := p.InjectQueue.ItemCount(tmuxTarget)
 		backendLabel := "CC"
@@ -622,7 +615,7 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 			backendLabel = "Antigravity"
 		}
 		logger.Info(fmt.Sprintf("safeInjectText: %s busy, queued for target=%s count=%d text=%s", backendLabel, tmuxTarget, count, strings.ReplaceAll(text, "\n", "\\n")))
-		if chat != nil {
+		if chat != 0 {
 			NotifyQueued(p.Bot, p.InjectQueue, chat, topicID, tmuxTarget, p.FormatPaneID(tmuxTarget))
 		}
 		if sessionMu != nil {
@@ -662,16 +655,16 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 				// EditOrDefer EDIT with pre-built frozen markup using snap.Questions.
 				// Runs inline (SessionEvents is nil inside safe-inject phase) because we set p.SessionEvents=nil above.
 				if p.PendingMsgStore != nil {
-					var frozenMarkup *tele.ReplyMarkup
+					var frozenMarkup *tg.ReplyInlineMarkup
 					if len(pwSnap.Questions) > 0 {
 						frozenMarkup = BuildFrozenMarkup(pwSnap.Questions, "✅ Custom reply", pwSnap.MsgText)
 					}
 					if frozenMarkup != nil {
 						capturedMarkup := frozenMarkup
 						capturedUUID := pwSnap.UUID
-						p.PendingMsgStore.EditOrDefer(capturedUUID, func(msgID int, chatID int64, _ string, _ int) {
-							editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-							_, err := RetryEdit(p.Bot, editMsg, capturedMarkup)
+						p.PendingMsgStore.EditOrDefer(capturedUUID, func(msgID int, chatID int64, body string, _ int) {
+							editMsg := telegram.MessageAt(chatID, msgID)
+							err := RetryFreezeEdit(p.Bot, editMsg, "", capturedMarkup)
 							if err != nil {
 								logger.Error(fmt.Sprintf("safeInjectText: AskQ EDIT failed msg_id=%d err=%v", msgID, err))
 							} else {
@@ -682,8 +675,8 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 				} else {
 					// Fallback: direct edit using snap coordinates
 					if len(pwSnap.Questions) > 0 {
-						editMsg := &tele.Message{ID: pwSnap.MsgID, Chat: &tele.Chat{ID: pwSnap.ChatID}}
-						RetryEdit(p.Bot, editMsg, BuildFrozenMarkup(pwSnap.Questions, "✅ Custom reply", pwSnap.MsgText))
+						editMsg := telegram.MessageAt(pwSnap.ChatID, pwSnap.MsgID)
+						RetryFreezeEdit(p.Bot, editMsg, "", BuildFrozenMarkup(pwSnap.Questions, "✅ Custom reply", pwSnap.MsgText))
 					}
 				}
 				logger.Info(fmt.Sprintf("safeInjectText: answered AskUserQuestion uuid=%s text=%s", pwSnap.UUID, text))
@@ -695,21 +688,15 @@ func safeInjectPhase1(p SafeInjectTextParams, tmuxTarget string, text string, su
 	}
 	// PermissionRequest pending — pwSnap exists but ToolName is not AskUserQuestion
 	if hasPermission {
-		chat, chatIDStr, topicID := p.ResolveChat(tmuxTarget)
-		chatIDInt := int64(0)
-		for _, c := range chatIDStr {
-			if c >= '0' && c <= '9' {
-				chatIDInt = chatIDInt*10 + int64(c-'0')
-			}
-		}
+		chat, topicID := p.ResolveChat(tmuxTarget)
 		if len(p.RequeueItems) > 0 {
 			p.InjectQueue.ReEnqueue(tmuxTarget, p.RequeueItems)
 		} else {
-			p.InjectQueue.Enqueue(tmuxTarget, p.queueItem(text, chatIDInt, topicID))
+			p.InjectQueue.Enqueue(tmuxTarget, p.queueItem(text, chat, topicID))
 		}
 		count := p.InjectQueue.ItemCount(tmuxTarget)
 		logger.Info(fmt.Sprintf("safeInjectText: PermissionRequest pending, queued for target=%s count=%d text=%s", tmuxTarget, count, text))
-		if chat != nil {
+		if chat != 0 {
 			notifyQueued(p.Bot, p.InjectQueue, chat, topicID, tmuxTarget, p.FormatPaneID(tmuxTarget), "\n🔒 PermissionRequest pending")
 		}
 		if sessionMu != nil {
@@ -1017,7 +1004,7 @@ func safeInjectPhase2(p SafeInjectTextParams, tmuxTarget string, res injectResul
 // cleanupAskState cleans up bot memory state and freezes TG buttons.
 // Uses GetSnapshot(uuid) to look up entry data.
 func cleanupAskState(
-	bot *tele.Bot,
+	bot *telegram.Client,
 	pendingWait *stores.PendingWaitStore,
 	msgID int,
 	uuid string,
@@ -1029,8 +1016,8 @@ func cleanupAskState(
 		return
 	}
 	if !snap.Resolved && len(snap.Questions) > 0 {
-		editMsg := &tele.Message{ID: snap.MsgID, Chat: &tele.Chat{ID: snap.ChatID}}
-		RetryEdit(bot, editMsg, BuildFrozenMarkup(snap.Questions, "❌ Cancelled", snap.MsgText))
+		editMsg := telegram.MessageAt(snap.ChatID, snap.MsgID)
+		RetryFreezeEdit(bot, editMsg, "", BuildFrozenMarkup(snap.Questions, "❌ Cancelled", snap.MsgText))
 	}
 	logger.Info(fmt.Sprintf("Stale pending cleanup: msg_id=%d uuid=%s reason=%s", msgID, uuid, reason))
 }

@@ -107,7 +107,7 @@ func TestSessionSendNotificationFallback(t *testing.T) {
 			target, keys := startSessionSendRecorder(t)
 			tg := tgfake.New(t)
 			tg.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-				return tgfake.Reply{Err: "Bad Request: chat does not support rich messages"}
+				return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 			})
 			bs := &types.BotState{
 				Bot: tg.Bot(t), SessionState: stores.NewSessionStateStore(t.TempDir()),
@@ -144,7 +144,7 @@ func TestSessionSendNotificationFallback(t *testing.T) {
 				t.Fatalf("initial requests = %v, want a rich attempt and an HTML fallback", tg.Methods())
 			}
 			first, _ := calls[1].Params["text"].(string)
-			if calls[1].Params["parse_mode"] != "HTML" || helpers.CheckLegacyPageHTML(first) != nil ||
+			if calls[1].Params["rich_message"] != nil || helpers.CheckLegacyPageHTML(first) != nil ||
 				!strings.Contains(first, "submit failed (likely not executed)") {
 				t.Fatal("initial fallback lost its bounded HTML or the delivered status")
 			}
@@ -153,7 +153,7 @@ func TestSessionSendNotificationFallback(t *testing.T) {
 				rich, _ := calls[0].Params["rich_message"].(map[string]interface{})
 				want := "💬 CLI Send from " + strings.Repeat("&lt;&amp;&gt;🙂", 32) +
 					"...: message too large to render ⚠️ submit failed (likely not executed)"
-				if first != want || rich["html"] != want || ok || calls[1].Params["reply_markup"] != nil {
+				if !tgfake.MatchesHTML(calls[1].Params, want) || rich["html"] != want || ok || calls[1].Params["reply_markup"] != nil {
 					t.Fatal("oversized sender fallback lost the escaped display name, status, or single-page format")
 				}
 				return
@@ -161,7 +161,7 @@ func TestSessionSendNotificationFallback(t *testing.T) {
 
 			if !ok || entry.Rich || entry.CurrentPage != 1 || entry.DeliveryStatus != "submit_failed" ||
 				len(entry.LegacyChunks) < 2 || len(entry.LegacyChunks) != len(entry.Chunks) ||
-				!strings.HasSuffix(first, entry.LegacyChunks[0]) || !strings.Contains(first, "first ") ||
+				!strings.HasSuffix(first, tgfake.Plain(entry.LegacyChunks[0])) || !strings.Contains(first, "first ") ||
 				calls[1].Params["reply_markup"] == nil {
 				t.Fatal("initial fallback did not retain page 1, its markup, status, and paired bodies")
 			}
@@ -180,7 +180,7 @@ func TestSessionSendNotificationFallback(t *testing.T) {
 					Event: "SessionSend", SendFrom: tc.from, TmuxTarget: target, ContextUsedPct: -1,
 					DeliveryStatus: "submit_failed", Page: page, TotalPages: len(entry.Chunks), Body: entry.LegacyChunks[page-1],
 				})
-				if p["parse_mode"] != "HTML" || p["text"] != want || p["reply_markup"] == nil {
+				if !tgfake.MatchesHTML(p, want) || p["reply_markup"] == nil {
 					t.Fatalf("page %d lost its same-index fallback text, status, or keyboard", page)
 				}
 				if page == 1 && (p["text"] != first || !reflect.DeepEqual(p["reply_markup"], calls[1].Params["reply_markup"])) {

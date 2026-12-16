@@ -12,7 +12,6 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	tele "gopkg.in/telebot.v3"
 )
 
 var readNativeAGYContext = func(tmuxTarget, sessionID string, anchorStep int) (helpers.ContextUsage, error) {
@@ -29,7 +28,7 @@ var readNativeAGYContext = func(tmuxTarget, sessionID string, anchorStep int) (h
 
 // handleAGYEvent runs on the Hook FIFO. Only events shared with the tool
 // notification path fall through after consuming any visible transcript text.
-func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, event string, chat *tele.Chat, chatID, cwd, name string, topic int) bool {
+func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, event string, chat int64, cwd, name string, topic int) bool {
 	if event == "SessionStart" {
 		return false
 	}
@@ -72,7 +71,7 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 		}
 	}
 	send := func(kind, text string, refreshContext bool) {
-		notify := chat != nil && text != ""
+		notify := chat != 0 && text != ""
 		if !notify && !refreshContext {
 			return
 		}
@@ -84,7 +83,7 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 				refreshAGYContext(p.SessionID, p.TmuxTarget, p.TranscriptPath, anchor, p.AGYAutoCompactOverride)
 			}
 			if notify {
-				cb.SendEventNotification(bs, chat, chatID, p.SessionID, kind, p.Project, cwd, p.TmuxTarget, text, "", name, topic)
+				cb.SendEventNotification(bs, chat, p.SessionID, kind, p.Project, cwd, p.TmuxTarget, text, "", name, topic)
 			}
 			return nil
 		})
@@ -174,7 +173,7 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 			slices.ContainsFunc(records, func(record helpers.AGYRecord) bool {
 				return record.Step > anchor.Step && record.Source == "SYSTEM" && record.Kind == "CHECKPOINT" && record.Status == "DONE"
 			}) {
-			queueCompactionNotice(bs, cb, p, chat, chatID, cwd, name, topic)
+			queueCompactionNotice(bs, cb, p, chat, cwd, name, topic)
 		} else {
 			refreshContext := !compactAnchor && p.StopReason != "USER_CANCELED" && progress.LastText > anchor.Step
 			send("Stop", body, refreshContext)

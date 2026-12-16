@@ -37,7 +37,7 @@ func TestTypingTick_FollowsStoredState(t *testing.T) {
 	for deadline := time.Now().Add(2 * time.Second); s.Count("sendChatAction") < 2 && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 	}
-	time.Sleep(100 * time.Millisecond)
+	bs.Bot.WaitSends()
 	chats := map[string]bool{}
 	for _, c := range s.Calls() {
 		if c.Method == "sendChatAction" {

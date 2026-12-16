@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"github.com/gotd/td/tg"
 	"strings"
 	"testing"
 
@@ -20,9 +21,9 @@ func TestRebuildAskMarkupKeepsCancel(t *testing.T) {
 	markup := RebuildAskMarkup([]stores.QuestionMeta{q}, "")
 	hasCancel := false
 	hasCheck := false
-	for _, row := range markup.InlineKeyboard {
-		for _, b := range row {
-			if b.Data == "AskUserQuestion|cancel" || b.Text == "❌ Cancel" {
+	for _, row := range markup.Rows {
+		for _, b := range row.Buttons {
+			if string(b.Type.(*tg.InlineButtonTypeCallback).Data) == "\ftool|AskUserQuestion|cancel" && b.Text == "❌ Cancel" {
 				hasCancel = true
 			}
 			if strings.HasPrefix(b.Text, "✅ ") {

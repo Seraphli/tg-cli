@@ -10,7 +10,6 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 func TestAskActionCardCallbacks(t *testing.T) {
@@ -32,7 +31,7 @@ func TestAskActionCardCallbacks(t *testing.T) {
 			RegisterCallbackHandlers(bs)
 			const uuid, question, chatID, topicID, msgID = "ask", "Which options?", -101, 18, 24
 			const descriptionID = msgID - 1
-			chat := &tele.Chat{ID: chatID}
+			chat := int64(chatID)
 			longLabel := strings.Repeat("完整标签<&>", 50) + "option tail"
 			choices := notify.BuildQuestionChoicesText(notify.QuestionData{Questions: []notify.QuestionEntry{
 				{Header: "Choice", Question: question},
@@ -46,24 +45,24 @@ func TestAskActionCardCallbacks(t *testing.T) {
 			})
 			bs.PendingMsgStore.SetAndDrain(uuid, msgID, chatID, choices, topicID)
 			server.On("editMessageReplyMarkup", func(map[string]interface{}) tgfake.Reply {
-				return tgfake.Reply{Result: map[string]int{"message_id": msgID}}
+				return tgfake.Sent(int(msgID))
 			})
-			press(bs.Bot, chat, descriptionID, topicID, "tool", "AskUserQuestion|"+tc.action)
-			press(bs.Bot, &tele.Chat{ID: chatID + 1}, msgID, topicID, "tool", "AskUserQuestion|"+tc.action)
-			press(bs.Bot, chat, msgID, topicID+1, "tool", "AskUserQuestion|"+tc.action)
+			press(bs, chat, descriptionID, topicID, "tool", "AskUserQuestion|"+tc.action)
+			press(bs, int64(chatID+1), msgID, topicID, "tool", "AskUserQuestion|"+tc.action)
+			press(bs, chat, msgID, topicID+1, "tool", "AskUserQuestion|"+tc.action)
 			if bs.PendingWait.PeekTerminal(uuid) != nil || server.Count("editMessageReplyMarkup") != 0 {
 				t.Fatal("a foreign or description message acted on the question")
 			}
 			if tc.multi {
 				snap, _ := bs.PendingWait.GetSnapshot(uuid)
-				message := &tele.Message{ID: msgID, Chat: chat, ThreadID: topicID}
+				message := tgfake.Text(chat, msgID, topicID, "")
 				labels, err := ToggleAskAndReedit(bs, message, snap, 0, 1)
 				if err != nil || len(labels) < 3 || !strings.HasPrefix(labels[1], "✅ Q1.2 ") || strings.Contains(labels[1], "option tail") {
 					t.Fatalf("toggle did not preserve bounded numbered labels: labels=%v err=%v", labels, err)
 				}
-				press(bs.Bot, chat, msgID, topicID, "tool", "AskUserQuestion|0:0")
+				press(bs, chat, msgID, topicID, "tool", "AskUserQuestion|0:0")
 			}
-			press(bs.Bot, chat, msgID, topicID, "tool", "AskUserQuestion|"+tc.action)
+			press(bs, chat, msgID, topicID, "tool", "AskUserQuestion|"+tc.action)
 			terminal := bs.PendingWait.PeekTerminal(uuid)
 			if terminal == nil || terminal.Type != tc.terminal {
 				t.Fatal("action did not resolve the bound question")
@@ -106,7 +105,7 @@ func TestAskActionCardCallbacks(t *testing.T) {
 				t.Fatalf("freeze did not edit the action card and selected state: %+v", last)
 			}
 			count := server.Count("editMessageReplyMarkup")
-			press(bs.Bot, chat, msgID, topicID, "tool", "AskUserQuestion|0:1")
+			press(bs, chat, msgID, topicID, "tool", "AskUserQuestion|0:1")
 			if server.Count("editMessageReplyMarkup") != count {
 				t.Fatal("a late option callback changed frozen controls")
 			}

@@ -124,6 +124,12 @@ var credsStore = &store[Credentials]{
 	what: "Credentials",
 	clone: func(c Credentials) Credentials {
 		c.PairingAllow.IDs = slices.Clone(c.PairingAllow.IDs)
+		if c.APIID != nil {
+			c.APIID = new(*c.APIID)
+		}
+		if c.APIHash != nil {
+			c.APIHash = new(*c.APIHash)
+		}
 		return c
 	},
 	fill: func(c *Credentials) {

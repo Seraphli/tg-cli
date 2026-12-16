@@ -1,12 +1,14 @@
-"""Real-cc rig for hook-path scenarios that need a slow Telegram: python3 rig.py SCENARIO TG_CLI_BIN [CC_BIN]
+"""Real-cc rig for hook-path scenarios that need a slow Telegram: python3 rig.py SCENARIO [CC_BIN]
 SCENARIO: clear (done line + /clear at 3 s Telegram latency), perm (turn 2's permission prompt), week, five (5 h rate limit), routes (legacy credentials.json migrated at start, one Route resolved line per route change, tg-cli reload; no cc), all (in parallel).
 The bot and cc are real; Telegram and the model API are in-process fakes. One PASS/FAIL line per check, then the seconds."""
-import json, os, re, shutil, socket, subprocess, sys, threading, time, urllib.request
+import json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request
+from multiprocessing import Process
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HOME = os.path.expanduser("~")
-LATENCY = 3.0
+sys.path.insert(0, REPO + "/tests")
+from build_overlay import build
 LIMIT = {"retry-after": "3600", "x-should-retry": "false", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-overage-status": "rejected"}
 # credentials.json of an install from before routes.json: 30 routes (the session "rig" among them, in forum topic 7), 3 forum topics, the mailbox chat
 LEGACY = {"nameRouteMap": {**{"agent%02d" % i: {"chatId": -1002000000000 - i, "title": "Group %02d" % i} for i in range(1, 30)}, "rig": {"chatId": -1001234567890, "topicId": 7, "title": "Rig group", "toolNotifyOff": True}}, "forumTopics": {"-1001234567890|rig": 7, "-1002000000003|agent03": 12, "-1002000000004|agent04": 13}, "mailboxChatId": -1003000000001}
@@ -31,32 +33,6 @@ def reply_json(h, code, obj, headers=()):
         h.send_header(k, v)
     h.end_headers()
     h.wfile.write(b)
-
-
-class TG(BaseHTTPRequestHandler):
-    """Fake Telegram Bot API: every method but getMe and getUpdates takes LATENCY seconds; every call is logged."""
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, *a):
-        pass
-
-    def do_POST(self):
-        raw = self.rfile.read(int(self.headers.get("content-length") or 0))
-        m = self.path.rsplit("/", 1)[-1]
-        p = json.loads(raw) if raw[:1] == b"{" else {}
-        e = {"t": time.time(), "m": m, "p": p, "id": None}
-        if m == "getUpdates":
-            time.sleep(min(float(p.get("timeout", 10) or 10), 10))
-            return reply_json(self, 200, {"ok": True, "result": []})
-        if m == "getMe":
-            return reply_json(self, 200, {"ok": True, "result": {"id": 123456, "is_bot": True, "first_name": "rig", "username": "rig_bot"}})
-        time.sleep(LATENCY)
-        res = True
-        if m.startswith(("send", "edit")):
-            e["id"] = int(p.get("message_id") or time.time_ns() % 10**9)
-            res = {"message_id": e["id"], "date": int(time.time()), "chat": {"id": int(p.get("chat_id", 424242)), "type": "private"}, "text": str(p.get("text", ""))}
-        self.server.log.append(e)
-        reply_json(self, 200, {"ok": True, "result": res})
 
 
 class API(BaseHTTPRequestHandler):
@@ -106,8 +82,8 @@ class Rig:
         for d in (self.cfg, self.cwd, ccc):
             os.makedirs(d)
         open(self.cwd + "/notes.txt", "w").write("notes\n")
-        self.tgs, self.api = serve(TG), serve(API)
-        self.tgs.log, self.api.limit, self.api.reset, self.api.cwd, self.api.delay, self.api.answered = [], limit, reset, self.cwd, delay, 0
+        self.api = serve(API)
+        self.api.limit, self.api.reset, self.api.cwd, self.api.delay, self.api.answered = limit, reset, self.cwd, delay, 0
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -128,8 +104,7 @@ class Rig:
         self.pane_id = self.tmux("list-panes", "-t", "rig", "-F", "#{pane_id}").strip()
         self.sock = self.tmux("display-message", "-p", "#{socket_path}").strip()
         json.dump({"seed-session-id": {"tmux_target": "%s@%s" % (self.pane_id, self.sock), "cwd": self.cwd, "backend": "cc", "name": "rig"}}, open(self.cfg + "/sessions.json", "w"))
-        tgurl = "http://127.0.0.1:%d" % self.tgs.server_port
-        self.bot = subprocess.Popen([tgbin, "--config-dir", self.cfg, "bot", "--port", str(self.port), "--tmux-server", self.srv, "--debug"], env=dict(os.environ, TG_CLI_TELEGRAM_URL=tgurl), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.bot = subprocess.Popen([tgbin, "--config-dir", self.cfg, "bot", "--port", str(self.port), "--tmux-server", self.srv, "--debug"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         self.wait(lambda: self.get("/session/idle") is not None, 15)
         if not nocc:
             pre = "unset ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL CLAUDE_CODE_SUBAGENT_MODEL CLAUDE_CODE_EFFORT_LEVEL; BROWSER=none DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 ANTHROPIC_BASE_URL=http://127.0.0.1:%d CLAUDE_CONFIG_DIR=%s" % (self.api.server_port, ccc)
@@ -166,8 +141,20 @@ class Rig:
                 return time.time()
             time.sleep(0.05)
 
+    def receipts(self):
+        events = []
+        for line in self.botlog().splitlines():
+            if "] [DEBUG] TG API: " not in line:
+                continue
+            row = json.loads(line.split("] [DEBUG] TG API: ", 1)[1])
+            assert row.get("simulated")
+            result = row.get("result")
+            events.append(dict(t=row["start"], m=row["method"], p=row["request"], ok=row["ok"],
+                               id=result.get("message_id") if isinstance(result, dict) else None))
+        return events
+
     def sent(self, method, needle):
-        return [e for e in self.tgs.log if e["m"].startswith(method) and needle in json.dumps(e["p"], ensure_ascii=False)]
+        return [e for e in self.receipts() if e["ok"] and e["m"].startswith(method) and needle in json.dumps(e["p"], ensure_ascii=False)]
 
     def botlog(self):
         return open(self.cfg + "/bot.log", errors="replace").read()
@@ -180,7 +167,7 @@ class Rig:
         ev = "%s/.tg-cli-test/evidence-busy/rig/%s" % (HOME, self.label)
         os.makedirs(ev, exist_ok=True)
         open(ev + "/pane.txt", "w").write(self.pane())
-        open(ev + "/tg.log", "w").write("".join("%.3f %s %s id=%s\n" % (e["t"], e["m"], json.dumps(e["p"], ensure_ascii=False)[:700], e["id"]) for e in self.tgs.log))
+        open(ev + "/tg.log", "w").write("".join("%.3f %s %s id=%s\n" % (e["t"], e["m"], json.dumps(e["p"], ensure_ascii=False)[:700], e["id"]) for e in self.receipts()))
         subprocess.run("cp %s/*.log %s/" % (self.cfg, ev), shell=True)
         self.tmux("kill-server")
         self.bot.terminate()
@@ -211,8 +198,8 @@ def perm(r):
     mid = r.sent("send", "Allow")[0]["id"]
     n, quiet, end = -1, 0, time.time() + 90
     while quiet < 8 and time.time() < end:
-        quiet = quiet + 1 if n == len(r.tgs.log) else 0
-        n = len(r.tgs.log)
+        quiet = quiet + 1 if n == len(r.receipts()) else 0
+        n = len(r.receipts())
         time.sleep(1)
     urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/test/raw-callback" % r.port, json.dumps({"unique": "perm", "data": "allow", "chat_id": -1001234567890, "sender_id": 424242, "msg_id": mid}).encode(), {"Content-Type": "application/json"}))
     r.check("TC31 tap on Allow runs the command", r.wait(lambda: os.path.exists(r.cwd + "/ran.txt"), 20))
@@ -282,18 +269,32 @@ SCENARIOS = {
     "routes": (routes, {"nocc": True, "seed": LEGACY}),
 }
 
-if __name__ == "__main__":
-    name, tgbin = sys.argv[1], sys.argv[2]
+def scenario(name, tgbin, ccbin):
     t0 = time.time()
-    if name == "all":
-        codes = [p.wait() for p in [subprocess.Popen([sys.executable, __file__, s, *sys.argv[2:]]) for s in SCENARIOS]]
-        print("all %s: %d scenarios, %d failed, %.1f s wall" % (os.path.basename(tgbin), len(codes), sum(c != 0 for c in codes), time.time() - t0))
-        sys.exit(1 if any(codes) else 0)
     fn, kw = SCENARIOS[name]
-    r = Rig("%s-%s-%d" % (name, os.path.basename(tgbin), os.getpid()), tgbin, sys.argv[3] if len(sys.argv) > 3 else HOME + "/.local/bin/claude", **kw)
+    r = Rig("%s-%s-%d" % (name, os.path.basename(tgbin), os.getpid()), tgbin, ccbin, **kw)
     try:
         fn(r)
     finally:
         r.close()
     print("%s %s: %d checks, %d failed, %.1f s" % (name, os.path.basename(tgbin), len(r.results), r.results.count(False), time.time() - t0))
     sys.exit(1 if False in r.results else 0)
+
+
+if __name__ == "__main__":
+    name = sys.argv[1]
+    ccbin = sys.argv[2] if len(sys.argv) > 2 else HOME + "/.local/bin/claude"
+    t0 = time.time()
+    with tempfile.TemporaryDirectory(prefix="tg-cli-rig-", dir="/tmp") as temp:
+        binary = temp + "/tg-cli"
+        build(binary, rig=True)
+        if name != "all":
+            scenario(name, binary, ccbin)
+        workers = [Process(target=scenario, args=(s, binary, ccbin)) for s in SCENARIOS]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        failed = sum(worker.exitcode != 0 for worker in workers)
+        print("all: %d scenarios, %d failed, %.1f s wall" % (len(workers), failed, time.time() - t0))
+        sys.exit(1 if failed else 0)

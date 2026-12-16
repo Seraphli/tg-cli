@@ -17,10 +17,9 @@ import (
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
-// rwButton is one inline button of a recorded Bot API request.
+// rwButton is one inline button of a recorded Telegram RPC request.
 type rwButton struct {
 	Text string `json:"text"`
 	Data string `json:"callback_data"`
@@ -38,11 +37,11 @@ func TestRewindLiveBot(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	chat := &tele.Chat{ID: -1001234567890, Type: tele.ChatSuperGroup}
+	chat := int64(-1001234567890)
 	for _, err := range []error{
 		config.SaveAppConfig(config.AppConfig{}),
-		config.SaveCredentials(config.Credentials{PairingAllow: config.PairingAllow{IDs: []string{fmt.Sprint(chat.ID)}}}),
-		config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{"rw": {ChatID: chat.ID, TopicID: 12}}}),
+		config.SaveCredentials(config.Credentials{PairingAllow: config.PairingAllow{IDs: []string{fmt.Sprint(chat)}}}),
+		config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{"rw": {ChatID: chat, TopicID: 12}}}),
 	} {
 		if err != nil {
 			t.Fatal(err)
@@ -60,20 +59,21 @@ func TestRewindLiveBot(t *testing.T) {
 	handlers.Register(bs)
 	// say types text in topic 12 as Telegram delivers it: ThreadID 12, the topic flag and ReplyTo the topic creation message
 	say := func(id int, text string) {
-		bot.ProcessUpdate(tele.Update{Message: &tele.Message{ID: id, Chat: chat, Sender: &tele.User{ID: 1}, Text: text, ThreadID: 12, TopicMessage: true,
-			ReplyTo: &tele.Message{ID: 12, Chat: chat, ThreadID: 12, TopicMessage: true}}})
+		tgfake.Deliver(bot, tgfake.Text(chat, id, 12, text))
 	}
 	// tap presses the button with callback_data data; 9001 is the message id tgfake returns for every send, so the menu's id
 	tap := func(data string) {
-		bot.ProcessUpdate(tele.Update{Callback: &tele.Callback{ID: "cb", Sender: &tele.User{ID: 1}, Message: &tele.Message{ID: 9001, Chat: chat, ThreadID: 12}, Data: data}})
+		m := tgfake.Text(chat, 9001, 12, "")
+		q := tgfake.Query(m, data)
+		handlers.RegisterCallbackHandlers(bs).DispatchCallback(bs.Bot.Context, bs.Bot, q, m)
 	}
-	// rows returns the inline buttons, row by row, of the last request of method (telebot sends reply_markup as a JSON
-	// string); a request without one gives no rows, which the assertions on the result report
+	// rows returns the inline buttons, row by row, of the last request of method; a request without one gives no rows, which the assertions on the result report
 	rows := func(method string) [][]rwButton {
 		var raw string
 		for _, c := range s.Calls() {
 			if c.Method == method {
-				raw, _ = c.Params["reply_markup"].(string)
+				encoded, _ := json.Marshal(c.Params["reply_markup"])
+				raw = string(encoded)
 			}
 		}
 		var markup struct {
@@ -138,7 +138,7 @@ func TestRewindLiveBot(t *testing.T) {
 			capture = c
 		}
 	}
-	if nSend != 1 || lastEdit.Params["text"] != done || lastEdit.Params["parse_mode"] != "HTML" {
+	if nSend != 1 || !tgfake.MatchesHTML(lastEdit.Params, done) {
 		helpers.LiveFail(t, target, "after the action tap: %d sendMessage requests (want 1, the status message), last edit %v (want the text %q with parse_mode HTML)", nSend, lastEdit, done)
 	}
 	// the pane follows as a collapsed capture: the header, then the last 12 lines of the pane (separators shortened, trailing blank lines dropped, HTML-escaped), and the buttons Expand and Delete

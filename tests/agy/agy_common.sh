@@ -57,13 +57,12 @@ JSON
     '{voiceEngine:"whisper",whisperPath:$whisper,modelPath:$model,language:"en",
       toolNotifyEnabled:true,toolNotifyList:$tools,paginationMaxRunes:1000,richMaxRunes:$rich_max,
       messageArchiveEnabled:false}' > "$TEST_CONFIG_DIR/config.json"
-  unset TG_CLI_TELEGRAM_URL
   export GOOGLE_GEMINI_BASE_URL="$E2E_AGY_GEMINI_BASE_URL"
   export GEMINI_API_KEY="$E2E_AGY_GEMINI_API_KEY"
   start_bot
   export AGY_CHAT="$E2E_FORUM_CHAT_ID"
   export AGY_TOPIC
-  AGY_TOPIC="$(agy_telegram createForumTopic "$(jq -n --argjson chat "$AGY_CHAT" --arg name "Antigravity E2E $E2E_RUN_ID" '{chat_id:$chat,name:$name}')" | jq -er '.result.message_thread_id')"
+  AGY_TOPIC="$(agy_telegram createForumTopic "$(jq -n --argjson chat "$AGY_CHAT" --arg name "$E2E_RUN_ID Antigravity" '{chat_id:$chat,name:$name}')" | jq -er '.result.message_thread_id')"
   export AGY_ANCHOR
   AGY_ANCHOR="$(agy_telegram sendMessage "$(jq -n --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
     '{chat_id:$chat,message_thread_id:$topic,text:"Antigravity E2E input anchor"}')" | jq -er '.result.message_id')"
@@ -78,17 +77,28 @@ agy_upload() {
   e2e_telegram "$method" -F "chat_id=$AGY_CHAT" -F "message_thread_id=$AGY_TOPIC" -F "$field=@$file" "${@:4}"
 }
 
+agy_delete_topic() {
+  if agy_telegram deleteForumTopic "$(jq -n --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
+      '{chat_id:$chat,message_thread_id:$topic}')" > "$AGY_EVIDENCE/delete-topic.json" &&
+      jq -e '.ok and .result == true' "$AGY_EVIDENCE/delete-topic.json" >/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$AGY_TOPIC" > "$AGY_EVIDENCE/cleanup-root"
+  echo "Topic deletion unconfirmed, root ID in $AGY_EVIDENCE/cleanup-root" >&2
+  return 1
+}
+
 agy_cleanup() {
   local status=$?
   if [ -n "${AGY_TOPIC:-}" ]; then
-    agy_telegram closeForumTopic "$(jq -n --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
-      '{chat_id:$chat,message_thread_id:$topic}')" >/dev/null || true
+    agy_delete_topic || status=1
   fi
   $TMUX_TEST kill-server 2>/dev/null || true
   # The evidence directory is private; the copied Bot credentials are unnecessary afterward.
+  rm -rf "$TEST_CONFIG_DIR/mtproto"
   rm -f "$CREDENTIALS" "$CREDENTIALS.pre-routes"
   echo "Antigravity evidence: $AGY_EVIDENCE"
-  return "$status"
+  exit "$status"
 }
 
 agy_wait() {
@@ -140,31 +150,30 @@ agy_tg_window() { e2e_tg_receipts_since "${AGY_BEGIN:-0}"; }
 
 agy_tg() {
   agy_tg_window |
-    jq -sc --arg pattern "$1" --argjson topic "$AGY_TOPIC" \
+    jq -sc --arg pattern "$1" --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
       'map(select(.ok and (.result|type)=="object")
-        | select(((.result.message_thread_id // .request.message_thread_id // -1)|tonumber)==$topic)
-        | select(tostring|test($pattern))) | last // empty'
+        | select(((.result.message_thread_id // -1)|tonumber)==$topic)
+        | select(.result.chat.id==$chat and ({method,result}|tostring|test($pattern)))) | last // empty'
 }
 
 agy_tg_seen() { [ -n "$(agy_tg "$1")" ]; }
 agy_expect_tg() { agy_wait "${2:-$TIMEOUT}" "Telegram $1" agy_tg_seen "$1"; }
 
 agy_click() {
-  local row="$1" label="$2" data unique messageID text markup payload log_begin
+  local row="$1" label="$2" data unique messageID markup payload log_begin
   AGY_CALLBACK_ID=""
-  markup="$(jq -c '.result.reply_markup // .request.reply_markup' <<< "$row")" || return 1
+  markup="$(jq -c '.result.reply_markup' <<< "$row")" || return 1
   data="$(jq -er --arg text "$label" '[.inline_keyboard[][] | select(.text | contains($text))][0].callback_data' <<< "$markup")" || return 1
   data="${data#$'\f'}"
   unique="${data%%|*}"
   data="${data#*|}"
   [ "$data" != "$unique" ] || data=""
-  messageID="$(jq -er '.result.message_id // .request.message_id' <<< "$row")" || return 1
-  text="$(jq -r '.result.text // .request.text // ""' <<< "$row")" || return 1
-  payload="$(jq -n --arg unique "$unique" --arg data "$data" --arg text "$text" \
-    --argjson markup "$markup" --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
+  messageID="$(jq -er '.result.message_id' <<< "$row")" || return 1
+  payload="$(jq -n --arg unique "$unique" --arg data "$data" \
+    --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
     --argjson sender "$DEFAULT_CHAT_ID" --argjson msg "$messageID" \
     '{unique:$unique,data:$data,chat_id:$chat,chat_type:"supergroup",topic_id:$topic,
-      sender_id:$sender,msg_id:$msg,text:$text,reply_markup:$markup}')" || return 1
+      sender_id:$sender,msg_id:$msg}')" || return 1
   agy_capture before-button || return 1
   log_begin="$(wc -l < "$LOG_FILE")" || return 1
   agy_post test/raw-callback "$payload" >/dev/null || return 1
@@ -197,20 +206,20 @@ agy_click() {
 # Button tests use the actual Telegram message and keyboard, including after a re-float or timer edit.
 agy_working_message() {
   agy_tg_window | jq -sc --arg chat "$AGY_CHAT" --arg topic "$AGY_TOPIC" --arg label "$1" '
-    def chat_id: ((.result | objects | .chat.id) // .request.chat_id) | tostring;
+    def chat_id: (if .method=="deleteMessage" then .request.chat_id else (.result | objects | .chat.id) end) | tostring;
     map(select(.ok == true and chat_id == $chat)) as $receipts
     | [$receipts[]
         | select(.method == "sendMessage"
-            and ((.result.message_thread_id // .request.message_thread_id) | tostring) == $topic
-            and ((.result.text // .request.text // "") | contains("[" + $label + "] Working")))
+            and ((.result.message_thread_id) | tostring) == $topic
+            and ((.result.text // "") | contains("[" + $label + "] Working")))
         | .result.message_id] as $sent
     | [$receipts[]
         | select((.method == "sendMessage" or .method == "editMessageText")
-            and ((.result.text // .request.text // "") | contains("[" + $label + "] Working"))
+            and ((.result.text // "") | contains("[" + $label + "] Working"))
             and (.result.message_id as $id | $sent | index($id) != null))
         | . as $message
         | select(all($receipts[]; .method != "deleteMessage"
-            or .result != true
+            or .result.type != "MessagesAffectedMessages"
             or (.request.message_id | tostring) != ($message.result.message_id | tostring)))]
     | last // empty'
 }
@@ -234,7 +243,7 @@ agy_working_replaced() {
   [ -n "$message" ] && [ "$(jq -r '.result.message_id' <<< "$message")" != "$2" ] &&
     agy_working_keyboard "$message" &&
     agy_tg_window | jq -es --arg chat "$AGY_CHAT" --arg old "$2" '
-      any(.[]; .method == "deleteMessage" and .ok == true and .result == true
+      any(.[]; .method == "deleteMessage" and .ok == true and .result.type == "MessagesAffectedMessages"
         and (.request.chat_id | tostring) == $chat and (.request.message_id | tostring) == $old)' >/dev/null
 }
 
@@ -242,7 +251,11 @@ agy_working_edited() {
   local message
   message="$(agy_working_message "$1")" || return 1
   [ -n "$message" ] && [ "$(jq -r '.method' <<< "$message")" = editMessageText ] &&
-    agy_working_keyboard "$message"
+    agy_working_keyboard "$message" &&
+    agy_tg_window | jq -es --argjson edit "$message" '
+      any(.[]; .method == "sendMessage" and .ok and .result.message_id == $edit.result.message_id
+        and .result.message_thread_id == $edit.result.message_thread_id and .result.text != $edit.result.text
+        and .result.reply_markup == $edit.result.reply_markup)' >/dev/null
 }
 
 agy_working_deleted() {
@@ -250,12 +263,12 @@ agy_working_deleted() {
     map(select(.ok == true)) as $receipts
     | [$receipts[]
       | select(.method == "sendMessage"
-          and ((.result.chat.id // .request.chat_id) | tostring) == $chat
-          and ((.result.message_thread_id // .request.message_thread_id) | tostring) == $topic
-          and ((.result.text // .request.text // "") | contains("[" + $label + "] Working")))
+          and ((.result.chat.id) | tostring) == $chat
+          and ((.result.message_thread_id) | tostring) == $topic
+          and ((.result.text // "") | contains("[" + $label + "] Working")))
       | .result.message_id] as $working
     | ($working | length) > 0 and all($working[]; . as $id
-        | $id != null and any($receipts[]; .method == "deleteMessage" and .result == true
+        | $id != null and any($receipts[]; .method == "deleteMessage" and .result.type == "MessagesAffectedMessages"
             and (.request.chat_id | tostring) == $chat
             and (.request.message_id | tostring) == ($id | tostring)))' >/dev/null
 }
@@ -270,7 +283,30 @@ agy_callback_feedback() {
       | .request.text] | last // empty'
 }
 
-agy_callback_responded() { [ -n "$(agy_callback_feedback "$1" "$2")" ]; }
+agy_callback_responded() {
+  e2e_tg_receipts_since "$1" | jq -es --arg id "$2" '
+    any(.[]; .method == "answerCallbackQuery" and (.request.callback_query_id | tostring) == $id)' >/dev/null
+}
+
+# Re-click the same captured card only while the route's action slot is held.
+agy_expect_expired_working() {
+  local card="$1" failure="$2" begin attempt feedback
+  for attempt in {1..8}; do
+    begin="$(wc -l < "$LOG_FILE")"
+    agy_click "$card" Interrupt || fail "Could not dispatch stale Working click"
+    agy_wait 10 "stale Working feedback" agy_callback_responded "$begin" "$AGY_CALLBACK_ID" ||
+      fail "No answer attempt for stale Working click"
+    feedback="$(e2e_tg_receipts_since "$begin" | jq -sc --arg id "$AGY_CALLBACK_ID" '
+      [.[] | select(.method == "answerCallbackQuery" and (.request.callback_query_id | tostring) == $id)
+        | .request.text]')"
+    case "$feedback" in
+      '["This Working message has expired."]') return 0 ;;
+      '["Status is updating. Try again."]') sleep 0.3 ;;
+      *) fail "$failure" ;;
+    esac
+  done
+  fail "Working status stayed locked for eight stale clicks"
+}
 
 agy_interrupt_working() {
   local label="$1" message begin feedback attempt
@@ -331,7 +367,7 @@ agy_launch() {
 agy_name_and_bind() {
   local name="$1" message="$2"
   agy_mark
-  agy_update "/bot_name $name" "$(jq -c '{reply_to_msg_id:.result.message_id,reply_to_text:(.result.text // .request.text)}' <<< "$message")"
+  agy_update "/bot_name $name" "$(jq -c '{reply_to_msg_id:.result.message_id,reply_to_text:(.result.text)}' <<< "$message")"
   agy_expect_tg "Session named.*$name"
   agy_mark
   agy_update "/bot_bind $name"
@@ -474,7 +510,7 @@ agy_text_count() {
 agy_first_button() { jq -r '.result.reply_markup.inline_keyboard[0][0].text // empty' <<< "$1"; }
 
 agy_reply_target() {
-  jq -c '{reply_to_msg_id:.result.message_id,reply_to_text:(.result.text // .request.text // ("📟 "+$pane))}' --arg pane "$AGY_PANE" <<< "$1"
+  jq -c '{reply_to_msg_id:.result.message_id,reply_to_text:(.result.text // ("📟 "+$pane))}' --arg pane "$AGY_PANE" <<< "$1"
 }
 
 agy_close() {

@@ -11,7 +11,7 @@ esac
 
 agy_permission_card() {
   agy_tg_window | jq -sc --arg marker "$1" '
-    first(.[] | select(.method == "sendRichMessage" and .http == 200 and .ok == true)
+    first(.[] | select(.method == "sendRichMessage" and .ok == true)
       | select(.request.rich_message.html | contains("Permission Request") and contains($marker))) // empty'
 }
 
@@ -21,36 +21,24 @@ agy_permission_frozen() {
   local message
   message="$(jq -er '.result.message_id' <<< "$1")"
   agy_tg_window | jq -es --argjson message "$message" '
-    any(.[]; .method == "editMessageText" and .http == 200 and .ok == true
+    any(.[]; .method == "editMessageText" and .ok == true
       and .result.message_id == $message)' >/dev/null
 }
 
-# Match the synthetic query ID from this dispatch to its real Telegram HTTP response.
-# Telegram returns HTTP 400 for these test query IDs even when the handler runs.
+# Synthetic queries exercise dispatch, but Telegram rejects their IDs.
 agy_permission_click() {
   local card="$1" button="$2" expected="$3" evidence="$4"
-  local offset message data unique query
+  local offset message query
   message="$(jq -er '.result.message_id' <<< "$card")"
-  data="$(jq -er --arg label "$button" '
-    [.result.reply_markup.inline_keyboard[][] | select(.text == $label)]
-    | select(length == 1) | .[0].callback_data' <<< "$card")"
-  data="${data#$'\f'}"
-  unique="${data%%|*}"
-  data="${data#*|}"
   offset="$(wc -l < "$LOG_FILE")"
   agy_click "$card" "$button"
-  query="$(tail -n "+$((offset + 1))" "$LOG_FILE" |
-    awk -v key="unique=$unique data=$data chat=$AGY_CHAT msg_id=$message " '
-      index($0, "Test raw-callback: synth_id=") && index($0, key) {
-        split($0, parts, "Test raw-callback: synth_id="); split(parts[2], fields, " "); print fields[1]
-      }')"
-  [[ "$query" =~ ^[0-9]+$ ]] || fail "Missing unique raw callback dispatch for $button on message $message"
+  query="$AGY_CALLBACK_ID"
   agy_wait "$TIMEOUT" "Telegram callback $query for $button" agy_permission_callback_seen "$offset" "$query"
   e2e_tg_receipts_since "$offset" > "$evidence"
   jq -es --arg query "$query" --arg expected "$expected" '
     [.[] | select(.method == "answerCallbackQuery" and .request.callback_query_id == $query)]
-    | length == 1 and (.[0] | .request.text == $expected and .http == 400 and .ok == false
-      and .error_code == 400 and (.description | contains("query is too old and response timeout expired or query ID is invalid")))
+    | length == 1 and (.[0] | .request.text == $expected and .ok == false
+      and .error == "QUERY_ID_INVALID")
   ' "$evidence" >/dev/null || fail "Unexpected Telegram callback feedback for $button on message $message"
 }
 
@@ -111,7 +99,7 @@ def keyboard_rows(markup):
 
 def verify_message(row, keyboard):
     request, result = row["request"], row["result"]
-    assert row["http"] == 200 and row["ok"] is True, row
+    assert row["ok"] is True, row
     assert int(request["chat_id"]) == int(chat) == result["chat"]["id"], "Wrong approval chat"
     assert result["message_thread_id"] == int(topic), "Wrong approval topic"
     assert result["message_id"] > 0 and request["rich_message"]["skip_entity_detection"] is True
@@ -121,12 +109,12 @@ def verify_message(row, keyboard):
 def verify_attempts(attempts, method):
     assert attempts, f"Missing {method} receipt"
     index, success = attempts[-1]
-    assert success["method"] == method and success["http"] == 200 and success["ok"] is True, success
+    assert success["method"] == method and success["ok"] is True, success
     for _, retry in attempts[:-1]:
-        retry_after = (retry.get("parameters") or {}).get("retry_after")
+        retry_after = retry.get("retry_after")
         assert (
-            retry["method"] == method and retry["http"] == 429 and retry["ok"] is False
-            and retry.get("error_code") == 429 and type(retry_after) is int and retry_after > 0
+            retry["method"] == method and retry["error"] == "FLOOD_WAIT" and retry["ok"] is False
+            and type(retry_after) is int and retry_after > 0
             and retry["request"] == success["request"]
         ), retry
     return index, success
@@ -176,8 +164,8 @@ else:
     assert expected in ("allow", "deny", "closed"), f"Unknown freeze expectation: {expected}"
 verify_message(edit, frozen)
 print(json.dumps({"message_id": message, "chat_id": int(chat), "topic_id": int(topic),
-                  "send_http": card["http"], "edit_http": edit["http"],
-                  "send_429_retries": len(cards) - 1, "edit_429_retries": len(edits) - 1,
+                  "send_ok": card["ok"], "edit_ok": edit["ok"],
+                  "send_flood_retries": len(cards) - 1, "edit_flood_retries": len(edits) - 1,
                   "frozen_buttons": frozen}))
 PY
 }
@@ -567,7 +555,7 @@ for row in rows:
         continue
     html = request.get("rich_message", {}).get("html", "")
     if reply and "Task Completed" in html and reply in html:
-        assert row["http"] == 200 and result["chat"]["id"] == int(chat)
+        assert result["chat"]["id"] == int(chat)
         assert int(result.get("message_thread_id") or request["message_thread_id"]) == int(topic)
         finals.append(result["message_id"])
 if reply:
@@ -588,7 +576,7 @@ for index, line in enumerate(lines):
         reaction_events.append((index, row))
 
 def successful_reactions(receipts):
-    return [row for row in receipts if row.get("http") == 200 and row.get("ok") is True and row.get("result") is True]
+    return [row for row in receipts if row.get("ok") is True and (row.get("result") or {}).get("type") in ("Updates", "UpdatesCombined", "UpdateShort")]
 
 def has_writing(reaction):
     return any(item.get("emoji") == "✍" for item in reaction)
@@ -602,7 +590,7 @@ cleared = [index for index, row in enumerate(successful) if row["request"]["reac
 proof = {"input_message_id": message, "text": text, "native_inputs": len(inputs),
          "native_turns": turns, "final_message_ids": finals, "reaction_receipts": len(reactions),
          "next_prompt_boundary": bool(next_prompt), "last_successful_reaction": last_reaction,
-         "reaction_add_http200": len(added), "reaction_clear_http200": len(cleared),
+         "reaction_add_rpc": len(added), "reaction_clear_rpc": len(cleared),
          "writing_reaction_remains": has_writing(last_reaction) if last_reaction is not None else None}
 if next_prompt:
     queued = json.loads(work.joinpath("pending-long-text-input-telegram.json").read_text())["result"]
@@ -616,7 +604,7 @@ if next_prompt:
     queued_last = queued_before[-1]["request"]["reaction"] if queued_before else None
     proof.update({"queued_input_message_id": queued_message,
                   "queued_last_reaction_before_native_start": queued_last,
-                  "queued_early_clear_http200": sum(row["request"]["reaction"] == [] for row in queued_before)})
+                  "queued_early_clear_rpc": sum(row["request"]["reaction"] == [] for row in queued_before)})
 print(json.dumps(proof), flush=True)
 if count == 0:
     assert added and cleared and min(added) < max(cleared) and last_reaction == [], "The manual input reaction was not added and cleared successfully before the next model prompt"
@@ -869,8 +857,8 @@ for decision in allow deny; do
     deny_message_id="$(jq -er '.result.message_id' "$work/$label-input-telegram.json")"
     agy_direct_deny_reaction_cleared() {
       agy_tg_window | jq -es --argjson chat "$AGY_CHAT" --argjson message "$1" '
-        any(.[]; .method == "setMessageReaction" and .http == 200 and .ok == true
-          and .result == true and (.request.chat_id | tonumber) == $chat
+        any(.[]; .method == "setMessageReaction" and .ok == true
+          and (.result.type | test("^Updates(Combined)?$|^UpdateShort$")) and (.request.chat_id | tonumber) == $chat
           and .request.message_id == $message and .request.reaction == [])
       ' >/dev/null
     }

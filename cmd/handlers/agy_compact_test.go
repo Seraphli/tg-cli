@@ -8,7 +8,8 @@ import (
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
+	"github.com/gotd/td/tg"
 )
 
 func TestAGYCompactTelegramRoutesKeepOriginalReceipt(t *testing.T) {
@@ -27,11 +28,14 @@ func TestAGYCompactTelegramRoutesKeepOriginalReceipt(t *testing.T) {
 			e.bs.ReactionTracker.RecordPending(nil, e.pane, legacy.ChatID, legacy.MsgID)
 			const command = "/compact keep the decision"
 			msg := topicRootMsg(91, command)
-			msg.ReplyTo = nil
+
 			if tc.reply {
-				msg.ReplyTo = &tele.Message{ID: 81, Chat: forumChat, Text: topicRootNotifyText + "\n📟 " + e.pane}
+				msg.ReplyTo = &tg.MessageReplyHeader{ForumTopic: true, ReplyToMsgID: 81, ReplyToTopID: 12}
+				e.s.On("getMessages", func(map[string]any) tgfake.Reply {
+					return tgfake.Messages(tgfake.Text(forumChat.ID, 81, 12, topicRootNotifyText+"\n📟 "+e.pane))
+				})
 			}
-			e.bot.ProcessUpdate(tele.Update{Message: msg})
+			tgfake.Deliver(e.bot, msg)
 
 			if snap, ok := e.bs.PendingWait.GetSnapshot("waiting"); !ok || snap.Resolved {
 				t.Fatal("compact resolved the waiting approval")
@@ -50,7 +54,7 @@ func TestAGYCompactTelegramRoutesKeepOriginalReceipt(t *testing.T) {
 					continue
 				}
 				reactions, _ := call.Params["reaction"].([]interface{})
-				if call.Params["chat_id"] != float64(forumChat.ID) || call.Params["message_id"] != float64(msg.ID) || len(reactions) != 1 || reactions[0].(map[string]interface{})["emoji"] != "✍" {
+				if call.Params["chat_id"] != int64(forumChat.ID) || call.Params["message_id"] != int(msg.ID) || len(reactions) != 1 || reactions[0].(map[string]interface{})["emoji"] != "✍" {
 					t.Fatalf("unexpected queued command reaction: %+v", call.Params)
 				}
 				acknowledgments++
@@ -68,7 +72,7 @@ func TestAGYCompactTelegramRoutesKeepOriginalReceipt(t *testing.T) {
 func TestAGYCompactTelegramReportsInjectionFailure(t *testing.T) {
 	const screen = "You are currently not signed in.\r\nSelect login method:\r\n> Google OAuth\r\n"
 	e, _ := newAGYReceiptInput(t, screen, helpers.AGYLogin)
-	e.bot.ProcessUpdate(tele.Update{Message: topicRootMsg(91, "/compact")})
+	tgfake.Deliver(e.bot, topicRootMsg(91, "/compact"))
 	if got := strings.Join(e.replies(), "\n"); !strings.Contains(got, "Injection failed: Sign in to Antigravity") {
 		t.Fatalf("missing injection error: %q", got)
 	}

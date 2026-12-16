@@ -5,11 +5,16 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/injector"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
 )
 
 // allowChat authorizes chatID (as a pairing.IsAllowed ID string) so the OnVoice/OnAudio/OnDocument
@@ -28,19 +33,20 @@ func allowChat(t *testing.T, chatID int64) {
 // newRoutedBotState isolates config, wires an Offline capturing bot, and registers the real message
 // handlers on it (RegisterMessageHandlers reads voicePrefix at registration time, so config must be set
 // up first).
-func newRoutedBotState(t *testing.T) (*tele.Bot, *types.BotState) {
+func newRoutedBotState(t *testing.T) (*telegram.Client, *types.BotState) {
 	t.Helper()
 	setupTestConfig(t, config.AppConfig{VoicePrefix: "🗣️"})
-	bot, _ := newTrackingBot(t)
+	bot, tc := newTrackingBot(t)
+	tc.server.On("getMessages", func(map[string]any) tgfake.Reply { return tgfake.Messages(tgfake.Text(101, 999, 0, "reply")) })
 	// MergeBuffers is touched by processUserInput's very first line (the non-audio Document inject path
 	// dispatches into it) even when no merge is active.
 	bs := &types.BotState{Bot: bot, MergeBuffers: stores.NewMergeBufferStore(t.TempDir())}
-	RegisterMessageHandlers(bs)
+	RegisterMessageHandlers(bs, handlerTable{})
 	return bot, bs
 }
 
 // TestAudioRouting_DispatchMatrix covers T6 Group D#10: dispatches real Updates through the registered
-// OnVoice/OnAudio/OnDocument handlers (bot.ProcessUpdate) and asserts whether downloadAudio (the A3 seam)
+// OnVoice/OnAudio/OnDocument handlers (the dispatcher) and asserts whether downloadAudio (the A3 seam)
 // was reached, for each routing scenario the plan enumerates.
 func TestAudioRouting_DispatchMatrix(t *testing.T) {
 	origDL := downloadAudio
@@ -49,7 +55,7 @@ func TestAudioRouting_DispatchMatrix(t *testing.T) {
 	type call struct{ fileID, ext string }
 	mockDownload := func(t *testing.T) *[]call {
 		var got []call
-		downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) {
+		downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
 			got = append(got, call{fileID, ext})
 			return "", errors.New("stop before real transcription")
 		}
@@ -59,11 +65,12 @@ func TestAudioRouting_DispatchMatrix(t *testing.T) {
 	t.Run("group voice -> downloadAudio called", func(t *testing.T) {
 		bot, _ := newRoutedBotState(t)
 		got := mockDownload(t)
-		chat := &tele.Chat{ID: 100, Type: tele.ChatGroup}
-		allowChat(t, chat.ID)
-		msg := &tele.Message{ID: 10, Chat: chat, Sender: &tele.User{ID: 1}, Voice: &tele.Voice{File: tele.File{FileID: "v1"}}}
-		bot.ProcessUpdate(tele.Update{Message: msg})
-		if want := []call{{"v1", "ogg"}}; len(*got) != 1 || (*got)[0] != want[0] {
+		chat := int64(-100)
+		allowChat(t, chat)
+		msg := audioFixture(chat, 10, "Voice", "", "")
+		tgfake.Deliver(bot, msg)
+		ref, _, _, _ := mediaFile(msg)
+		if want := []call{{ref, "ogg"}}; len(*got) != 1 || (*got)[0] != want[0] {
 			t.Errorf("downloadAudio calls = %+v, want %+v", *got, want)
 		}
 	})
@@ -71,11 +78,13 @@ func TestAudioRouting_DispatchMatrix(t *testing.T) {
 	t.Run("private reply voice -> downloadAudio called", func(t *testing.T) {
 		bot, _ := newRoutedBotState(t)
 		got := mockDownload(t)
-		chat := &tele.Chat{ID: 101, Type: tele.ChatPrivate}
-		allowChat(t, chat.ID)
-		msg := &tele.Message{ID: 11, Chat: chat, Sender: &tele.User{ID: 1}, Voice: &tele.Voice{File: tele.File{FileID: "v2"}}, ReplyTo: &tele.Message{ID: 999, Chat: chat}}
-		bot.ProcessUpdate(tele.Update{Message: msg})
-		if want := []call{{"v2", "ogg"}}; len(*got) != 1 || (*got)[0] != want[0] {
+		chat := int64(101)
+		allowChat(t, chat)
+		msg := audioFixture(chat, 11, "Voice", "", "")
+		msg.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: 999}
+		tgfake.Deliver(bot, msg)
+		ref, _, _, _ := mediaFile(msg)
+		if want := []call{{ref, "ogg"}}; len(*got) != 1 || (*got)[0] != want[0] {
 			t.Errorf("downloadAudio calls = %+v, want %+v", *got, want)
 		}
 	})
@@ -83,11 +92,12 @@ func TestAudioRouting_DispatchMatrix(t *testing.T) {
 	t.Run("group audio (msg.Audio) -> downloadAudio called", func(t *testing.T) {
 		bot, _ := newRoutedBotState(t)
 		got := mockDownload(t)
-		chat := &tele.Chat{ID: 102, Type: tele.ChatGroup}
-		allowChat(t, chat.ID)
-		msg := &tele.Message{ID: 12, Chat: chat, Sender: &tele.User{ID: 1}, Audio: &tele.Audio{File: tele.File{FileID: "a1"}, FileName: "clip.mp3"}}
-		bot.ProcessUpdate(tele.Update{Message: msg})
-		if want := []call{{"a1", "mp3"}}; len(*got) != 1 || (*got)[0] != want[0] {
+		chat := int64(-102)
+		allowChat(t, chat)
+		msg := audioFixture(chat, 12, "Audio", "clip.mp3", "")
+		tgfake.Deliver(bot, msg)
+		ref, _, _, _ := mediaFile(msg)
+		if want := []call{{ref, "mp3"}}; len(*got) != 1 || (*got)[0] != want[0] {
 			t.Errorf("downloadAudio calls = %+v, want %+v", *got, want)
 		}
 	})
@@ -95,11 +105,12 @@ func TestAudioRouting_DispatchMatrix(t *testing.T) {
 	t.Run("group audio-Document by MIME -> downloadAudio called", func(t *testing.T) {
 		bot, _ := newRoutedBotState(t)
 		got := mockDownload(t)
-		chat := &tele.Chat{ID: 103, Type: tele.ChatGroup}
-		allowChat(t, chat.ID)
-		msg := &tele.Message{ID: 13, Chat: chat, Sender: &tele.User{ID: 1}, Document: &tele.Document{File: tele.File{FileID: "d1"}, MIME: "audio/mp3"}}
-		bot.ProcessUpdate(tele.Update{Message: msg})
-		if want := []call{{"d1", "mp3"}}; len(*got) != 1 || (*got)[0] != want[0] {
+		chat := int64(-103)
+		allowChat(t, chat)
+		msg := audioFixture(chat, 13, "Document", "", "audio/mp3")
+		tgfake.Deliver(bot, msg)
+		ref, _, _, _ := mediaFile(msg)
+		if want := []call{{ref, "mp3"}}; len(*got) != 1 || (*got)[0] != want[0] {
 			t.Errorf("downloadAudio calls = %+v, want %+v", *got, want)
 		}
 	})
@@ -107,11 +118,12 @@ func TestAudioRouting_DispatchMatrix(t *testing.T) {
 	t.Run("group audio-Document by extension -> downloadAudio called", func(t *testing.T) {
 		bot, _ := newRoutedBotState(t)
 		got := mockDownload(t)
-		chat := &tele.Chat{ID: 104, Type: tele.ChatGroup}
-		allowChat(t, chat.ID)
-		msg := &tele.Message{ID: 14, Chat: chat, Sender: &tele.User{ID: 1}, Document: &tele.Document{File: tele.File{FileID: "d2"}, FileName: "clip.wav"}}
-		bot.ProcessUpdate(tele.Update{Message: msg})
-		if want := []call{{"d2", "wav"}}; len(*got) != 1 || (*got)[0] != want[0] {
+		chat := int64(-104)
+		allowChat(t, chat)
+		msg := audioFixture(chat, 14, "Document", "clip.wav", "")
+		tgfake.Deliver(bot, msg)
+		ref, _, _, _ := mediaFile(msg)
+		if want := []call{{ref, "wav"}}; len(*got) != 1 || (*got)[0] != want[0] {
 			t.Errorf("downloadAudio calls = %+v, want %+v", *got, want)
 		}
 	})
@@ -122,10 +134,10 @@ func TestAudioRouting_DispatchMatrix(t *testing.T) {
 		downloadBackoff = nil // the fake's getFile answer cannot be decoded, which counts as a network error: no retry waits here
 		bot, _ := newRoutedBotState(t)
 		got := mockDownload(t)
-		chat := &tele.Chat{ID: 105, Type: tele.ChatPrivate}
-		allowChat(t, chat.ID)
-		msg := &tele.Message{ID: 15, Chat: chat, Sender: &tele.User{ID: 1}, Document: &tele.Document{File: tele.File{FileID: "d3"}, FileName: "report.pdf", MIME: "application/pdf"}}
-		bot.ProcessUpdate(tele.Update{Message: msg})
+		chat := int64(105)
+		allowChat(t, chat)
+		msg := audioFixture(chat, 15, "Document", "report.pdf", "application/pdf")
+		tgfake.Deliver(bot, msg)
 		if len(*got) != 0 {
 			t.Errorf("downloadAudio calls = %+v, want none (non-audio document must NOT transcribe)", *got)
 		}
@@ -134,10 +146,10 @@ func TestAudioRouting_DispatchMatrix(t *testing.T) {
 	t.Run("private audio -> downloadAudio NOT called (dropped)", func(t *testing.T) {
 		bot, _ := newRoutedBotState(t)
 		got := mockDownload(t)
-		chat := &tele.Chat{ID: 106, Type: tele.ChatPrivate}
-		allowChat(t, chat.ID)
-		msg := &tele.Message{ID: 16, Chat: chat, Sender: &tele.User{ID: 1}, Audio: &tele.Audio{File: tele.File{FileID: "a2"}}}
-		bot.ProcessUpdate(tele.Update{Message: msg})
+		chat := int64(106)
+		allowChat(t, chat)
+		msg := audioFixture(chat, 16, "Audio", "", "")
+		tgfake.Deliver(bot, msg)
 		if len(*got) != 0 {
 			t.Errorf("downloadAudio calls = %+v, want none (private msg.Audio must be dropped)", *got)
 		}
@@ -148,121 +160,162 @@ func TestVretryCallback_RedeliversAndRoutesByCapturedTarget(t *testing.T) {
 	origDL, origTWE, origPUI := downloadAudio, transcribeWithEngineFn, processUserInputFn
 	t.Cleanup(func() { downloadAudio, transcribeWithEngineFn, processUserInputFn = origDL, origTWE, origPUI })
 
-	cases := []struct {
-		name      string
-		replyToID int
-		threadID  int
-	}{
-		{"private voice-reply routes by N.ID", 2002, 0},
-		{"group-notification-reply variant", 3003, 77},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			assertAudioQueueEmpty(t)
-			pinStatusClock(t)
-			setupTestConfig(t, config.AppConfig{VoicePrefix: "🗣️"})
-			bot, tc := newTrackingBot(t)
-			bs := &types.BotState{Bot: bot}
-			RegisterCallbackHandlers(bs)
-
-			V := &tele.Message{ID: 1001, Chat: &tele.Chat{ID: 500, Type: tele.ChatPrivate}, Voice: &tele.Voice{File: tele.File{FileID: "orig-file-abc"}}}
-			failureMsg := &tele.Message{ID: 4004, Chat: V.Chat, ReplyTo: V}
-
-			var gotFileID, gotExt string
-			downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) {
-				gotFileID, gotExt = fileID, ext
-				return writeTempFile(t, "audio-bytes"), nil
+	for _, chat := range []int64{500, -101, forumChat.ID} {
+		assertAudioQueueEmpty(t)
+		pinStatusClock(t)
+		cfg := config.AppConfig{VoicePrefix: "🗣️", VoiceAPIBaseURL: "offline"}
+		var bs *types.BotState
+		var original, rebound string
+		if chat == forumChat.ID {
+			env := newTopicRootEnv(t)
+			if err := config.SaveAppConfig(cfg); err != nil {
+				t.Fatal(err)
 			}
-			var gotEngine string
-			var atEngine []apiCall
-			engine := "sensevoice"
-			transcribeWithEngineFn = func(path, engine2 string) (string, string, error) {
-				gotEngine = engine2
-				// R1: no t.Fatal/t.Error inside a stub that runs under handleAudioTranscription's own
-				// call stack (Synchronous dispatch) — Fatalf's runtime.Goexit would unwind straight
-				// past close(done)/wg.Wait()/audioQueueLeave(ticket), leaking the ticket and leaving
-				// the ticker goroutine running against a server t.Cleanup has already closed. Just
-				// capture the snapshot here; assert on it after ProcessUpdate returns (S6: proves the
-				// Retrying edit happened strictly BEFORE the engine call).
-				atEngine = tc.snapshot()
-				return "transcribed", engine2, nil
+			bs, original = env.bs, env.pane
+			var err error
+			rebound, err = injector.CreateWindow("troot-session", t.TempDir())
+			if err != nil {
+				t.Fatal(err)
 			}
-			var gotCtx tele.Context
-			var puiCalled int
-			processUserInputFn = func(bs *types.BotState, ctx tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
-				puiCalled++
-				gotCtx = ctx
-				return nil
+			recordTopicInput(t, original)
+			recordTopicInput(t, rebound)
+			bs.SessionState.Add("new", rebound, t.TempDir(), "")
+		} else {
+			setupTestConfig(t, cfg)
+			bs = &types.BotState{Bot: tgfake.New(t).Bot(t)}
+		}
+		b := bs.Bot
+		h := RegisterCallbackHandlers(bs)
+		v := telegram.MessageAt(chat, 1001)
+		v.Media = &tg.MessageMediaDocument{Document: &tg.Document{ID: 22, DCID: 2, Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeAudio{Voice: true}}}}
+		topic := 0
+		if chat < 0 {
+			topic = 77
+		}
+		v.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: 2002, ReplyToTopID: topic, ForumTopic: topic != 0}
+		reply := telegram.MessageAt(chat, 2002)
+		if original != "" {
+			topic = 12
+			v.ReplyTo = &tg.MessageReplyHeader{ForumTopic: true, ReplyToMsgID: topic}
+			reply = nil
+		}
+		status := telegram.MessageAt(chat, 4004)
+		status.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: v.ID, ReplyToTopID: topic, ForumTopic: topic != 0}
+		var edits, answers int
+		next := b.Client.Invoker()
+		b.Client = tg.NewClient(handlerRPC(func(in bin.Encoder, out bin.Decoder) error {
+			switch q := in.(type) {
+			case *tg.MessagesGetMessagesRequest:
+				id := q.ID[0].(*tg.InputMessageID).ID
+				out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesMessages{Messages: []tg.MessageClass{map[int]*tg.Message{v.ID: v, 2002: reply, status.ID: status}[id]}}
+			case *tg.ChannelsGetMessagesRequest:
+				id := q.ID[0].(*tg.InputMessageID).ID
+				out.(*tg.MessagesMessagesBox).Messages = &tg.MessagesChannelMessages{Messages: []tg.MessageClass{map[int]*tg.Message{v.ID: v, status.ID: status}[id]}}
+			case *tg.MessagesSetBotCallbackAnswerRequest:
+				answers++
+				out.(*tg.BoolBox).Bool = &tg.BoolTrue{}
+			case *tg.MessagesSendMessageRequest:
+				out.(*tg.UpdatesBox).Updates = &tg.UpdateShortSentMessage{ID: status.ID}
+			case *tg.MessagesEditMessageRequest:
+				if q.ID != status.ID {
+					return telegram.ErrRejected
+				}
+				edits++
+				status.Message = q.Message
+				status.ReplyMarkup = q.ReplyMarkup
+				out.(*tg.UpdatesBox).Updates = &tg.Updates{}
+			default:
+				return next.Invoke(t.Context(), in, out)
 			}
-
-			data := "\fvretry|" + engine + "|" + strconv.Itoa(c.replyToID) + "|" + strconv.Itoa(c.threadID)
-			bot.ProcessUpdate(tele.Update{Callback: &tele.Callback{Sender: &tele.User{ID: 1}, Message: failureMsg, Data: data}})
-
-			if gotFileID != V.Voice.FileID {
-				t.Errorf("re-downloaded fileID = %q, want V's fileID %q", gotFileID, V.Voice.FileID)
+			return nil
+		}))
+		ref, _, _, err := mediaFile(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		downloadAudio = func(_ *telegram.Client, _ *incoming, id, ext string) (string, error) {
+			if id != ref || ext != "ogg" {
+				t.Error("wrong voice document")
 			}
-			if gotExt != "ogg" {
-				t.Errorf("ext = %q, want ogg", gotExt)
+			if edits == 0 {
+				return "", errors.New("download interrupted")
 			}
-			if gotEngine != engine {
-				t.Errorf("forced engine reaching transcribeWithEngineFn = %q, want %q", gotEngine, engine)
+			return writeTempFile(t, "audio"), nil
+		}
+		transcribeWithEngineFn = func(path, engine string) (string, string, error) {
+			if answers != 1 || edits != 2 || status.ReplyMarkup != nil || !strings.Contains(status.Message, "Retrying") || engine != "api" {
+				t.Error("retry started before clearing the source status")
 			}
-			if puiCalled != 1 {
-				t.Fatalf("processUserInputFn called %d times, want 1", puiCalled)
+			return "transcribed", engine, nil
+		}
+		var routed int
+		processUserInputFn = func(_ *types.BotState, c *incoming, _ *telegram.Client, text string, voice bool, prefix string, paths ...string) error {
+			if c.reply != reply || c.topicID != topic || c.msg.ID != v.ID || text != "transcribed" {
+				t.Error("lost original routing")
 			}
-			if gotCtx.Message().ReplyTo == nil || gotCtx.Message().ReplyTo.ID != c.replyToID {
-				t.Errorf("routing reply target ID = %+v, want %d (captured N.ID)", gotCtx.Message().ReplyTo, c.replyToID)
+			routed++
+			if original != "" {
+				// Confirm the submit in whichever real pane received the voice text.
+				done := make(chan struct{})
+				defer close(done)
+				go func() {
+					ticker := time.NewTicker(50 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-done:
+							return
+						case <-ticker.C:
+						}
+						for _, pane := range []string{original, rebound} {
+							output, err := injector.CapturePane(injector.TmuxTarget{PaneID: pane})
+							if err == nil && strings.Contains(output, text) {
+								bs.InjectConfirm.NotifyUserPromptSubmit(pane, prefix+" "+text)
+								return
+							}
+						}
+					}
+				}()
+				return origPUI(bs, c, b, text, voice, prefix, paths...)
 			}
-			if gotCtx.Message().ThreadID != c.threadID {
-				t.Errorf("routing threadID = %d, want %d (captured)", gotCtx.Message().ThreadID, c.threadID)
+			return nil
+		}
+		if err := handleAudioTranscription(bs, &incoming{bot: b, msg: v, reply: reply, chatID: chat, topicID: topic}, b, ref, "ogg", "🗣️", "", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{"new": {ChatID: chat, TopicID: topic}}}); err != nil {
+			t.Fatal(err)
+		}
+		if original != "" {
+			if active, _, err := resolveGroupTarget(bs, chat, topic); err != nil || active != rebound {
+				t.Fatalf("new forum binding inactive: %s %v", active, err)
 			}
-			if gotCtx.Message().ID != V.ID {
-				t.Errorf("synthetic context Message().ID = %d, want V.ID=%d (A9 struct-copy)", gotCtx.Message().ID, V.ID)
+		}
+		data := status.ReplyMarkup.(*tg.ReplyInlineMarkup).Rows[0].Buttons[0].Type.(*tg.InlineButtonTypeCallback).Data
+		q := &tg.UpdateBotCallbackQuery{Peer: v.PeerID, MsgID: status.ID, Data: data, QueryID: 9, UserID: 1}
+		if err := h.DispatchCallback(t.Context(), b, q, status); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.DispatchCallback(t.Context(), b, q, status); err != nil {
+			t.Fatal(err)
+		}
+		if original != "" {
+			for _, pane := range []string{rebound, original} {
+				output, err := injector.CapturePane(injector.TmuxTarget{PaneID: pane})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pane == rebound && strings.Contains(output, "transcribed") {
+					t.Fatal("voice retry reached rebound pane")
+				}
+				if pane == original && strings.Count(output, "🗣️ transcribed") != 1 {
+					t.Fatalf("original voice target did not receive one transcript: %q", output)
+				}
 			}
-
-			// S6 (TC9(a)): assert on the snapshot captured INSIDE the stub (atEngine), proving the
-			// Retrying edit was already applied strictly BEFORE the engine call started — not just
-			// before the LAST edit, which synchronous dispatch would prove anyway even if
-			// reuseAudioStatus ran after the engine call.
-			if len(atEngine) != 2 {
-				t.Fatalf("calls recorded when the engine call started = %d, want exactly 2 (answerCallbackQuery + the Retrying edit already applied)", len(atEngine))
-			}
-			if atEngine[0].method != "answerCallbackQuery" || atEngine[1].method != "editMessageText" {
-				t.Fatalf("calls recorded when the engine call started = %+v, want answerCallbackQuery then editMessageText", atEngine)
-			}
-			retryAtEngine := decodeCallParams(t, atEngine[1].body)
-			if retryAtEngine["text"] != "⏳ Retrying with SenseVoice… 0s" || retryAtEngine["reply_markup"] != "{}" || atEngine[1].msgID != "4004" {
-				t.Errorf("Retrying edit not yet correctly applied when the engine call started: %+v", retryAtEngine)
-			}
-
-			calls := tc.snapshot()
-			if len(calls) != 3 {
-				t.Fatalf("calls = %d, want exactly 3 (answerCallbackQuery + retry-status edit + final transcript edit), got %+v", len(calls), calls)
-			}
-			if calls[0].method != "answerCallbackQuery" {
-				t.Fatalf("1st call method = %q, want answerCallbackQuery (A6: spinner cleared first)", calls[0].method)
-			}
-			if calls[1].method != "editMessageText" || calls[2].method != "editMessageText" {
-				t.Fatalf("2nd/3rd call methods = %q, %q, want editMessageText, editMessageText (failureMsg is REUSED, never a new send)", calls[1].method, calls[2].method)
-			}
-			retryParams := decodeCallParams(t, calls[1].body)
-			if retryParams["text"] != "⏳ Retrying with SenseVoice… 0s" {
-				t.Errorf("1st edit (retry status) text = %q, want exactly the Retrying-at-0s text", retryParams["text"])
-			}
-			if retryParams["reply_markup"] != "{}" {
-				t.Errorf("1st edit (retry status) reply_markup = %q, want exactly %q (buttons cleared in the SAME edit)", retryParams["reply_markup"], "{}")
-			}
-			finalParams := decodeCallParams(t, calls[2].body)
-			if finalParams["text"] != "🗣️ transcribed" {
-				t.Errorf("2nd edit (final) text = %q, want exactly %q", finalParams["text"], "🗣️ transcribed")
-			}
-			if finalParams["reply_markup"] != "{}" {
-				t.Errorf("2nd edit (final) reply_markup = %q, want exactly %q (no buttons)", finalParams["reply_markup"], "{}")
-			}
-			if calls[1].msgID != "4004" || calls[2].msgID != "4004" {
-				t.Errorf("both edits must target failureMsg (message_id=4004) only — no other message: retry msg_id=%q, final msg_id=%q", calls[1].msgID, calls[2].msgID)
-			}
-		})
+		}
+		if routed != 1 || edits != 3 || status.ReplyMarkup != nil || status.Message != "🗣️ transcribed" {
+			t.Fatal("retry replayed or lost the final status")
+		}
 	}
 }
 
@@ -277,17 +330,29 @@ func TestVretryCallback_A9Chain_RetryAlsoFails_PreservesRecovery(t *testing.T) {
 	bs := &types.BotState{Bot: bot}
 	RegisterCallbackHandlers(bs)
 
-	V := &tele.Message{ID: 1001, Chat: &tele.Chat{ID: 500, Type: tele.ChatPrivate}, Voice: &tele.Voice{File: tele.File{FileID: "orig-file-abc"}}}
-	failureMsg := &tele.Message{ID: 4004, Chat: V.Chat, ReplyTo: V}
+	V := audioFixture(500, 1001, "Voice", "clip.mp3", "audio/mp3")
+	failureMsg := tgfake.Text(500, 4004, 0, "")
+	failureMsg.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: 1001}
+	tc.server.On("getMessages", func(p map[string]any) tgfake.Reply {
+		if p["message_id"] == 4004 {
+			return tgfake.Messages(tgfake.Text(500, 4004, 0, "⏳ Retrying with SenseVoice… 0s"))
+		}
+		if p["message_id"] == 1001 {
+			return tgfake.Messages(V)
+		}
+		return tgfake.Messages(tgfake.Text(500, 2002, 0, "original"))
+	})
 
-	downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
+	downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+		return writeTempFile(t, "audio-bytes"), nil
+	}
 	transcribeWithEngineFn = func(path, engine string) (string, string, error) {
 		return "", engine, errors.New("boom retry-transcribe")
 	}
 
 	replyToID := 2002
 	data := "\fvretry|sensevoice|" + strconv.Itoa(replyToID) + "|0"
-	bot.ProcessUpdate(tele.Update{Callback: &tele.Callback{Sender: &tele.User{ID: 1}, Message: failureMsg, Data: data}})
+	click(bs, failureMsg, data)
 
 	calls := tc.snapshot()
 	if len(calls) != 3 {
@@ -324,21 +389,33 @@ func TestVretryCallback_APIForcedPath(t *testing.T) {
 	bs := &types.BotState{Bot: bot}
 	RegisterCallbackHandlers(bs)
 
-	V := &tele.Message{ID: 1001, Chat: &tele.Chat{ID: 500, Type: tele.ChatPrivate}, Audio: &tele.Audio{File: tele.File{FileID: "orig-file-api"}, FileName: "clip.mp3"}}
-	failureMsg := &tele.Message{ID: 4004, Chat: V.Chat, ReplyTo: V}
+	V := audioFixture(500, 1001, "Audio", "clip.mp3", "audio/mp3")
+	failureMsg := tgfake.Text(500, 4004, 0, "")
+	failureMsg.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: 1001}
+	tc.server.On("getMessages", func(p map[string]any) tgfake.Reply {
+		if p["message_id"] == 4004 {
+			return tgfake.Messages(tgfake.Text(500, 4004, 0, "⏳ Retrying with API… 0s"))
+		}
+		if p["message_id"] == 1001 {
+			return tgfake.Messages(V)
+		}
+		return tgfake.Messages(tgfake.Text(500, 2002, 0, "original"))
+	})
 
-	downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
+	downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+		return writeTempFile(t, "audio-bytes"), nil
+	}
 	var gotEngine string
 	transcribeWithEngineFn = func(path, engine string) (string, string, error) {
 		gotEngine = engine
 		return "api transcript", engine, nil
 	}
-	processUserInputFn = func(bs *types.BotState, ctx tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
+	processUserInputFn = func(bs *types.BotState, ctx *incoming, bot *telegram.Client, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
 		return nil
 	}
 
 	data := "\fvretry|api|2002|0"
-	bot.ProcessUpdate(tele.Update{Callback: &tele.Callback{Sender: &tele.User{ID: 1}, Message: failureMsg, Data: data}})
+	click(bs, failureMsg, data)
 
 	if gotEngine != "api" {
 		t.Errorf("forced engine reaching transcribeWithEngineFn = %q, want api", gotEngine)
@@ -360,14 +437,27 @@ func TestVretryCallback_APIForcedPath(t *testing.T) {
 	if retryParams["text"] != "⏳ Retrying with API… 0s" {
 		t.Errorf("1st edit (retry status) text = %q, want exactly the Retrying-with-API-at-0s text", retryParams["text"])
 	}
-	if retryParams["reply_markup"] != "{}" {
-		t.Errorf("1st edit (retry status) reply_markup = %q, want exactly %q (buttons cleared in the same edit)", retryParams["reply_markup"], "{}")
+	if retryParams["reply_markup"] != "" {
+		t.Errorf("1st edit (retry status) reply_markup = %q, want exactly %q (buttons cleared in the same edit)", retryParams["reply_markup"], "")
 	}
 	finalParams := decodeCallParams(t, calls[2].body)
 	if finalParams["text"] != "🗣️ api transcript" {
 		t.Errorf("2nd edit (final) text = %q, want exactly %q", finalParams["text"], "🗣️ api transcript")
 	}
-	if finalParams["reply_markup"] != "{}" {
-		t.Errorf("2nd edit (final) reply_markup = %q, want exactly %q (no buttons)", finalParams["reply_markup"], "{}")
+	if finalParams["reply_markup"] != "" {
+		t.Errorf("2nd edit (final) reply_markup = %q, want exactly %q (no buttons)", finalParams["reply_markup"], "")
 	}
+}
+
+func audioFixture(chat int64, id int, kind, name, mime string) *tg.Message {
+	m := tgfake.Text(chat, id, 0, "")
+	doc := &tg.Document{ID: int64(id), DCID: 2, MimeType: mime}
+	if name != "" {
+		doc.Attributes = append(doc.Attributes, &tg.DocumentAttributeFilename{FileName: name})
+	}
+	if kind != "Document" {
+		doc.Attributes = append(doc.Attributes, &tg.DocumentAttributeAudio{Voice: kind == "Voice"})
+	}
+	m.Media = &tg.MessageMediaDocument{Document: doc}
+	return m
 }

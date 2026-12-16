@@ -13,7 +13,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 func registerTool(mux *http.ServeMux, bs *types.BotState) {
@@ -80,7 +80,7 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 					http.Error(w, "invalid option index", 400)
 					return
 				}
-				editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: snap.ChatID}}
+				editMsg := telegram.MessageAt(snap.ChatID, msgID)
 				if snap.Questions[qIdx].MultiSelect {
 					if labels, _ := handlers.ToggleAskAndReedit(bs, editMsg, snap, qIdx, optIdx); labels == nil {
 						http.Error(w, "not found", 404)
@@ -103,7 +103,7 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 					} else {
 						logger.Info(fmt.Sprintf("AskUserQuestion option selected via API: msg_id=%d q=%d opt=%d label=%s", msgID, qIdx, optIdx, snap.Questions[qIdx].OptionLabels[optIdx]))
 						newMarkup := helpers.RebuildAskMarkup(questions, snap.MsgText)
-						helpers.RetryEdit(bot, editMsg, newMarkup)
+						helpers.RetryFreezeEdit(bot, editMsg, "", newMarkup)
 					}
 				}
 			}
@@ -187,9 +187,9 @@ func registerTool(mux *http.ServeMux, bs *types.BotState) {
 		})
 		if won {
 			capturedMarkup := frozenMarkup
-			bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, _ string, _ int) {
-				editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-				_, err := helpers.RetryEdit(bot, editMsg, capturedMarkup)
+			bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, body string, _ int) {
+				editMsg := telegram.MessageAt(eChatID, eID)
+				err := helpers.RetryFreezeEdit(bot, editMsg, "", capturedMarkup)
 				if err != nil {
 					logger.Error(fmt.Sprintf("group text API: AskQ EDIT failed msg_id=%d err=%v", eID, err))
 				} else {

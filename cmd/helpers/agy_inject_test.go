@@ -15,7 +15,6 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 // This is the four-option command dialog captured by TC7_COMMANDS. It has no
@@ -90,11 +89,7 @@ func newAGYInputTest(t *testing.T, screen string, state AGYInputState) (SafeInje
 	const chatID, topicID = 42, 17
 	server := tgfake.New(t)
 	messageReply := func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Result: map[string]interface{}{
-			"message_id":        9001,
-			"chat":              map[string]interface{}{"id": chatID},
-			"message_thread_id": topicID,
-		}}
+		return tgfake.Sent(9001)
 	}
 	server.On("sendRichMessage", messageReply)
 	server.On("editMessageText", messageReply)
@@ -107,7 +102,7 @@ func newAGYInputTest(t *testing.T, screen string, state AGYInputState) (SafeInje
 		StopCooldown:    stores.NewStopCooldownStore(),
 		ReactionTracker: stores.NewReactionTrackerStore(),
 		HookRunning:     stores.NewHookRunningStateStore(),
-		ResolveChat:     func(string) (*tele.Chat, string, int) { return &tele.Chat{ID: chatID}, fmt.Sprint(chatID), topicID },
+		ResolveChat:     func(string) (int64, int) { return chatID, topicID },
 		FormatPaneID:    func(string) string { return target.PaneID },
 	}
 	p.SessionState.Add("native-session", tmux, dir, "")
@@ -656,7 +651,7 @@ exec "$TG_CLI_TEST_REAL_TMUX" "$@"
 				if call.Method == "setMessageReaction" {
 					if reaction, ok := call.Params["reaction"].([]interface{}); ok && len(reaction) == 0 {
 						t.Logf("receipt clear: %+v", call.Params)
-						cleared = append(cleared, int(call.Params["message_id"].(float64)))
+						cleared = append(cleared, int(call.Params["message_id"].(int)))
 					}
 				}
 			}

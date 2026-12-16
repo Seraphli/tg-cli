@@ -7,7 +7,8 @@ import (
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 // statusNowFn is an A3-style seam so tests can inject a controllable clock. Used by the FIFO queue
@@ -142,21 +143,21 @@ func audioStatusText(ticket int64, verb, engine string) (text string, ok bool) {
 // (fixed markers, never the transcript text).
 type audioStatus struct {
 	mu   sync.Mutex
-	bot  *tele.Bot
-	msg  *tele.Message
+	bot  *telegram.Client
+	msg  *tg.Message
 	text string
 }
 
 // newAudioStatus sends text as a brand-new reply to c's message — NO reply_markup argument (nothing to
 // clear on a message that doesn't exist yet). On a send failure, logs send_error and returns a status
 // with no backing message; subsequent update calls become safe no-ops.
-func newAudioStatus(bot *tele.Bot, c tele.Context, text string) *audioStatus {
-	msg, err := bot.Reply(c.Message(), text)
+func newAudioStatus(bot *telegram.Client, c *incoming, text string) *audioStatus {
+	id, err := helpers.RetrySend(bot, c.chatID, text, helpers.SendOpts{ReplyID: c.msg.ID, TopicID: c.topicID})
 	if err != nil {
-		logger.Error(fmt.Sprintf("Voice status: send_error=%v", err))
+		logger.Error("Voice status: send_error")
 		return &audioStatus{bot: bot, text: text}
 	}
-	return &audioStatus{bot: bot, msg: msg, text: text}
+	return &audioStatus{bot: bot, msg: telegram.MessageAt(c.chatID, id), text: text}
 }
 
 // reuseAudioStatus edits existing into text, with an explicit empty markup in that same edit — the
@@ -164,9 +165,9 @@ func newAudioStatus(bot *tele.Bot, c tele.Context, text string) *audioStatus {
 // whether that edit actually succeeded: msgID is never 0 on the reuse path (unlike the brand-new-send
 // path), so the caller cannot use msgID alone to tell a successful edit from a failed one ([P.Step 2]
 // round-1 D2 fix) — it must use this return value instead.
-func reuseAudioStatus(bot *tele.Bot, existing *tele.Message, text string) (*audioStatus, bool) {
+func reuseAudioStatus(bot *telegram.Client, existing *tg.Message, text string) (*audioStatus, bool) {
 	s := &audioStatus{bot: bot, msg: existing}
-	ok := s.update(text, &tele.ReplyMarkup{})
+	ok := s.update(text, nil)
 	return s, ok
 }
 
@@ -180,26 +181,20 @@ func (s *audioStatus) msgID() int {
 	return s.msg.ID
 }
 
-// update edits the status message to text with markup, which MUST be explicit (either real retry
-// buttons or an empty &tele.ReplyMarkup{} — SPEC SS2; never nil, never omitted) on every call. Returns
-// true only when an edit actually happened (text changed AND the edit succeeded) — false when the text
-// was unchanged (no-op, no Bot API call), when there is no backing message, or when the edit failed
-// (edit_error already logged here). The whole method runs under s.mu so concurrent callers (the ticker
-// goroutine and the handler goroutine) are serialized and each compares against the text actually sent
-// last.
-func (s *audioStatus) update(text string, markup *tele.ReplyMarkup) bool {
+// Serialize progress updates. Only a confirmed edit changes the last accepted text.
+func (s *audioStatus) update(text string, markup *tg.ReplyInlineMarkup) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if text == s.text {
 		return false
 	}
-	s.text = text
 	if s.msg == nil {
 		return false
 	}
-	if _, err := helpers.RetryEdit(s.bot, s.msg, text, markup); err != nil {
-		logger.Error(fmt.Sprintf("Voice status: msg_id=%d edit_error=%v", s.msg.ID, err))
+	if err := helpers.RetryEdit(s.bot, s.msg, text, helpers.SendOpts{Markup: markup, Clear: markup == nil && s.text == "" && s.msg.ReplyMarkup != nil}); err != nil {
+		logger.Error(fmt.Sprintf("Voice status: msg_id=%d edit_error", s.msg.ID))
 		return false
 	}
+	s.text = text
 	return true
 }

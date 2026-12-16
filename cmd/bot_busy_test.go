@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,8 +15,8 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 // newBusyButtonRig isolates the route and state reader; Telegram requests are recorded by tgfake.
@@ -51,7 +52,7 @@ func scriptBusyMessageIDs(s *tgfake.Server, chatID int64) {
 	var ids atomic.Int64
 	ids.Store(9000)
 	s.On("sendMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": ids.Add(1), "chat": map[string]interface{}{"id": chatID}}}
+		return tgfake.Sent(int(ids.Add(1)))
 	})
 }
 
@@ -69,8 +70,8 @@ func waitBusyButtonAction(t *testing.T, bs *BotState, chatID int64, topicID int,
 
 func assertBusyButton(t *testing.T, call tgfake.Call) {
 	t.Helper()
-	raw, _ := call.Params["reply_markup"].(string)
-	var kb tele.ReplyMarkup
+	raw, _ := json.Marshal(call.Params["reply_markup"])
+	var kb tgfake.Buttons
 	if err := json.Unmarshal([]byte(raw), &kb); err != nil {
 		t.Fatalf("%s reply_markup %q: %v", call.Method, raw, err)
 	}
@@ -151,9 +152,15 @@ func TestBusyTick_InterruptButtonLifecycle(t *testing.T) {
 	entry.LastFloatAt = time.Now().Add(-3 * time.Second)
 	bs.BusyStatus.Update(entry)
 	helpers.FloatMarker.Mark(-1002, 7, time.Now())
+	before := len(s.Calls())
 	runBusyTick(bs)
-	waitBusyButtonAction(t, bs, -1002, 7, func() bool { e, _ := bs.BusyStatus.Get(-1002, 7); return e.MsgID == 9002 })
+	bs.Bot.WaitSends()
+	calls := s.Calls()[before:]
 	entry, _ = bs.BusyStatus.Get(-1002, 7)
+	if len(calls) != 2 || calls[0].Method != "deleteMessage" || fmt.Sprint(calls[0].Params["message_id"]) != "9001" ||
+		calls[1].Method != "sendMessage" || entry.MsgID != 9002 {
+		t.Fatalf("refloat did not replace card 9001 with 9002: current=%d calls=%+v", entry.MsgID, calls)
+	}
 	if entry.SessionID != "owner-session" || !entry.StartedAt.Equal(started) {
 		t.Errorf("refloat changed ownership or elapsed anchor: %+v", entry)
 	}
@@ -177,9 +184,9 @@ func TestBusyTick_InterruptOwnerDeletedBeforeReplacement(t *testing.T) {
 			var deletes atomic.Int32
 			s.On("deleteMessage", func(map[string]interface{}) tgfake.Reply {
 				if deletes.Add(1) == 1 {
-					return tgfake.Reply{Err: "delete failed"}
+					return tgfake.Reply{Err: "MESSAGE_DELETE_FORBIDDEN"}
 				}
-				return tgfake.Reply{Result: true}
+				return tgfake.Deleted()
 			})
 			runBusyTick(bs)
 			waitBusyButtonAction(t, bs, -1002, 7, func() bool { return s.Count("deleteMessage") == 1 })
@@ -798,5 +805,126 @@ func TestBusyTick_CodexErrorTurnNotifies(t *testing.T) {
 	if len(sent) != 1 || !strings.HasPrefix(sent[0], "-1005 ") || !strings.Contains(sent[0], "Run Error") ||
 		!strings.Contains(sent[0], "⚠️ codex run error") || !strings.Contains(sent[0], "The usage limit of this test account is reached.") {
 		t.Errorf("messages sent = %q, want exactly one to chat -1005 holding Run Error, the codex run error line and the rollout's message", sent)
+	}
+}
+
+func TestBusyLateReceiptAfterRefloat(t *testing.T) {
+	const chat, topic = -1002, 7
+	for _, lost := range []int{1, 2} {
+		t.Run(fmt.Sprintf("lost-%d", lost), func(t *testing.T) {
+			bs, _, state := newBusyButtonRig(t)
+			archive := helpers.Archive
+			helpers.Archive = nil
+			t.Cleanup(func() { helpers.Archive = archive })
+			r := &delayedReceiptRPC{lose: map[int]bool{lost: true}}
+			r.attach(t, bs)
+			dir := t.TempDir()
+			bs.BusyStatus = stores.NewBusyStatusStore(dir)
+			if err := restoreBusyStatus(bs); err != nil {
+				t.Fatal(err)
+			}
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, chat, topic, func() bool { e, _ := bs.BusyStatus.Get(chat, topic); return e.RandomID != 0 })
+			first, _ := bs.BusyStatus.Get(chat, topic)
+			if lost == 2 {
+				first.LastFloatAt = time.Now().Add(-3 * time.Second)
+				if err := bs.BusyStatus.Update(first); err != nil {
+					t.Fatal(err)
+				}
+				helpers.FloatMarker.Mark(chat, topic, time.Now())
+				runBusyTick(bs)
+				waitBusyButtonAction(t, bs, chat, topic, func() bool {
+					e, _ := bs.BusyStatus.Get(chat, topic)
+					return e.RandomID != 0 && e.RandomID != first.RandomID
+				})
+			}
+			pending, _ := bs.BusyStatus.Get(chat, topic)
+			if pending.MsgID != 0 || pending.RandomID != r.sent[lost-1] || !pending.StartedAt.Equal(first.StartedAt) {
+				t.Fatalf("wrong pending card %+v", pending)
+			}
+			if id, err := helpers.RetrySend(bs.Bot, chat, "follow-up", helpers.SendOpts{TopicID: topic}); err != nil || id != lost+1 {
+				t.Fatal("ordinary send blocked")
+			}
+			bs.Bot.ClosePending()
+			bs.BusyStatus = stores.NewBusyStatusStore(dir)
+			if err := bs.Bot.OpenPending(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := restoreBusyStatus(bs); err != nil {
+				t.Fatal(err)
+			}
+			if e, ok := bs.BusyStatus.Get(chat, topic); !ok || e.RandomID != pending.RandomID {
+				t.Fatal("restart discarded pending card")
+			}
+			if lost == 1 {
+				*state = stores.BusyIdle
+			} else {
+				bs.SessionState.Remove("owner-session")
+				bs.SessionState.Add("replacement", "%2@/tmp/tg-cli-test-none", "/work", "")
+				bs.SessionState.SetName("replacement", "owner")
+			}
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, chat, topic, func() bool { _, ok := bs.BusyStatus.Get(chat, topic); return !ok })
+			*state = stores.BusyWorking
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, chat, topic, func() bool { e, ok := bs.BusyStatus.Get(chat, topic); return ok && e.MsgID == lost+2 })
+			current, _ := bs.BusyStatus.Get(chat, topic)
+			r.confirm(t, bs, lost)
+			stop := runReceiptRecovery(t, bs)
+			defer stop()
+			awaitReceiptCount(t, bs, 0)
+			r.confirm(t, bs, lost)
+			if e, ok := bs.BusyStatus.Get(chat, topic); !ok || e != current {
+				t.Fatal("late receipt removed the new card")
+			}
+			*state = stores.BusyWaiting
+			runBusyTick(bs)
+			waitBusyButtonAction(t, bs, chat, topic, func() bool { e, _ := bs.BusyStatus.Get(chat, topic); return e.State == stores.BusyWaiting })
+			want := []int{1}
+			if lost == 2 {
+				want = append(want, 2)
+			}
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if !slices.Equal(r.deletes, want) || !slices.Equal(r.edits, []int{current.MsgID}) || len(r.sent) != lost+2 {
+				t.Fatalf("deletes=%v edits=%v sends=%d", r.deletes, r.edits, len(r.sent))
+			}
+		})
+	}
+}
+
+func TestBusyCrashBeforeRandomIDWrite(t *testing.T) {
+	bs, _, _ := newBusyButtonRig(t)
+	r := &delayedReceiptRPC{}
+	r.attach(t, bs)
+	dir := t.TempDir()
+	s := stores.NewBusyStatusStore(dir)
+	if err := s.Load(bs.Bot.BotID); err != nil {
+		t.Fatal(err)
+	}
+	e := stores.BusyStatusEntry{ChatID: -1002, TopicID: 7, SessionID: "owner-session", StartedAt: time.Now(), State: stores.BusyWorking}
+	if err := s.Update(e); err != nil {
+		t.Fatal(err)
+	}
+	id, err := bs.Bot.Prepare(t.Context(), telegram.PendingSend{ChatID: e.ChatID, TopicID: e.TopicID,
+		Owner:   telegram.Owner{Kind: "busy", SessionID: e.SessionID, StartedAt: e.StartedAt, State: int(e.State)},
+		Payload: telegram.Payload{Text: statusText("owner", 0, e.State, ""), NoFloat: true, Silent: true, Markup: helpers.BusyInterruptKeyboard()}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs.Bot.ClosePending()
+	if err := bs.Bot.OpenPending(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	bs.BusyStatus = stores.NewBusyStatusStore(dir)
+	if err := restoreBusyStatus(bs); err != nil {
+		t.Fatal(err)
+	}
+	stop := runReceiptRecovery(t, bs)
+	awaitReceiptCount(t, bs, 0)
+	stop()
+	got, ok := bs.BusyStatus.Get(e.ChatID, e.TopicID)
+	if !ok || got.RandomID != id || got.MsgID != 1 || got.SentAt.IsZero() || !got.StartedAt.Equal(e.StartedAt) || !slices.Equal(r.sent, []int64{id}) || len(r.deletes) != 0 {
+		t.Fatal("startup did not recover the original Working send")
 	}
 }

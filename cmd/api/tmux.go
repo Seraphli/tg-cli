@@ -13,7 +13,6 @@ import (
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/pairing"
-	tele "gopkg.in/telebot.v3"
 )
 
 func registerTmux(mux *http.ServeMux, bs *types.BotState) {
@@ -125,13 +124,13 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 		logger.Info(fmt.Sprintf("tmux event received: event=%s session=%s pane=%s", req.Event, req.Session, req.Pane))
 		switch req.Event {
 		case "session-created":
-			var notifyChat *tele.Chat
+			var notifyChat int64
 			var topicID int
 			paneID := ""
 			if req.Session != "" {
 				info := bs.SessionState.FindByName(req.Session)
 				if info != nil {
-					notifyChat, _, topicID = helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
+					notifyChat, topicID = helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
 				}
 				panes, err := injector.ListPanes(req.Session)
 				if err == nil && len(panes) > 0 {
@@ -139,13 +138,13 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 					bs.TmuxPaneCache.Store(req.Session, paneID)
 				}
 			}
-			if notifyChat == nil {
+			if notifyChat == 0 {
 				chatID, err := strconv.ParseInt(pairing.GetDefaultChatID(), 10, 64)
 				if err == nil {
-					notifyChat = &tele.Chat{ID: chatID}
+					notifyChat = chatID
 				}
 			}
-			if notifyChat != nil {
+			if notifyChat != 0 {
 				label := req.Session
 				if paneID != "" {
 					label = fmt.Sprintf("%s (%s)", paneID, req.Session)
@@ -154,15 +153,12 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 					label = "(unknown)"
 				}
 				msgText := fmt.Sprintf("🟢 Tmux Session Created: %s", label)
-				var sendOpts []interface{}
-				if topicID > 0 {
-					sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
-				}
-				helpers.RetrySend(bot, notifyChat, msgText, sendOpts...)
+				sendOpts := helpers.SendOpts{TopicID: topicID}
+				helpers.RetrySend(bot, notifyChat, msgText, sendOpts)
 				logger.Info(fmt.Sprintf("tmux session-created notification: pane=%s session=%s", paneID, req.Session))
 			}
 		case "session-closed":
-			var notifyChat *tele.Chat
+			var notifyChat int64
 			var topicID int
 			agentName := ""
 			paneID := ""
@@ -176,13 +172,13 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 					if paneID == "" {
 						paneID = notify.FormatPaneID(info.TmuxTarget)
 					}
-					notifyChat, _, topicID = helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
+					notifyChat, topicID = helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
 				}
 			}
-			if notifyChat == nil {
+			if notifyChat == 0 {
 				chatID, err := strconv.ParseInt(pairing.GetDefaultChatID(), 10, 64)
 				if err == nil {
-					notifyChat = &tele.Chat{ID: chatID}
+					notifyChat = chatID
 				}
 			}
 			bs.InjectQueue.ClearDeadTargets(injector.TargetExists)
@@ -192,7 +188,7 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 					helpers.CleanDeadSession(bs.SessionState, bs.Pages, bs.SessionCounts, bs.InjectQueue, bs.HookRunning, si.TmuxTarget)
 				}
 			}
-			if notifyChat != nil {
+			if notifyChat != 0 {
 				label := req.Session
 				if paneID != "" {
 					label = fmt.Sprintf("%s (%s)", paneID, req.Session)
@@ -204,11 +200,8 @@ func registerTmux(mux *http.ServeMux, bs *types.BotState) {
 					label = "(unknown)"
 				}
 				msgText := fmt.Sprintf("🔴 Tmux Session Closed: %s", label)
-				var sendOpts []interface{}
-				if topicID > 0 {
-					sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
-				}
-				helpers.RetrySend(bot, notifyChat, msgText, sendOpts...)
+				sendOpts := helpers.SendOpts{TopicID: topicID}
+				helpers.RetrySend(bot, notifyChat, msgText, sendOpts)
 				logger.Info(fmt.Sprintf("tmux session-closed notification: pane=%s session=%s agent=%s", paneID, req.Session, agentName))
 			}
 		}

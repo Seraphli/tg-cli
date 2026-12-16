@@ -21,7 +21,6 @@ import (
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 type permissionAPIStub struct {
@@ -113,7 +112,7 @@ func newPermissionTestAt(t *testing.T, target injector.TmuxTarget) (*types.BotSt
 	server := tgfake.New(t)
 	for _, method := range []string{"sendRichMessage", "sendMessage"} {
 		server.On(method, func(map[string]interface{}) tgfake.Reply {
-			return tgfake.Reply{Result: map[string]interface{}{"message_id": 9001}}
+			return tgfake.Sent(int(9001))
 		})
 	}
 	bs := &types.BotState{
@@ -169,7 +168,7 @@ func drainPermissionMessages(t *testing.T, bs *types.BotState, session string) {
 
 func registerPermissionTest(t *testing.T, bs *types.BotState, api *permissionAPIStub, p helpers.HookPayload, target injector.TmuxTarget) stores.EntrySnapshot {
 	t.Helper()
-	id, err := registerAGYPermission(bs, p, "1234", api.step, &tele.Chat{ID: -1001}, 17, target)
+	id, err := registerAGYPermission(bs, p, "1234", api.step, int64(-1001), 17, target)
 	if err != nil || id == "" {
 		t.Fatalf("register approval: id=%q err=%v", id, err)
 	}
@@ -186,7 +185,7 @@ func runPermissionObserver(t *testing.T, bs *types.BotState, p helpers.HookPaylo
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		observeAGYPermission(bs, p, &tele.Chat{ID: -1001}, 17, target)
+		observeAGYPermission(bs, p, int64(-1001), 17, target)
 	}()
 	t.Cleanup(func() {
 		bs.SessionState.Remove(p.SessionID)
@@ -661,7 +660,7 @@ func TestWatchAGYPermissionWithoutConnectionIsSilent(t *testing.T) {
 	}
 	for _, toolID := range []string{"first-tool", "second-tool"} {
 		p.ToolUseID = toolID
-		observeAGYPermission(bs, p, &tele.Chat{ID: -1001}, 17, target)
+		observeAGYPermission(bs, p, int64(-1001), 17, target)
 	}
 	drainPermissionMessages(t, bs, p.SessionID)
 	if server.Count("sendRichMessage") != 0 || len(bs.PendingWait.FindBySessionSnapshots(p.SessionID)) != 0 {
@@ -672,9 +671,9 @@ func TestWatchAGYPermissionWithoutConnectionIsSilent(t *testing.T) {
 func TestWatchAGYPermissionCardSendFailureLeavesNoPendingCard(t *testing.T) {
 	bs, server, _, p, target := newPermissionTest(t)
 	reject := func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: invalid approval topic"}
+		return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 	}
-	server.On("sendRichMessage", reject)
+	server.On("sendRichMessage", func(map[string]any) tgfake.Reply { return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"} })
 	server.On("sendMessage", reject)
 	done := runPermissionObserver(t, bs, p, target)
 	select {
@@ -723,7 +722,7 @@ func assertAGYFrozenPermission(t *testing.T, params map[string]interface{}, snap
 		if rich["html"] != helpers.FinalizeRichHTMLWithID(snap.MsgText, 0) || rich["skip_entity_detection"] != true {
 			t.Fatalf("freeze edit changed rich content: %+v", rich)
 		}
-	} else if params["text"] != snap.MsgText || params["parse_mode"] != "HTML" {
+	} else if !tgfake.MatchesHTML(params, snap.MsgText) {
 		t.Fatalf("freeze edit changed legacy content: %+v", params)
 	}
 	want := `{"inline_keyboard":[[{"text":"❌ Cancelled","callback_data":"\fperm|noop"}]]}`
@@ -820,13 +819,13 @@ func TestAGYPermissionEarlyDecisionFreezesRichWithLegacyFallback(t *testing.T) {
 		} else if err := DecideAGYPermission(bs, *snap, "allow"); err != nil {
 			t.Errorf("early native decision: %v", err)
 		}
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": 9001, "chat": map[string]interface{}{"id": -1001}}}
+		return tgfake.Sent(int(9001))
 	})
 	server.On("editMessageText", func(params map[string]interface{}) tgfake.Reply {
 		if params["rich_message"] != nil {
-			return tgfake.Reply{Err: "Bad Request: can't parse rich message"}
+			return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 		}
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": 9001, "chat": map[string]interface{}{"id": -1001}}}
+		return tgfake.Sent(int(9001))
 	})
 	snap := registerPermissionTest(t, bs, api, p, target)
 	waitPermissionTest(t, func() bool { return server.Count("editMessageText") >= 2 })
@@ -893,7 +892,7 @@ func TestAGYPermissionCardFallback(t *testing.T) {
 	bs.SessionState.SetName(p.SessionID, "card-agent")
 	p.ToolInput = json.RawMessage(`{"toolSummary":"Check <path>","BypassSandbox":true}`)
 	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: chat does not support rich messages"}
+		return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 	})
 	snap := registerPermissionTest(t, bs, api, p, target)
 	calls := server.Calls()
@@ -901,7 +900,7 @@ func TestAGYPermissionCardFallback(t *testing.T) {
 		t.Fatalf("unexpected approval fallback methods: %v", server.Methods())
 	}
 	legacy := calls[1].Params
-	if legacy["text"] != snap.MsgText || legacy["parse_mode"] != "HTML" || fmt.Sprint(legacy["message_thread_id"]) != "17" || snap.Rich {
+	if !tgfake.MatchesHTML(legacy, snap.MsgText) || fmt.Sprint(legacy["message_thread_id"]) != "17" || snap.Rich {
 		t.Fatalf("fallback changed body, format, or routing: %+v", legacy)
 	}
 	assertPermissionButtons(t, legacy, `{"inline_keyboard":[[{"text":"Allow","callback_data":"\fperm|allow"},{"text":"Deny","callback_data":"\fperm|deny"}],[{"text":"❌ Cancel","callback_data":"\fperm|cancel"}]]}`)
@@ -922,7 +921,7 @@ func TestAGYPermissionCardPublishesPagesBeforeDeferredEdit(t *testing.T) {
 	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
 		snap, ok := bs.PendingWait.FindByTmuxTarget(p.TmuxTarget)
 		if !ok {
-			return tgfake.Reply{Err: "Bad Request: missing pending entry"}
+			return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 		}
 		bs.PendingWait.ResolveIfUnresolved(snap.UUID, stores.WaitEvent{Type: "cancel"})
 		bs.PendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, body string, _ int) {
@@ -933,7 +932,7 @@ func TestAGYPermissionCardPublishesPagesBeforeDeferredEdit(t *testing.T) {
 			}
 			seen <- published
 		})
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": 9001, "chat": map[string]interface{}{"id": -1001}}}
+		return tgfake.Sent(int(9001))
 	})
 	snap := registerPermissionTest(t, bs, api, p, target)
 	select {
@@ -977,7 +976,7 @@ func TestAGYPermissionLongCardFallsBackBeforePublishing(t *testing.T) {
 	command := strings.Repeat(strings.Repeat("审批<&>", 72)+"\n\n", 48) + "approval-tail"
 	p.ToolInput, _ = json.Marshal(map[string]string{"command": command})
 	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: chat does not support rich messages"}
+		return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 	})
 	snap := registerPermissionTest(t, bs, api, p, target)
 	page, ok := bs.Pages.Get(snap.ChatID, snap.MsgID)
@@ -985,7 +984,7 @@ func TestAGYPermissionLongCardFallsBackBeforePublishing(t *testing.T) {
 		t.Fatalf("actual legacy approval was not published: rich=%v", snap.Rich)
 	}
 	calls := server.Calls()
-	if len(calls) != 2 || calls[1].Method != "sendMessage" || calls[1].Params["text"] != snap.MsgText {
+	if len(calls) != 2 || calls[1].Method != "sendMessage" || !tgfake.MatchesHTML(calls[1].Params, snap.MsgText) {
 		t.Fatalf("fallback did not publish the accepted body: %v", server.Methods())
 	}
 	for i := 2; i <= len(page.Chunks); i++ {
@@ -996,7 +995,7 @@ func TestAGYPermissionLongCardFallsBackBeforePublishing(t *testing.T) {
 	calls = server.Calls()
 	for i, call := range calls[1:] {
 		body, _ := call.Params["text"].(string)
-		if body == "" || utf8.RuneCountInString(body) > 4096 || call.Params["parse_mode"] != "HTML" ||
+		if body == "" || utf8.RuneCountInString(body) > 4096 || call.Params["rich_message"] != nil ||
 			strings.Contains(body, "<details>") || strings.Contains(body, "<br>") {
 			t.Fatalf("approval page %d was not bounded legacy HTML", i+1)
 		}
@@ -1043,7 +1042,7 @@ func TestAGYPermissionPagesKeepNativeDecisionOnEveryPage(t *testing.T) {
 			t.Fatalf("native denial edited a different message: %+v", call.Params)
 		}
 		raw, _ := json.Marshal(call.Params["reply_markup"])
-		var markup tele.ReplyMarkup
+		var markup tgfake.Buttons
 		if err := json.Unmarshal(raw, &markup); err != nil {
 			t.Fatal(err)
 		}
@@ -1080,7 +1079,7 @@ func TestAGYPermissionFreezeQueuedBeforeOtherChatSendsSameMessageID(t *testing.T
 		}
 		bs.PendingWait.Register(&stores.PendingWaitEntry{UUID: otherUUID})
 		err := bs.MessageQueue.Dispatch(otherSession, "test:second-approval-send", func() error {
-			result := sendPermissionCard(bs, otherSession, otherUUID, &tele.Chat{ID: otherChatID}, 18, notify.PermissionData{
+			result := sendPermissionCard(bs, otherSession, otherUUID, int64(otherChatID), 18, notify.PermissionData{
 				ToolName:  "Bash",
 				ToolInput: map[string]interface{}{"command": strings.Repeat("other first ", 3000) + "other last"},
 			}, "")
@@ -1116,7 +1115,7 @@ func TestAGYPermissionFreezeQueuedBeforeOtherChatSendsSameMessageID(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	var markup tele.ReplyMarkup
+	var markup tgfake.Buttons
 	if err := json.Unmarshal(raw, &markup); err != nil {
 		t.Fatal(err)
 	}
@@ -1126,7 +1125,7 @@ func TestAGYPermissionFreezeQueuedBeforeOtherChatSendsSameMessageID(t *testing.T
 		t.Fatalf("freeze did not keep decision and navigation: %s", raw)
 	}
 	other, ok := bs.Pages.Get(otherChatID, snap.MsgID)
-	if !ok || len(other.Chunks) < 2 || other.CurrentPage != 1 || other.PermRows[0][1].Text != "Deny" {
+	if !ok || len(other.Chunks) < 2 || other.CurrentPage != 1 || other.PermRows[0].Buttons[1].Text != "Deny" {
 		t.Fatalf("native freeze changed the later approval: %+v", other)
 	}
 	if err := helpers.NavigatePermissionPage(bs, snap.MsgID, other, len(other.Chunks)); err != nil {
@@ -1144,7 +1143,7 @@ func TestPermissionCardKeepsCCSuggestion(t *testing.T) {
 	bs, server, _, p, _ := newPermissionTest(t)
 	bs.PendingWait.Register(&stores.PendingWaitEntry{UUID: "cc"})
 	err := bs.MessageQueue.Dispatch(p.SessionID, "test:cc-permission", func() error {
-		result := sendPermissionCard(bs, p.SessionID, "cc", &tele.Chat{ID: -1001}, 17, notify.PermissionData{
+		result := sendPermissionCard(bs, p.SessionID, "cc", int64(-1001), 17, notify.PermissionData{
 			ToolName:       "Bash",
 			SuggestionDesc: "Match command prefix",
 		}, "Always Allow")
@@ -1168,7 +1167,7 @@ func TestPermissionLastPagePreservesLiteralArchiveMarker(t *testing.T) {
 	bs.PendingWait.Register(&stores.PendingWaitEntry{UUID: "cc"})
 	const marker = "literal-START-tgcli-archive-id-literal-END"
 	input := strings.Repeat("中文审批通过占位文字 <&>\n\n", 900) + marker
-	result := sendPermissionCard(bs, p.SessionID, "cc", &tele.Chat{ID: -1001}, 17, notify.PermissionData{
+	result := sendPermissionCard(bs, p.SessionID, "cc", int64(-1001), 17, notify.PermissionData{
 		ToolName:  "Bash",
 		ToolInput: map[string]interface{}{"command": input},
 	}, "")

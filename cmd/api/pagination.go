@@ -12,7 +12,8 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 func lookupPageEntry(w http.ResponseWriter, r *http.Request, pages *stores.PageCacheStore, msgID int) *stores.PageEntry {
@@ -61,7 +62,10 @@ func registerPagination(mux *http.ServeMux, bs *types.BotState) {
 		if entry == nil {
 			return
 		}
-		msg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: entry.ChatID}, ThreadID: entry.TopicID}
+		msg := telegram.MessageAt(entry.ChatID, msgID)
+		if entry.TopicID > 0 {
+			msg.ReplyTo = &tg.MessageReplyHeader{ForumTopic: true, ReplyToMsgID: entry.TopicID}
+		}
 		err = handlers.EditPage(bs, msg, entry, pageNum)
 		switch {
 		case errors.Is(err, handlers.ErrPageExpired), errors.Is(err, helpers.ErrPermissionPageExpired):

@@ -14,7 +14,6 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 // The reply of the 2026-11-19 duplicate, with invented words: a heading line directly above a list inside ONE
@@ -39,13 +38,18 @@ func newHookRig(t *testing.T, backend string) *hookRig {
 
 func newHookRigAt(t *testing.T, backend, target string) *hookRig {
 	t.Helper()
+	return newRoutedHookRig(t, backend, target, 1)
+}
+
+func newRoutedHookRig(t *testing.T, backend, target string, chatID int64) *hookRig {
+	t.Helper()
 	t.Cleanup(setTestConfigDir(t, t.TempDir()))
 	var next atomic.Int64
 	next.Store(9000)
 	tg := tgfake.New(t)
 	for _, m := range []string{"sendMessage", "sendRichMessage", "editMessageText"} {
 		tg.On(m, func(map[string]interface{}) tgfake.Reply {
-			return tgfake.Reply{Result: map[string]interface{}{"message_id": next.Add(1), "chat": map[string]interface{}{"id": 1}}}
+			return tgfake.Sent(int(next.Add(1)))
 		})
 	}
 	dir := t.TempDir()
@@ -59,13 +63,12 @@ func newHookRigAt(t *testing.T, backend, target string) *hookRig {
 	}
 	mux := http.NewServeMux()
 	hooks.Register(mux, bs, 0, hooks.Callbacks{
-		ResolveChat:              func(*types.BotState, string) (*tele.Chat, string, int) { return &tele.Chat{ID: 1}, "1", 0 },
+		ResolveChat:              func(*types.BotState, string) (int64, int) { return chatID, 0 },
 		ProcessTranscriptUpdates: processTranscriptUpdates,
 		SendEventNotification:    deliverEventNotification, TypingLog: func(string, ...interface{}) {}, RouteInjectQueue: func(*types.BotState, string, string) {},
 		CheckSessionVersion: func(*types.BotState, string) {}, StreamFlush: streamFlush, StreamFlushAwaitNewText: streamFlushAwaitNewText, FlushStreamOp: flushStreamOp,
 	})
 	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
 	bs.SessionState.Add(rigSession, target, "/work", "")
 	post := func(event string, p map[string]interface{}) {
 		p["session_id"], p["tmux_target"], p["backend"] = rigSession, target, backend
@@ -76,7 +79,21 @@ func newHookRigAt(t *testing.T, backend, target string) *hookRig {
 		}
 		resp.Body.Close()
 	}
-	return &hookRig{bs, tg, post, srv.URL}
+	rig := &hookRig{bs, tg, post, srv.URL}
+	// Stop accepting hooks, then drain both queues before tgfake closes pending.db.
+	t.Cleanup(func() {
+		drainNotificationQueues(rig)
+		for sid := range bs.SessionState.All() {
+			if sid == rigSession {
+				continue
+			}
+			_ = bs.SessionEvents.Dispatch(sid, "test:hook-drain", func() error { return nil })
+			drainStream(t, bs, sid)
+		}
+		bs.Bot.WaitSends()
+	})
+	t.Cleanup(srv.Close)
+	return rig
 }
 
 // lateMDRun drives a real hooks.Register mux (real stream flush and notification code, fake Telegram) through an
@@ -109,9 +126,11 @@ func lateMDRun(t *testing.T, earlier string, lateID string, late func(post func(
 	post("Stop", map[string]interface{}{"project": "proj", "last_assistant_message": lateMDStopText})
 	waitUntil(t, 5*time.Second, func() bool { return tg.Count("sendRichMessage") >= want })
 	time.Sleep(400 * time.Millisecond)
+	drainNotificationQueues(rig)
 	before := tg.Count("sendRichMessage")
 	late(func(idx int, final bool, delta string) { md(lateID, idx, final, delta) })
 	time.Sleep(600 * time.Millisecond)
+	drainNotificationQueues(rig)
 	var sent []string
 	for _, c := range tg.Calls() {
 		if body, _ := json.Marshal(c.Params); c.Method == "sendRichMessage" {

@@ -17,7 +17,6 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
 )
 
 func startCronLoop(ctx context.Context, bs *BotState) {
@@ -44,10 +43,10 @@ func checkAndRunCronJobs(bs *BotState, now time.Time) {
 		if _, running := bs.CronRunning.LoadOrStore(job.ID, struct{}{}); running {
 			continue
 		}
-		go func() {
+		bs.Bot.SendAsync(func() {
 			defer bs.CronRunning.Delete(job.ID)
 			executeCronJob(job, bs, now)
-		}()
+		})
 	}
 }
 
@@ -197,7 +196,7 @@ func executeInjectJob(job *stores.CronJob, bs *BotState) {
 		HookSessionLocks: &bs.HookSessionLocks,
 		SessionEvents:    bs.SessionEvents,
 		PendingMsgStore:  bs.PendingMsgStore,
-		ResolveChat: func(t string) (*tele.Chat, string, int) {
+		ResolveChat: func(t string) (int64, int) {
 			return helpers.ResolveChat(bs.SessionState, t)
 		},
 		FormatPaneID: notify.FormatPaneID,
@@ -234,8 +233,8 @@ func sendCronNotification(bs *BotState, job *stores.CronJob, rawBody, tmuxTarget
 // sendCronNotificationPages wraps paired rich and legacy body chunks with the Cron header. A page
 // builder error falls back to a single bounded plain-text notification.
 func sendCronNotificationPages(bs *BotState, job *stores.CronJob, tmuxTarget string, build func(notify.NotificationData, int) ([]string, []string, error)) {
-	chat, chatIDStr, topicID := helpers.ResolveChat(bs.SessionState, tmuxTarget)
-	if chat == nil {
+	chat, topicID := helpers.ResolveChat(bs.SessionState, tmuxTarget)
+	if chat == 0 {
 		return
 	}
 	cfg, _ := config.LoadAppConfig()
@@ -262,7 +261,7 @@ func sendCronNotificationPages(bs *BotState, job *stores.CronJob, tmuxTarget str
 			TopicID:    topicID,
 			LegacyHTML: fallback,
 		}); ferr == nil {
-			logger.Info(fmt.Sprintf("Cron notification fallback sent: chat=%s id=%s err=%v", chatIDStr, job.ID[:8], err))
+			logger.Info(fmt.Sprintf("Cron notification fallback sent: chat=%d id=%s err=%v", chat, job.ID[:8], err))
 		}
 		return
 	}
@@ -294,8 +293,8 @@ func sendCronNotificationPages(bs *BotState, job *stores.CronJob, tmuxTarget str
 	if serr != nil {
 		return
 	}
-	if len(chunks) > 1 && sent != nil && sent.ID != 0 {
-		bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, "", &stores.PageEntry{
+	if len(chunks) > 1 && sent != 0 {
+		bs.Pages.Store(chat, sent, "", &stores.PageEntry{
 			Chunks:         chunks,
 			LegacyChunks:   legacyChunks,
 			Event:          "Cron",
@@ -311,7 +310,7 @@ func sendCronNotificationPages(bs *BotState, job *stores.CronJob, tmuxTarget str
 			TopicID:        topicID,
 		})
 	}
-	logger.Info(fmt.Sprintf("Cron notification sent: chat=%s pages=%d body=%s", chatIDStr, len(chunks), richText))
+	logger.Info(fmt.Sprintf("Cron notification sent: chat=%d pages=%d body=%s", chat, len(chunks), richText))
 }
 
 func matchesCronExpression(expr string, t time.Time) bool {

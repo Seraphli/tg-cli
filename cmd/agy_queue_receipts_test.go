@@ -121,9 +121,9 @@ func TestRestoreAGYTargets(t *testing.T) {
 			t.Fatalf("restored queue lost or reordered messages: got %+v, want %+v", got, items)
 		}
 		id, info := bs.SessionState.LookupTarget(target)
-		chat, _, topic := helpers.ResolveChat(bs.SessionState, target)
+		chat, topic := helpers.ResolveChat(bs.SessionState, target)
 		if id != restoreAGYLiveID || info == nil || info.Name != legacy.Name || info.CWD != legacy.CWD ||
-			info.TranscriptPath != legacy.TranscriptPath || chat == nil || chat.ID != -1001 || topic != 17 {
+			info.TranscriptPath != legacy.TranscriptPath || chat != -1001 || topic != 17 {
 			t.Fatalf("restored session or route changed: id=%s info=%+v chat=%v topic=%d", id, info, chat, topic)
 		}
 		bs.SessionState, bs.InjectQueue = stores.NewSessionStateStore(dir), stores.NewInjectQueueStore(dir)
@@ -143,8 +143,8 @@ func TestRestoreAGYTargets(t *testing.T) {
 			t.Fatalf("register native session = %s, %v", id, err)
 		}
 		info = bs.SessionState.FindInfoByID(restoreAGYLiveID)
-		chat, _, topic = helpers.ResolveChat(bs.SessionState, target)
-		if info == nil || info.Name != legacy.Name || bs.SessionState.FindInfoByID(pendingID) != nil || chat == nil || chat.ID != -1002 || topic != 19 {
+		chat, topic = helpers.ResolveChat(bs.SessionState, target)
+		if info == nil || info.Name != legacy.Name || bs.SessionState.FindInfoByID(pendingID) != nil || chat != -1002 || topic != 19 {
 			t.Fatalf("native registration lost the pending session name or binding: info=%+v chat=%v topic=%d", info, chat, topic)
 		}
 	})
@@ -252,7 +252,7 @@ func TestDeliverInjectQueue_AGYReceiptGroups(t *testing.T) {
 				} else {
 					v.(*sync.Mutex).Unlock()
 				}
-				return tgfake.Reply{Result: true}
+				return tgfake.Updated()
 			})
 			done := make(chan struct{})
 			go func() { deliverInjectQueue(bs, target, "", stores.InjectModeQueuedCommand); close(done) }()
@@ -289,7 +289,7 @@ func TestDeliverInjectQueue_AGYReceiptGroups(t *testing.T) {
 			for _, call := range rig.tg.Calls() {
 				if call.Method == "setMessageReaction" {
 					t.Logf("receipt HTTP request: %+v", call.Params)
-					cleared = append(cleared, int(call.Params["message_id"].(float64)))
+					cleared = append(cleared, int(call.Params["message_id"].(int)))
 					if reaction, ok := call.Params["reaction"].([]interface{}); !ok || len(reaction) != 0 {
 						t.Errorf("unexpected reaction request: %+v", call.Params)
 					}
@@ -385,10 +385,10 @@ func TestFlushInjectQueue_AGYCompactingReceipts(t *testing.T) {
 		var cleared []int
 		for _, call := range rig.tg.Calls() {
 			if call.Method == "setMessageReaction" {
-				if call.Params["chat_id"] != float64(1) || len(call.Params["reaction"].([]interface{})) != 0 {
+				if call.Params["chat_id"] != int64(1) || len(call.Params["reaction"].([]interface{})) != 0 {
 					t.Fatalf("unexpected receipt request: %+v", call.Params)
 				}
-				cleared = append(cleared, int(call.Params["message_id"].(float64)))
+				cleared = append(cleared, int(call.Params["message_id"].(int)))
 			}
 		}
 		if !reflect.DeepEqual(cleared, want) {

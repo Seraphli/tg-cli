@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 // LaunchState holds the state for the /bot_new interactive launch flow.
@@ -86,78 +88,72 @@ func ParseBotNewArgs(text string) (sessionName, workDir, command string) {
 }
 
 // StartLaunchFlow initiates the interactive /bot_new confirmation flow.
-func StartLaunchFlow(bs *types.BotState, c tele.Context, sessionName, workDir, command string) error {
+func StartLaunchFlow(bs *types.BotState, c *incoming, sessionName, workDir, command string) error {
 	state := &LaunchState{
 		SessionName: sessionName,
 		WorkDir:     workDir,
 		Command:     command,
-		ChatID:      c.Chat().ID,
-		TopicID:     c.Message().ThreadID,
+		ChatID:      c.chatID,
+		TopicID:     c.topicID,
 		UUID:        GenerateLaunchUUID(),
 	}
 	if sessionName == "" {
-		AskSessionName(bs, c.Bot(), c.Chat().ID, state)
+		AskSessionName(bs, c.bot, c.chatID, state)
 	} else if workDir == "" {
-		AskWorkDir(bs, c.Bot(), c.Chat().ID, state)
+		AskWorkDir(bs, c.bot, c.chatID, state)
 	} else {
-		go ExecuteLaunch(bs, c.Bot(), c.Chat().ID, state)
+		go ExecuteLaunch(bs, c.bot, c.chatID, state)
 	}
 	return nil
 }
 
-func launchSendOpts(state *LaunchState, markup ...*tele.ReplyMarkup) []interface{} {
-	if state.TopicID > 0 {
-		so := &tele.SendOptions{ThreadID: state.TopicID}
-		if len(markup) > 0 {
-			so.ReplyMarkup = markup[0]
-		}
-		return []interface{}{so, tele.ModeHTML}
-	}
+func launchSendOpts(state *LaunchState, markup ...*tg.ReplyInlineMarkup) helpers.SendOpts {
+	o := helpers.SendOpts{TopicID: state.TopicID, HTML: true}
 	if len(markup) > 0 {
-		return []interface{}{markup[0], tele.ModeHTML}
+		o.Markup = markup[0]
 	}
-	return []interface{}{tele.ModeHTML}
+	return o
 }
 
 // AskSessionName sends a TG message asking the user for a session name.
-func AskSessionName(bs *types.BotState, bot *tele.Bot, chatID int64, state *LaunchState) {
+func AskSessionName(bs *types.BotState, bot *telegram.Client, chatID int64, state *LaunchState) {
 	cfg, err := config.LoadAppConfig()
 	if err != nil {
 		logger.Error(fmt.Sprintf("askSessionName: failed to load config: %v", err))
 		return
 	}
 	text, menu := launchNameView(state, cfg.DefaultSessionName)
-	sent, err := helpers.RetrySend(bot, &tele.Chat{ID: chatID}, text, launchSendOpts(state, menu)...)
+	sent, err := helpers.RetrySend(bot, chatID, text, launchSendOpts(state, menu))
 	if err != nil {
 		logger.Error(fmt.Sprintf("askSessionName: failed to send: %v", err))
 		return
 	}
-	state.MsgID = sent.ID
+	state.MsgID = sent
 	state.Step = "session"
 	state.ChatID = chatID
 	if err := writeLaunchState(state); err != nil {
 		logger.Error(fmt.Sprintf("askSessionName: failed to write pending state: %v", err))
 	}
-	bs.LaunchPending.Store(sent.ID, state)
-	logger.Info(fmt.Sprintf("askSessionName: sent msg_id=%d uuid=%s buttons=1", sent.ID, state.UUID))
+	bs.LaunchPending.Store(stores.MessageKey(chatID, sent), state)
+	logger.Info(fmt.Sprintf("askSessionName: sent msg_id=%d uuid=%s buttons=1", sent, state.UUID))
 }
 
-func launchNameView(state *LaunchState, defaultName string) (string, *tele.ReplyMarkup) {
-	menu := &tele.ReplyMarkup{}
-	rows := []tele.Row{menu.Row(menu.Data("Use default: "+defaultName, "bot_new", "session_default"), menu.Data("❌ Cancel", "bot_new", "cancel"))}
+func launchNameView(state *LaunchState, defaultName string) (string, *tg.ReplyInlineMarkup) {
+	menu := &tg.ReplyInlineMarkup{}
+	rows := []tg.KeyboardInlineButtonRow{helpers.Row(helpers.Button("Use default: "+defaultName, "bot_new", "session_default"), helpers.Button("❌ Cancel", "bot_new", "cancel"))}
 	title := "📦 Session name"
 	if state.Command == "" {
-		rows = append(rows, menu.Row(menu.Data("Antigravity", "bot_new", "session_agy")))
+		rows = append(rows, helpers.Row(helpers.Button("Antigravity", "bot_new", "session_agy")))
 	} else if state.Command == "agy" {
 		title += " · Antigravity"
 	}
-	menu.Inline(rows...)
+	menu = helpers.Keyboard(rows...)
 	text := title + "\nDefault: " + markdown.EscapeHTML(defaultName) + "\n\n💡 Use the default or reply with a custom name."
 	return text, menu
 }
 
 // AskWorkDir sends a TG directory browser message for the user to pick a working directory.
-func AskWorkDir(bs *types.BotState, bot *tele.Bot, chatID int64, state *LaunchState) {
+func AskWorkDir(bs *types.BotState, bot *telegram.Client, chatID int64, state *LaunchState) {
 	if state.BrowsePath == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -174,27 +170,27 @@ func AskWorkDir(bs *types.BotState, bot *tele.Bot, chatID int64, state *LaunchSt
 	}
 	kb := buildDirKeyboard(dirs, 0, state.ShowHidden)
 	text := fmt.Sprintf("📂 Select working directory\nCurrent: %s\n(%d subdirectories)\n\n💡 Click 📁 to enter a folder, ✅ to select current directory, or reply with an absolute path.", markdown.EscapeHTML(state.BrowsePath), len(dirs))
-	sent, err := helpers.RetrySend(bot, &tele.Chat{ID: chatID}, text, launchSendOpts(state, kb)...)
+	sent, err := helpers.RetrySend(bot, chatID, text, launchSendOpts(state, kb))
 	if err != nil {
 		logger.Error(fmt.Sprintf("askWorkDir: failed to send: %v", err))
 		return
 	}
-	state.MsgID = sent.ID
+	state.MsgID = sent
 	state.Step = "workdir"
 	state.ChatID = chatID
 	if err := writeLaunchState(state); err != nil {
 		logger.Error(fmt.Sprintf("askWorkDir: failed to write pending state: %v", err))
 	}
-	bs.LaunchPending.Store(sent.ID, state)
-	logger.Info(fmt.Sprintf("askWorkDir: sent msg_id=%d uuid=%s browsePath=%s buttons=%d", sent.ID, state.UUID, state.BrowsePath, len(kb.InlineKeyboard)))
+	bs.LaunchPending.Store(stores.MessageKey(chatID, sent), state)
+	logger.Info(fmt.Sprintf("askWorkDir: sent msg_id=%d uuid=%s browsePath=%s buttons=%d", sent, state.UUID, state.BrowsePath, len(kb.Rows)))
 }
 
 // ExecuteLaunch creates (or reuses) a tmux session/window and runs the command.
-func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *LaunchState) {
+func ExecuteLaunch(bs *types.BotState, bot *telegram.Client, chatID int64, state *LaunchState) {
 	cfg, err := config.LoadAppConfig()
 	if err != nil {
 		logger.Error(fmt.Sprintf("executeLaunch: failed to load config: %v", err))
-		helpers.RetrySend(bot, &tele.Chat{ID: chatID}, fmt.Sprintf("❌ Failed to load config: %s", markdown.EscapeHTML(err.Error())), launchSendOpts(state)...)
+		helpers.RetrySend(bot, chatID, fmt.Sprintf("❌ Failed to load config: %s", markdown.EscapeHTML(err.Error())), launchSendOpts(state))
 		return
 	}
 	if state.SessionName == "" {
@@ -217,7 +213,7 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 	if launchAGY {
 		dir, err := helpers.CanonicalAGYWorkDir(state.WorkDir)
 		if err != nil {
-			helpers.RetrySend(bot, &tele.Chat{ID: chatID}, "❌ "+markdown.EscapeHTML(err.Error()), launchSendOpts(state)...)
+			helpers.RetrySend(bot, chatID, "❌ "+markdown.EscapeHTML(err.Error()), launchSendOpts(state))
 			DeleteLaunchState(state.UUID)
 			return
 		}
@@ -229,11 +225,11 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 	}
 	var paneID string
 	if injector.NamedSessionExists(state.SessionName) {
-		helpers.RetrySend(bot, &tele.Chat{ID: chatID}, fmt.Sprintf("ℹ️ Session '%s' already exists, creating a new window in it.", markdown.EscapeHTML(state.SessionName)), launchSendOpts(state)...)
+		helpers.RetrySend(bot, chatID, fmt.Sprintf("ℹ️ Session '%s' already exists, creating a new window in it.", markdown.EscapeHTML(state.SessionName)), launchSendOpts(state))
 		id, err := injector.CreateWindow(state.SessionName, state.WorkDir)
 		if err != nil {
 			logger.Error(fmt.Sprintf("executeLaunch: CreateWindow failed: session=%s err=%v", state.SessionName, err))
-			helpers.RetrySend(bot, &tele.Chat{ID: chatID}, fmt.Sprintf("❌ Failed to create window in session %s: %s", markdown.EscapeHTML(state.SessionName), markdown.EscapeHTML(err.Error())), launchSendOpts(state)...)
+			helpers.RetrySend(bot, chatID, fmt.Sprintf("❌ Failed to create window in session %s: %s", markdown.EscapeHTML(state.SessionName), markdown.EscapeHTML(err.Error())), launchSendOpts(state))
 			DeleteLaunchState(state.UUID)
 			return
 		}
@@ -242,14 +238,14 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 	} else {
 		if err := injector.CreateSession(state.SessionName, state.WorkDir); err != nil {
 			logger.Error(fmt.Sprintf("executeLaunch: CreateSession failed: session=%s err=%v", state.SessionName, err))
-			helpers.RetrySend(bot, &tele.Chat{ID: chatID}, fmt.Sprintf("❌ Failed to create session %s: %s", markdown.EscapeHTML(state.SessionName), markdown.EscapeHTML(err.Error())), launchSendOpts(state)...)
+			helpers.RetrySend(bot, chatID, fmt.Sprintf("❌ Failed to create session %s: %s", markdown.EscapeHTML(state.SessionName), markdown.EscapeHTML(err.Error())), launchSendOpts(state))
 			DeleteLaunchState(state.UUID)
 			return
 		}
 		panes, err := injector.ListPanes(state.SessionName)
 		if err != nil || len(panes) == 0 {
 			logger.Error(fmt.Sprintf("executeLaunch: ListPanes failed: session=%s err=%v", state.SessionName, err))
-			helpers.RetrySend(bot, &tele.Chat{ID: chatID}, fmt.Sprintf("❌ Failed to list panes in session %s: %s", markdown.EscapeHTML(state.SessionName), markdown.EscapeHTML(err.Error())), launchSendOpts(state)...)
+			helpers.RetrySend(bot, chatID, fmt.Sprintf("❌ Failed to list panes in session %s: %s", markdown.EscapeHTML(state.SessionName), markdown.EscapeHTML(err.Error())), launchSendOpts(state))
 			DeleteLaunchState(state.UUID)
 			return
 		}
@@ -260,7 +256,7 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 	if launchAGY {
 		command, cleanup, err := helpers.PrepareAGYLaunch(cmd)
 		if err != nil {
-			helpers.RetrySend(bot, &tele.Chat{ID: chatID}, "❌ "+markdown.EscapeHTML(err.Error()), launchSendOpts(state)...)
+			helpers.RetrySend(bot, chatID, "❌ "+markdown.EscapeHTML(err.Error()), launchSendOpts(state))
 			DeleteLaunchState(state.UUID)
 			return
 		}
@@ -269,13 +265,13 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 	}
 	if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, cmd); err != nil {
 		logger.Error(fmt.Sprintf("executeLaunch: InjectText failed: pane=%s cmd=%s err=%v", paneID, cmd, err))
-		helpers.RetrySend(bot, &tele.Chat{ID: chatID}, fmt.Sprintf("❌ Failed to inject command to pane %s: %s", markdown.EscapeHTML(paneID), markdown.EscapeHTML(err.Error())), launchSendOpts(state)...)
+		helpers.RetrySend(bot, chatID, fmt.Sprintf("❌ Failed to inject command to pane %s: %s", markdown.EscapeHTML(paneID), markdown.EscapeHTML(err.Error())), launchSendOpts(state))
 		DeleteLaunchState(state.UUID)
 		return
 	}
 	if launchAGY {
 		defer DeleteLaunchState(state.UUID)
-		bs.LaunchPending.Delete(state.MsgID)
+		bs.LaunchPending.Delete(stores.MessageKey(state.ChatID, state.MsgID))
 		err := helpers.WaitAGYReady(target, state.WorkDir, "", true)
 		if err == nil {
 			var id string
@@ -289,7 +285,7 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 			msg = "❌ " + markdown.EscapeHTML(err.Error())
 		}
 		msg += "\n📟 " + paneID
-		helpers.RetrySend(bot, &tele.Chat{ID: chatID}, msg, launchSendOpts(state)...)
+		helpers.RetrySend(bot, chatID, msg, launchSendOpts(state))
 		return
 	}
 	go func() {
@@ -317,7 +313,7 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 		}
 	}()
 	msg := fmt.Sprintf("🚀 Session launched\n📦 %s\n📟 %s\n📂 %s\n💻 %s", markdown.EscapeHTML(state.SessionName), markdown.EscapeHTML(paneID), markdown.EscapeHTML(state.WorkDir), markdown.EscapeHTML(cmd))
-	helpers.RetrySend(bot, &tele.Chat{ID: chatID}, msg, launchSendOpts(state)...)
+	helpers.RetrySend(bot, chatID, msg, launchSendOpts(state))
 	logger.Info(fmt.Sprintf("executeLaunch: done session=%s pane=%s workdir=%s cmd=%s", state.SessionName, paneID, state.WorkDir, cmd))
 	if state.AgentName != "" {
 		agentName := state.AgentName
@@ -338,7 +334,7 @@ func ExecuteLaunch(bs *types.BotState, bot *tele.Bot, chatID int64, state *Launc
 	}
 	state.Step = "done"
 	DeleteLaunchState(state.UUID)
-	bs.LaunchPending.Delete(state.MsgID)
+	bs.LaunchPending.Delete(stores.MessageKey(state.ChatID, state.MsgID))
 }
 
 // ResumeLaunchFlow restores a launch flow after a crash/restart.
@@ -417,9 +413,9 @@ func ListSubDirs(dirPath string, showHidden bool) ([]string, error) {
 
 const dirsPerPage = 16
 
-func buildDirKeyboard(dirs []string, page int, showHidden bool) *tele.ReplyMarkup {
-	sel := &tele.ReplyMarkup{}
-	var rows []tele.Row
+func buildDirKeyboard(dirs []string, page int, showHidden bool) *tg.ReplyInlineMarkup {
+	sel := &tg.ReplyInlineMarkup{}
+	var rows []tg.KeyboardInlineButtonRow
 	totalPages := (len(dirs) + dirsPerPage - 1) / dirsPerPage
 	if totalPages == 0 {
 		totalPages = 1
@@ -434,47 +430,47 @@ func buildDirKeyboard(dirs []string, page int, showHidden bool) *tele.ReplyMarku
 	}
 	pageDirs := dirs[start:end]
 	for i := 0; i < len(pageDirs); i += 2 {
-		btn1 := sel.Data("📁 "+pageDirs[i], "bot_new", fmt.Sprintf("cd:%d", start+i))
+		btn1 := helpers.Button("📁 "+pageDirs[i], "bot_new", fmt.Sprintf("cd:%d", start+i))
 		if i+1 < len(pageDirs) {
-			btn2 := sel.Data("📁 "+pageDirs[i+1], "bot_new", fmt.Sprintf("cd:%d", start+i+1))
-			rows = append(rows, sel.Row(btn1, btn2))
+			btn2 := helpers.Button("📁 "+pageDirs[i+1], "bot_new", fmt.Sprintf("cd:%d", start+i+1))
+			rows = append(rows, helpers.Row(btn1, btn2))
 		} else {
-			rows = append(rows, sel.Row(btn1))
+			rows = append(rows, helpers.Row(btn1))
 		}
 	}
 	if totalPages > 1 {
-		var pageBtns []tele.Btn
+		var pageBtns []tg.KeyboardInlineButton
 		if page > 0 {
-			pageBtns = append(pageBtns, sel.Data("⬅️", "bot_new", "page_prev"))
+			pageBtns = append(pageBtns, helpers.Button("⬅️", "bot_new", "page_prev"))
 		}
-		pageBtns = append(pageBtns, sel.Data(fmt.Sprintf("%d/%d", page+1, totalPages), "bot_new", "page_noop"))
+		pageBtns = append(pageBtns, helpers.Button(fmt.Sprintf("%d/%d", page+1, totalPages), "bot_new", "page_noop"))
 		if page < totalPages-1 {
-			pageBtns = append(pageBtns, sel.Data("➡️", "bot_new", "page_next"))
+			pageBtns = append(pageBtns, helpers.Button("➡️", "bot_new", "page_next"))
 		}
-		rows = append(rows, tele.Row(pageBtns))
+		rows = append(rows, helpers.Row(pageBtns...))
 	}
 	hiddenLabel := "👁 Show hidden"
 	if showHidden {
 		hiddenLabel = "🙈 Hide hidden"
 	}
-	btnUp := sel.Data("📁 ..", "bot_new", "cd_up")
-	btnHidden := sel.Data(hiddenLabel, "bot_new", "toggle_hidden")
-	rows = append(rows, sel.Row(btnUp, btnHidden))
-	btnSelect := sel.Data("✅ Select this directory", "bot_new", "dir_select")
-	btnCancel := sel.Data("❌ Cancel", "bot_new", "cancel")
-	rows = append(rows, sel.Row(btnSelect, btnCancel))
-	sel.Inline(rows...)
+	btnUp := helpers.Button("📁 ..", "bot_new", "cd_up")
+	btnHidden := helpers.Button(hiddenLabel, "bot_new", "toggle_hidden")
+	rows = append(rows, helpers.Row(btnUp, btnHidden))
+	btnSelect := helpers.Button("✅ Select this directory", "bot_new", "dir_select")
+	btnCancel := helpers.Button("❌ Cancel", "bot_new", "cancel")
+	rows = append(rows, helpers.Row(btnSelect, btnCancel))
+	sel = helpers.Keyboard(rows...)
 	return sel
 }
 
 // RefreshDirBrowser edits the existing TG message to show updated directory listing.
-func RefreshDirBrowser(bot *tele.Bot, msg *tele.Message, state *LaunchState) {
+func RefreshDirBrowser(bot *telegram.Client, msg *tg.Message, state *LaunchState) {
 	dirs, err := ListSubDirs(state.BrowsePath, state.ShowHidden)
 	if err != nil {
 		dirs = []string{}
 	}
 	kb := buildDirKeyboard(dirs, state.DirPage, state.ShowHidden)
 	text := fmt.Sprintf("📂 Select working directory\nCurrent: %s\n(%d subdirectories)\n\n💡 Click 📁 to enter a folder, ✅ to select current directory, or reply with an absolute path.", markdown.EscapeHTML(state.BrowsePath), len(dirs))
-	helpers.RetryEdit(bot, msg, text, kb, tele.ModeHTML)
+	helpers.RetryEdit(bot, msg, text, helpers.SendOpts{HTML: true, Markup: kb})
 	writeLaunchState(state)
 }

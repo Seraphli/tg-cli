@@ -19,7 +19,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 func setPaginationConfig(t *testing.T, rich, forward int) {
@@ -38,11 +38,10 @@ func pageRequest(mux *http.ServeMux, path string) *httptest.ResponseRecorder {
 	return w
 }
 
-func paginationPress(bs *types.BotState, chat *tele.Chat, msgID, topic int, unique, data string) {
-	bs.Bot.ProcessUpdate(tele.Update{Callback: &tele.Callback{
-		ID: "page-test", Sender: &tele.User{ID: 1}, Data: "\f" + unique + "|" + data,
-		Message: &tele.Message{ID: msgID, Chat: chat, ThreadID: topic},
-	}})
+func paginationPress(bs *types.BotState, chat int64, msgID, topic int, unique, data string) {
+	m := tgfake.Text(chat, msgID, topic, "")
+	q := tgfake.Query(m, "\f"+unique+"|"+data)
+	handlers.RegisterCallbackHandlers(bs).DispatchCallback(bs.Bot.Context, bs.Bot, q, m)
 }
 
 func TestPageCallbackTransportsShareLiteralView(t *testing.T) {
@@ -52,26 +51,26 @@ func TestPageCallbackTransportsShareLiteralView(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server := tgfake.New(t)
 			server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-				return tgfake.Reply{Result: map[string]interface{}{"message_id": msgID}}
+				return tgfake.Sent(int(msgID))
 			})
 			bs := &types.BotState{Bot: server.Bot(t), Pages: stores.NewPageCacheStore(), MessageQueue: stores.NewSessionEventStore()}
 			handlers.RegisterCallbackHandlers(bs)
 			mux := http.NewServeMux()
 			registerPagination(mux, bs)
 			RegisterTestEndpoints(mux, bs)
-			chat := &tele.Chat{ID: -100124}
+			chat := int64(-100124)
 			content := strings.Repeat("中文原文 <&>\n", 140)
 			var err error
 			if name == "capture" {
 				_, err = handlers.SendCaptureReply(bs.Bot, chat, topic, bs.Pages, content, false)
 			} else {
-				err = helpers.SendPagedForward(bs.Bot, chat, "Forward <&>\n", content, bs.Pages, "", &tele.SendOptions{ThreadID: topic})
+				err = helpers.SendPagedForward(bs.Bot, chat, "Forward <&>\n", content, bs.Pages, "", helpers.SendOpts{TopicID: topic})
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			initial, _ := bs.Pages.Get(chat.ID, msgID)
-			query := fmt.Sprintf("msg_id=%d&chat_id=%d", msgID, chat.ID)
+			initial, _ := bs.Pages.Get(chat, msgID)
+			query := fmt.Sprintf("msg_id=%d&chat_id=%d", msgID, chat)
 			preview := pageRequest(mux, "/test/callback?"+query+"&unique=p&data=2")
 			var display struct {
 				Text    string   `json:"text"`
@@ -80,7 +79,7 @@ func TestPageCallbackTransportsShareLiteralView(t *testing.T) {
 			if err := json.Unmarshal(preview.Body.Bytes(), &display); preview.Code != http.StatusOK || err != nil {
 				t.Fatalf("preview failed: %d %s", preview.Code, preview.Body)
 			}
-			if current, _ := bs.Pages.Get(chat.ID, msgID); current != initial || server.Count("editMessageText") != 0 {
+			if current, _ := bs.Pages.Get(chat, msgID); current != initial || server.Count("editMessageText") != 0 {
 				t.Fatal("render preview changed the delivered state")
 			}
 			paginationPress(bs, chat, msgID, topic, "p", "2")
@@ -101,7 +100,7 @@ func TestPageCallbackTransportsShareLiteralView(t *testing.T) {
 			if rm["html"] != helpers.FinalizeRichHTML(display.Text) || strings.Contains(display.Text, "<pre>") != wantPre ||
 				!strings.Contains(display.Text, "&lt;&amp;&gt;") || strings.Contains(display.Text, "&amp;lt;") ||
 				!slices.Contains(display.Buttons, "ce") || !slices.Contains(display.Buttons, "p") ||
-				fmt.Sprint(edits[0]["chat_id"]) != fmt.Sprint(chat.ID) || fmt.Sprint(edits[0]["message_id"]) != fmt.Sprint(msgID) {
+				fmt.Sprint(edits[0]["chat_id"]) != fmt.Sprint(chat) || fmt.Sprint(edits[0]["message_id"]) != fmt.Sprint(msgID) {
 				t.Fatal("literal page view lost the wrapper, body, keyboard, or message coordinates")
 			}
 		})
@@ -113,18 +112,18 @@ func TestPageCallbackG2RepagesOnlyAfterAnOversizedPage(t *testing.T) {
 	server := tgfake.New(t)
 	const msgID = 854
 	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": msgID}}
+		return tgfake.Sent(int(msgID))
 	})
-	chat := &tele.Chat{ID: -1001234}
+	chat := int64(-1001234)
 	var denyLegacy atomic.Bool
 	server.On("editMessageText", func(p map[string]interface{}) tgfake.Reply {
 		if p["rich_message"] != nil {
-			return tgfake.Reply{Err: "Bad Request: can't parse rich message"}
+			return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 		}
 		if denyLegacy.Load() {
-			return tgfake.Reply{Err: "Bad Request: message can't be edited"}
+			return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 		}
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": msgID, "chat": chat}}
+		return tgfake.Sent(int(msgID))
 	})
 	bs := &types.BotState{Bot: server.Bot(t), Pages: stores.NewPageCacheStore(), MessageQueue: stores.NewSessionEventStore()}
 	handlers.RegisterCallbackHandlers(bs)
@@ -134,16 +133,16 @@ func TestPageCallbackG2RepagesOnlyAfterAnOversizedPage(t *testing.T) {
 	if err := helpers.SendPagedForward(bs.Bot, chat, "Forward\n", content, bs.Pages, ""); err != nil {
 		t.Fatal(err)
 	}
-	initial, _ := bs.Pages.Get(chat.ID, msgID)
+	initial, _ := bs.Pages.Get(chat, msgID)
 	if initial == nil || len(initial.Chunks) < 3 || len(initial.Source.Ends) != len(initial.Chunks) ||
 		utf8.RuneCountInString(helpers.CollapsiblePageHTML(initial, initial.Chunks[1])) <= 4096 {
 		t.Fatal("fixture needs a short first page and an oversized interior page")
 	}
 	req := func(page int) *httptest.ResponseRecorder {
-		return pageRequest(mux, fmt.Sprintf("/callback?msg_id=%d&chat_id=%d&page=%d", msgID, chat.ID, page))
+		return pageRequest(mux, fmt.Sprintf("/callback?msg_id=%d&chat_id=%d&page=%d", msgID, chat, page))
 	}
 	paginationPress(bs, chat, msgID, 0, "p", "1")
-	first, _ := bs.Pages.Get(chat.ID, msgID)
+	first, _ := bs.Pages.Get(chat, msgID)
 	if first.Rich || first.RawMode || first.CurrentPage != 1 || first.Source != initial.Source || !initial.Rich {
 		t.Fatal("same-range G2 should publish its format and keep the original ranges")
 	}
@@ -151,14 +150,14 @@ func TestPageCallbackG2RepagesOnlyAfterAnOversizedPage(t *testing.T) {
 	if w := req(2); w.Code != http.StatusInternalServerError {
 		t.Fatalf("rejected legacy edit returned %d %s", w.Code, w.Body)
 	}
-	if current, _ := bs.Pages.Get(chat.ID, msgID); current != first {
+	if current, _ := bs.Pages.Get(chat, msgID); current != first {
 		t.Fatal("a failed re-paged edit replaced the last successful snapshot")
 	}
 	denyLegacy.Store(false)
 	if w := req(2); w.Code != http.StatusOK {
 		t.Fatalf("legacy re-pagination returned %d %s", w.Code, w.Body)
 	}
-	reflowed, _ := bs.Pages.Get(chat.ID, msgID)
+	reflowed, _ := bs.Pages.Get(chat, msgID)
 	if reflowed.Rich || reflowed.CurrentPage != 2 || reflowed.Source == first.Source ||
 		len(reflowed.Chunks) <= len(first.Chunks) || strings.Join(reflowed.Chunks, "") != content ||
 		reflowed.Source.Ends[reflowed.CurrentPage-2] != first.Source.Ends[0] {
@@ -166,7 +165,7 @@ func TestPageCallbackG2RepagesOnlyAfterAnOversizedPage(t *testing.T) {
 	}
 	denyLegacy.Store(true)
 	paginationPress(bs, chat, msgID, 0, "ce", "c")
-	if current, _ := bs.Pages.Get(chat.ID, msgID); current != reflowed || current.Collapsed {
+	if current, _ := bs.Pages.Get(chat, msgID); current != reflowed || current.Collapsed {
 		t.Fatal("failed collapse changed the delivered view")
 	}
 	denyLegacy.Store(false)
@@ -177,9 +176,9 @@ func TestPageCallbackG2RepagesOnlyAfterAnOversizedPage(t *testing.T) {
 		calls := server.Calls()
 		last := calls[len(calls)-1].Params
 		text, _ := last["text"].(string)
-		if last["parse_mode"] != "HTML" || utf8.RuneCountInString(text) > 4096 ||
-			text != "Forward\n"+helpers.WrapRichPre(reflowed.Chunks[page]) ||
-			fmt.Sprint(last["chat_id"]) != fmt.Sprint(chat.ID) || fmt.Sprint(last["message_id"]) != fmt.Sprint(msgID) {
+		if utf8.RuneCountInString(text) > 4096 ||
+			!tgfake.MatchesHTML(last, "Forward\n"+helpers.WrapRichPre(reflowed.Chunks[page])) ||
+			fmt.Sprint(last["chat_id"]) != fmt.Sprint(chat) || fmt.Sprint(last["message_id"]) != fmt.Sprint(msgID) {
 			t.Fatalf("ordinary page %d used an invalid body, format, or message", page+1)
 		}
 	}
@@ -194,14 +193,14 @@ func TestPageCallbackG2RepagesOnlyAfterAnOversizedPage(t *testing.T) {
 		t.Fatalf("expected a single rich edit attempt before the actual legacy delivery, got %d", richEdits)
 	}
 	// A fresh rich view can encounter G2 on the oversized page before any format change.
-	bs.Pages.Store(chat.ID, msgID, "", initial)
+	bs.Pages.Store(chat, msgID, "", initial)
 	start := len(calls)
 	if w := req(2); w.Code != http.StatusOK {
 		t.Fatalf("G2 on the oversized rich page returned %d %s", w.Code, w.Body)
 	}
 	calls = server.Calls()[start:]
-	if len(calls) != 2 || calls[0].Params["rich_message"] == nil || calls[1].Params["parse_mode"] != "HTML" ||
-		calls[1].Params["text"] != "Forward\n"+helpers.WrapRichPre(reflowed.Chunks[1]) {
+	if len(calls) != 2 || calls[0].Params["rich_message"] == nil || calls[1].Params["rich_message"] != nil ||
+		!tgfake.MatchesHTML(calls[1].Params, "Forward\n"+helpers.WrapRichPre(reflowed.Chunks[1])) {
 		t.Fatal("oversized G2 attempted to deliver the original over-budget range")
 	}
 }
@@ -226,7 +225,7 @@ func TestPageCallbackPairedLegacyUsesMatchingBody(t *testing.T) {
 			}
 			p := calls[0].Params
 			text := p["text"].(string)
-			if p["parse_mode"] != "HTML" || !strings.Contains(text, "legacy two") ||
+			if p["rich_message"] != nil || !strings.Contains(text, "legacy two") ||
 				strings.Contains(text, "<hr") || strings.Contains(text, "rich two") ||
 				(event == "Cron" && !strings.Contains(text, "snapshot cron")) ||
 				(event == "SessionSend" && (!strings.Contains(text, "snapshot sender") || !strings.Contains(text, "delivery unconfirmed"))) {
@@ -281,7 +280,7 @@ func TestPageCallbackSharesQueueAcrossUnboundChatMessages(t *testing.T) {
 	queue(43, 2)
 	otherDone := make(chan struct{})
 	go func() {
-		paginationPress(bs, &tele.Chat{ID: otherChat}, 42, 0, "p", "2")
+		paginationPress(bs, int64(otherChat), 42, 0, "p", "2")
 		close(otherDone)
 	}()
 	select {
@@ -311,9 +310,9 @@ func TestPermissionPagesHTTPFreezeAndLegacyFallback(t *testing.T) {
 	server := tgfake.New(t)
 	server.On("editMessageText", func(params map[string]interface{}) tgfake.Reply {
 		if params["rich_message"] != nil {
-			return tgfake.Reply{Err: "Bad Request: can't parse rich message"}
+			return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 		}
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": 42, "chat": map[string]interface{}{"id": -1001}}}
+		return tgfake.Sent(int(42))
 	})
 	bs := &types.BotState{
 		Bot: server.Bot(t), Pages: stores.NewPageCacheStore(), MessageQueue: stores.NewSessionEventStore(),
@@ -323,14 +322,13 @@ func TestPermissionPagesHTTPFreezeAndLegacyFallback(t *testing.T) {
 	registerPagination(mux, bs)
 	registerPermission(mux, bs)
 	const msgID, chatID, sessionID = 42, -1001, "cc"
-	markup := &tele.ReplyMarkup{}
 	entry := &stores.PageEntry{
 		Event: "PermissionRequest", SessionID: sessionID, ChatID: chatID, CurrentPage: 1, Rich: true,
 		Chunks: []string{"<b>first</b>", "<code>&lt;第二页&gt;</code>"},
-		PermRows: []tele.Row{
-			markup.Row(markup.Data("Allow", "perm", "allow"), markup.Data("Deny", "perm", "deny")),
-			markup.Row(markup.Data("Always Allow", "perm", "sAll")),
-			markup.Row(markup.Data("❌ Cancel", "perm", "cancel")),
+		PermRows: []tg.KeyboardInlineButtonRow{
+			helpers.Row(helpers.Button("Allow", "perm", "allow"), helpers.Button("Deny", "perm", "deny")),
+			helpers.Row(helpers.Button("Always Allow", "perm", "sAll")),
+			helpers.Row(helpers.Button("❌ Cancel", "perm", "cancel")),
 		},
 	}
 	bs.Pages.Store(chatID, msgID, sessionID, entry)
@@ -420,7 +418,7 @@ func TestPermissionPagesHTTPFreezeAndLegacyFallback(t *testing.T) {
 		{firstPage, []string{"Allow", "Deny", "✅ Always Allow", "1/2", "▶️"}},
 	} {
 		legacy := calls[i+1].Params
-		if legacy["text"] != want.body || legacy["parse_mode"] != "HTML" {
+		if !tgfake.MatchesHTML(legacy, want.body) {
 			t.Fatalf("page %d edit lost legacy body: %v", i, legacy)
 		}
 		for _, params := range []map[string]interface{}{legacy} {
@@ -432,7 +430,7 @@ func TestPermissionPagesHTTPFreezeAndLegacyFallback(t *testing.T) {
 				encoded, _ := json.Marshal(params["reply_markup"])
 				raw = string(encoded)
 			}
-			var keyboard tele.ReplyMarkup
+			var keyboard tgfake.Buttons
 			if err := json.Unmarshal([]byte(raw), &keyboard); err != nil {
 				t.Fatal(err)
 			}
@@ -447,7 +445,7 @@ func TestPermissionPagesHTTPFreezeAndLegacyFallback(t *testing.T) {
 			}
 		}
 	}
-	if current, _ := bs.Pages.Get(chatID, msgID); current.CurrentPage != 1 || entry.PermRows[2][0].Text != "❌ Cancel" {
+	if current, _ := bs.Pages.Get(chatID, msgID); current.CurrentPage != 1 || entry.PermRows[2].Buttons[0].Text != "❌ Cancel" {
 		t.Fatal("replay did not retain frozen rows, or an earlier cache snapshot was mutated")
 	}
 }
@@ -455,10 +453,9 @@ func TestPermissionPagesHTTPFreezeAndLegacyFallback(t *testing.T) {
 func TestPaginationHTTPKeepsOrdinaryExtraRows(t *testing.T) {
 	server := tgfake.New(t)
 	bs := &types.BotState{Bot: server.Bot(t), Pages: stores.NewPageCacheStore(), MessageQueue: stores.NewSessionEventStore()}
-	markup := &tele.ReplyMarkup{}
 	bs.Pages.Store(123, 43, "ordinary", &stores.PageEntry{
 		Event: "Usage", Chunks: []string{"first", "second"}, RawMode: true,
-		PermRows: []tele.Row{markup.Row(markup.Data("Refresh", "usage", "refresh"))},
+		PermRows: []tg.KeyboardInlineButtonRow{helpers.Row(helpers.Button("Refresh", "usage", "refresh"))},
 	})
 	mux := http.NewServeMux()
 	registerPagination(mux, bs)
@@ -491,9 +488,9 @@ func TestPaginationHTTPChatLookup(t *testing.T) {
 			registerPagination(mux, bs)
 			RegisterTestEndpoints(mux, bs)
 			first := stores.PageEntry{Header: "first header", Chunks: []string{"first page", "first tail"},
-				PermRows: []tele.Row{}, CollapsedText: "first collapsed", CurrentPage: 1, RawMode: true}
+				PermRows: []tg.KeyboardInlineButtonRow{}, CollapsedText: "first collapsed", CurrentPage: 1, RawMode: true}
 			second := stores.PageEntry{Header: "second header", Chunks: []string{"second page", "second tail", "second last"},
-				PermRows: []tele.Row{}, CollapsedText: "second collapsed", CurrentPage: 1, RawMode: true}
+				PermRows: []tg.KeyboardInlineButtonRow{}, CollapsedText: "second collapsed", CurrentPage: 1, RawMode: true}
 			bs.Pages.Store(firstChat, msgID, "first", &first)
 			bs.Pages.Store(secondChat, msgID, "second", &second)
 			request := func(msgID int, chatQuery string) *httptest.ResponseRecorder {

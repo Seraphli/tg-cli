@@ -56,15 +56,15 @@ working_cleanup() {
     fi
   fi
   if [ -n "${AGY_TOPIC:-}" ]; then
-    if ! agy_telegram closeForumTopic "$(jq -n --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
-      '{chat_id:$chat,message_thread_id:$topic}')" > "$AGY_EVIDENCE/close-topic.json"; then
-      record_fail "Working phase could not close its Telegram topic"
+    if ! agy_delete_topic; then
+      record_fail "Working phase could not delete its Telegram topic"
       status=1
     fi
   fi
   cp "$LOG_FILE" "$AGY_EVIDENCE/bot.log" 2>/dev/null || true
   if [ "$orchestrated" != 1 ]; then
     $TMUX_TEST kill-server 2>/dev/null || true
+    rm -rf "$TEST_CONFIG_DIR/mtproto"
     rm -f "$CREDENTIALS" "$CREDENTIALS.pre-routes" \
       "$TEST_CLAUDE_CONFIG_DIR/.credentials.json" "$TEST_CONFIG_DIR/codex-home/auth.json"
   fi
@@ -96,7 +96,7 @@ E2E_ORCHESTRATED=1 ensure_infrastructure
 export AGY_CHAT="$E2E_FORUM_CHAT_ID"
 export AGY_TOPIC
 AGY_TOPIC="$(agy_telegram createForumTopic "$(jq -n --argjson chat "$AGY_CHAT" \
-  --arg name "Working $E2E_BACKEND E2E $E2E_RUN_ID" '{chat_id:$chat,name:$name}')" | jq -er '.result.message_thread_id')"
+  --arg name "$E2E_RUN_ID Working $E2E_BACKEND" '{chat_id:$chat,name:$name}')" | jq -er '.result.message_thread_id')"
 export AGY_ANCHOR
 AGY_ANCHOR="$(agy_telegram sendMessage "$(jq -n --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
   '{chat_id:$chat,message_thread_id:$topic,text:"Working interrupt E2E input anchor"}')" | jq -er '.result.message_id')"
@@ -158,11 +158,7 @@ agy_update /p
 agy_wait 25 "Working re-float" agy_working_replaced "$AGENT_NAME" "$(jq -r '.result.message_id' <<< "$old_working")" ||
   fail "Working did not re-float with its button"
 agy_working_message "$AGENT_NAME" > "$AGY_EVIDENCE/working-refloated.json"
-callback_begin="$(wc -l < "$LOG_FILE")"
-agy_click "$old_working" Interrupt
-agy_wait 10 "expired Working feedback" agy_callback_responded "$callback_begin" "$AGY_CALLBACK_ID"
-[ "$(agy_callback_feedback "$callback_begin" "$AGY_CALLBACK_ID")" = 'This Working message has expired.' ] ||
-  fail "Replaced Working button was not rejected as expired"
+agy_expect_expired_working "$old_working" "Replaced Working button was not rejected as expired"
 working_is_busy && working_fixture_running || fail "Stale Working button interrupted the foreground run"
 agy_capture stale-working-did-not-interrupt
 pass "$E2E_BACKEND: re-floated Working retains its button and the old button cannot interrupt"
@@ -183,11 +179,7 @@ agy_tg_window > "$AGY_EVIDENCE/working-lifecycle.jsonl"
 pass "$E2E_BACKEND: timer edit retains button, click interrupts the same native session, Working is deleted"
 
 # A consumed button is immediately stale too; an idle click must not send another raw Escape.
-callback_begin="$(wc -l < "$LOG_FILE")"
-agy_click "$(cat "$AGY_EVIDENCE/working-interrupted.json")" Interrupt
-agy_wait 10 "consumed Working feedback" agy_callback_responded "$callback_begin" "$AGY_CALLBACK_ID"
-[ "$(agy_callback_feedback "$callback_begin" "$AGY_CALLBACK_ID")" = 'This Working message has expired.' ] ||
-  fail "Consumed Working button was not rejected as expired"
+agy_expect_expired_working "$(cat "$AGY_EVIDENCE/working-interrupted.json")" "Consumed Working button was not rejected as expired"
 working_is_idle || fail "Consumed Working button changed idle state"
 agy_capture duplicate-working-rejected
 

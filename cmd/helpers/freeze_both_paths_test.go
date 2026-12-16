@@ -1,47 +1,23 @@
 package helpers
 
 import (
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
 
-// freezeEditObserver is an httptest server that counts editMessageReplyMarkup calls and records the last request
-// path, so a test can assert the freeze edit ran (exactly once) via the Message FIFO — never inline.
-type freezeEditObserver struct {
-	srv       *httptest.Server
-	editCalls int32
-	lastPath  atomic.Value // string
-}
+type freezeEditObserver struct{ srv *tgfake.Server }
 
 func newFreezeEditObserver(t *testing.T) *freezeEditObserver {
-	t.Helper()
-	o := &freezeEditObserver{}
-	o.lastPath.Store("")
-	o.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		method := extractMethodFromPath(r.URL.Path)
-		if method == "editMessageReplyMarkup" {
-			atomic.AddInt32(&o.editCalls, 1)
-			o.lastPath.Store(r.URL.Path)
-		}
-		_, _ = io.ReadAll(r.Body)
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, okResponse(555))
-	}))
-	return o
+	return &freezeEditObserver{tgfake.New(t)}
 }
 
-func (o *freezeEditObserver) bot(t *testing.T) *tele.Bot { return makeFakeBot(t, o.srv) }
-func (o *freezeEditObserver) calls() int32               { return atomic.LoadInt32(&o.editCalls) }
-func (o *freezeEditObserver) close()                     { o.srv.Close() }
+func (o *freezeEditObserver) bot(t *testing.T) *telegram.Client { return o.srv.Bot(t) }
+func (o *freezeEditObserver) calls() int32                      { return int32(o.srv.Count("editMessageReplyMarkup")) }
 
 // waitForEdits polls until the observer records `want` edit calls or the deadline elapses.
 func waitForEdits(o *freezeEditObserver, want int32, d time.Duration) bool {
@@ -77,7 +53,7 @@ func registerAskQEntry(pw *stores.PendingWaitStore, uuid, sessionID string) stor
 // goroutine, NOT inline). The freeze edit runs exactly once.
 func TestFreezeWaitEntry_ImmediatePath_EnqueuesFreezeEdit(t *testing.T) {
 	o := newFreezeEditObserver(t)
-	defer o.close()
+
 	bot := o.bot(t)
 
 	sessionID := "sess-immediate"
@@ -129,7 +105,7 @@ func TestFreezeWaitEntry_ImmediatePath_EnqueuesFreezeEdit(t *testing.T) {
 // runs exactly once.
 func TestFreezeWaitEntry_DeferredPath_EnqueuesFreezeEdit(t *testing.T) {
 	o := newFreezeEditObserver(t)
-	defer o.close()
+
 	bot := o.bot(t)
 
 	sessionID := "sess-deferred"
@@ -181,7 +157,7 @@ func TestFreezeWaitEntry_DeferredPath_EnqueuesFreezeEdit(t *testing.T) {
 // an editMessageReplyMarkup (the freeze edit I/O), confirming the observer's method classification is right.
 func TestFreezeWaitEntry_EditPayloadIsReplyMarkup(t *testing.T) {
 	o := newFreezeEditObserver(t)
-	defer o.close()
+
 	bot := o.bot(t)
 
 	sessionID := "sess-payload"
@@ -197,7 +173,7 @@ func TestFreezeWaitEntry_EditPayloadIsReplyMarkup(t *testing.T) {
 	if !waitForEdits(o, 1, 2*time.Second) {
 		t.Fatalf("freeze edit did not run: edit calls=%d", o.calls())
 	}
-	if path, _ := o.lastPath.Load().(string); extractMethodFromPath(path) != "editMessageReplyMarkup" {
+	if path := o.srv.Calls()[0].Method; path != "editMessageReplyMarkup" {
 		t.Fatalf("expected editMessageReplyMarkup, got path=%q", path)
 	}
 	// The winning ResolveIfUnresolved CAS means a second freeze attempt on the same entry is a no-op.

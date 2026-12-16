@@ -9,7 +9,8 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 // CaptureHeader is the standard header prefix for pane captures.
@@ -33,24 +34,6 @@ const (
 // WrapRichPre wraps literal forwarded content in a <pre> block usable in both formats.
 func WrapRichPre(chunk string) string {
 	return "<pre>" + markdown.EscapeHTML(chunk) + "</pre>"
-}
-
-// topicIDFromOpts extracts a forum ThreadID from variadic send options.
-// Supports *tele.SendOptions and tele.SendOptions (value); returns 0 when not found.
-func topicIDFromOpts(opts []interface{}) int {
-	for _, o := range opts {
-		switch v := o.(type) {
-		case *tele.SendOptions:
-			if v != nil && v.ThreadID > 0 {
-				return v.ThreadID
-			}
-		case tele.SendOptions:
-			if v.ThreadID > 0 {
-				return v.ThreadID
-			}
-		}
-	}
-	return 0
 }
 
 // BuildAtHeader builds the header line for an @ channel message.
@@ -126,31 +109,33 @@ func BuildCollapsiblePages(entry *stores.PageEntry, format PageFormat, maxRunes 
 }
 
 // CollapsiblePageMarkup builds the controls for a collapse, expand, or page turn.
-func CollapsiblePageMarkup(entry *stores.PageEntry) *tele.ReplyMarkup {
-	markup := &tele.ReplyMarkup{}
-	button := markup.Data("📗 Collapse", "ce", "c")
+func CollapsiblePageMarkup(entry *stores.PageEntry) *tg.ReplyInlineMarkup {
+
+	button := Button("📗 Collapse", "ce", "c")
 	if entry.Collapsed {
-		button = markup.Data("📖 Expand", "ce", "e")
+		button = Button("📖 Expand", "ce", "e")
 	}
-	row := tele.Row{button}
+	row := Row(button)
 	if entry.Header == CaptureHeader {
-		row = append(row, markup.Data("🗑 Delete", "del"))
+		row.Buttons = append(row.Buttons, Button("🗑 Delete", "del"))
 	}
 	if entry.Collapsed || len(entry.Chunks) == 1 {
-		markup.Inline(row)
-		return markup
+		return Keyboard(row)
 	}
-	return BuildPageKeyboardWithExtra(entry.CurrentPage, len(entry.Chunks), []tele.Row{row})
+	return BuildPageKeyboardWithExtra(entry.CurrentPage, len(entry.Chunks), []tg.KeyboardInlineButtonRow{row})
 }
 
 // SendPagedForward sends the first page of a forwarded @ message and stores its view.
-func SendPagedForward(bot *tele.Bot, chat *tele.Chat, header, body string, pages *stores.PageCacheStore, sessionID string, opts ...interface{}) error {
+func SendPagedForward(bot *telegram.Client, chat int64, header, body string, pages *stores.PageCacheStore, sessionID string, opts ...SendOpts) error {
 	cfg, _ := config.LoadAppConfig()
 	paginationMax := 4000
 	if cfg.PaginationMaxRunes > 0 {
 		paginationMax = cfg.PaginationMaxRunes
 	}
-	topicID := topicIDFromOpts(opts)
+	topicID := 0
+	if len(opts) > 0 {
+		topicID = opts[0].TopicID
+	}
 	entry := &stores.PageEntry{
 		Source: &stores.PageSource{Raw: body}, Header: markdown.EscapeHTML(header),
 		Rich: true, CurrentPage: 1, TopicID: topicID,
@@ -168,19 +153,17 @@ func SendPagedForward(bot *tele.Bot, chat *tele.Chat, header, body string, pages
 			return err
 		}
 		text = CollapsiblePageHTML(entry, entry.Chunks[0])
-		sent, err = RetrySend(bot, chat, text, &tele.SendOptions{
-			ThreadID: topicID, ParseMode: tele.ModeHTML, ReplyMarkup: CollapsiblePageMarkup(entry),
-		})
+		sent, err = RetrySend(bot, chat, text, SendOpts{TopicID: topicID, HTML: true, Markup: CollapsiblePageMarkup(entry)})
 		delivery.Legacy = true
 	}
 	if err != nil {
 		return err
 	}
-	if sent == nil || sent.ID == 0 {
+	if sent == 0 {
 		return errors.New("forward send returned no message ID")
 	}
 	entry.Rich = !delivery.Legacy
-	pages.Store(MessageChatID(sent, chat), sent.ID, sessionID, entry)
-	logger.Info(fmt.Sprintf("SendPagedForward: %d pages, msg_id=%d rich=%v", len(entry.Chunks), sent.ID, entry.Rich))
+	pages.Store(chat, sent, sessionID, entry)
+	logger.Info(fmt.Sprintf("SendPagedForward: %d pages, msg_id=%d rich=%v", len(entry.Chunks), sent, entry.Rich))
 	return nil
 }

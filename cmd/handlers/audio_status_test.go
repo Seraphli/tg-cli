@@ -3,9 +3,6 @@ package handlers
 import (
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
@@ -15,14 +12,11 @@ import (
 
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
-// apiCall records one raw HTTP request the fake Bot API server received: the Bot API method name
-// parsed from the request path (telebot always POSTs to ".../bot<token>/<method>", v3.3.8 api.go:23)
-// and the raw JSON body, plus the message_id this call targeted (empty for methods with no
-// message_id, e.g. answerCallbackQuery).
 type apiCall struct {
 	method string
 	body   string
@@ -36,6 +30,7 @@ type apiCall struct {
 // message_id per sendMessage (S5) so two messages in flight at once (e.g. two concurrent
 // handleAudioTranscription calls) can be told apart by id instead of by recording position.
 type trackingCalls struct {
+	server    *tgfake.Server
 	mu        sync.Mutex
 	calls     []apiCall
 	nextMsgID int
@@ -91,14 +86,6 @@ func parseParams(body string) map[string]string {
 	return m
 }
 
-// decodeCallParams is parseParams for use in test assertions (always called from the test's own
-// goroutine, so t.Fatalf here is safe), failing the test if the body doesn't decode. telebot's
-// embedSendOptions marshals every param, including reply_markup, into a JSON STRING value
-// (options.go:190-194, v3.3.8: replyMarkup, _ := json.Marshal(...); params["reply_markup"] =
-// string(replyMarkup), and params is a map[string]string) — so the whole raw body is itself a flat
-// map[string]string, never a nested object. Decoding it lets exactness assertions (SPEC TC4/TC5/
-// TC6/TC8/TC8c say EXACTLY) compare field values with ==, which a substring check on raw JSON cannot
-// prove.
 func decodeCallParams(t *testing.T, body string) map[string]string {
 	t.Helper()
 	m := parseParams(body)
@@ -108,37 +95,38 @@ func decodeCallParams(t *testing.T, body string) map[string]string {
 	return m
 }
 
-// newTrackingBot returns an Offline telebot bot wired to a fake Bot API server. sendMessage gets an
-// INCREMENTING message_id (9001, 9002, ...); editMessageText's message_id is read back out of the
-// request body itself (the id it's targeting); every other method (answerCallbackQuery, etc.) is
-// recorded with no message_id and gets Telegram's real result shape for that family of call.
-func newTrackingBot(t *testing.T) (*tele.Bot, *trackingCalls) {
-	t.Helper()
-	tc := &trackingCalls{nextMsgID: 9000}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-		w.Header().Set("Content-Type", "application/json")
-		switch method {
-		case "sendMessage":
-			id := tc.nextMessageID()
-			tc.record(apiCall{method: method, body: string(b), msgID: id})
-			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%s,"chat":{"id":1}}}`, id)
-		case "editMessageText":
-			id := parseParams(string(b))["message_id"]
-			tc.record(apiCall{method: method, body: string(b), msgID: id})
-			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%s,"chat":{"id":1}}}`, id)
-		default:
-			tc.record(apiCall{method: method, body: string(b)})
-			fmt.Fprint(w, `{"ok":true,"result":true}`)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	bot, err := tele.NewBot(tele.Settings{Token: "test", URL: srv.URL, Offline: true, Synchronous: true, Client: srv.Client()})
-	if err != nil {
-		t.Fatalf("NewBot: %v", err)
+func newTrackingBot(t *testing.T) (*telegram.Client, *trackingCalls) {
+	s := tgfake.New(t)
+	tc := &trackingCalls{nextMsgID: 9000, server: s}
+	for _, method := range []string{"sendMessage", "editMessageText", "answerCallbackQuery", "setMessageReaction"} {
+		s.On(method, func(p map[string]any) tgfake.Reply {
+			if method == "setMessageReaction" {
+				raw, _ := json.Marshal(p)
+				tc.record(apiCall{method: method, body: string(raw)})
+				return tgfake.Updated()
+			}
+			fields := map[string]string{}
+			for k, v := range p {
+				fields[k] = fmt.Sprint(v)
+			}
+			if m := p["reply_markup"]; m != nil {
+				data, _ := json.Marshal(m)
+				fields["reply_markup"] = string(data)
+			}
+			raw, _ := json.Marshal(fields)
+			id := fields["message_id"]
+			if method == "sendMessage" {
+				id = tc.nextMessageID()
+			}
+			tc.record(apiCall{method: method, body: string(raw), msgID: id})
+			if method == "answerCallbackQuery" {
+				return tgfake.Reply{Result: &tg.BoolTrue{}}
+			}
+			n, _ := strconv.Atoi(id)
+			return tgfake.Sent(n)
+		})
 	}
-	return bot, tc
+	return s.Bot(t), tc
 }
 
 // fakeClock is the statusNowFn seam's test double: a mutex-guarded, test-advanceable clock.
@@ -392,8 +380,10 @@ func TestHandleAudioTranscription_InitialStatusShowsZeroSecondsRunning(t *testin
 	origDL, origTF, origPUI := downloadAudio, transcribeFn, processUserInputFn
 	t.Cleanup(func() { downloadAudio, transcribeFn, processUserInputFn = origDL, origTF, origPUI })
 
-	downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
-	processUserInputFn = func(bs *types.BotState, c tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
+	downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+		return writeTempFile(t, "audio-bytes"), nil
+	}
+	processUserInputFn = func(bs *types.BotState, c *incoming, bot *telegram.Client, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
 		return nil
 	}
 	gate := make(chan struct{})
@@ -450,10 +440,13 @@ func TestHandleAudioTranscription_QueuePositionAndElapsedTiming(t *testing.T) {
 	ft := newFakeTicker()
 	statusTickerFn = ft.seam
 
-	downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, fileID), nil }
-	processUserInputFn = func(bs *types.BotState, c tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
+	downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+		return writeTempFile(t, fileID), nil
+	}
+	processUserInputFn = func(bs *types.BotState, c *incoming, bot *telegram.Client, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
 		return nil
 	}
+	started := make(chan struct{})
 	gate1 := make(chan struct{})
 	gate2 := make(chan struct{})
 	release1 := sync.OnceFunc(func() { close(gate1) })
@@ -462,6 +455,7 @@ func TestHandleAudioTranscription_QueuePositionAndElapsedTiming(t *testing.T) {
 		content, _ := os.ReadFile(path)
 		switch string(content) {
 		case "file1":
+			close(started)
 			<-gate1
 			return "first", "whisper", nil
 		case "file2":
@@ -503,6 +497,11 @@ func TestHandleAudioTranscription_QueuePositionAndElapsedTiming(t *testing.T) {
 		t.Fatalf("call1 and call2 got the SAME message_id (%s) — the fake server must assign distinct ids", call1MsgID)
 	}
 
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first transcription never started")
+	}
 	clock.Advance(30 * time.Second)
 	release1()
 	if err := wait1(); err != nil {
@@ -564,8 +563,10 @@ func TestHandleAudioTranscription_TickerSkipsUnchangedText(t *testing.T) {
 	ft := newFakeTicker()
 	statusTickerFn = ft.seam
 
-	downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
-	processUserInputFn = func(bs *types.BotState, c tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
+	downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+		return writeTempFile(t, "audio-bytes"), nil
+	}
+	processUserInputFn = func(bs *types.BotState, c *incoming, bot *telegram.Client, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
 		return nil
 	}
 	gate := make(chan struct{})
@@ -603,7 +604,7 @@ func TestHandleAudioTranscription_TickerSkipsUnchangedText(t *testing.T) {
 	tc.waitFor(t, 2, 2*time.Second)
 	// Two more ticks at the SAME clock value (now 10s): each send on the unbuffered tick channel returns only after the
 	// ticker goroutine finished the previous tick's synchronous update(), so once the second one is received every
-	// Bot API call the 10s tick made (including a duplicate edit) is already recorded.
+	// Telegram RPC call the 10s tick made (including a duplicate edit) is already recorded.
 	ft.fire(t, 1, clock.Now())
 	ft.fire(t, 1, clock.Now())
 	calls = tc.snapshot()
@@ -642,7 +643,7 @@ func TestHandleAudioTranscription_RoutesWhileStatusEditBlocked(t *testing.T) {
 				statusNowFn, statusTickerFn, downloadAudio, transcribeFn, processUserInputFn = origNow, origTicker, origDL, origTF, origPUI
 			})
 			statusNowFn, statusTickerFn = clock.Now, ticker.seam
-			downloadAudio = func(*tele.Bot, string, string) (string, error) {
+			downloadAudio = func(*telegram.Client, *incoming, string, string) (string, error) {
 				return writeTempFile(t, "audio-bytes"), nil
 			}
 
@@ -670,18 +671,18 @@ func TestHandleAudioTranscription_RoutesWhileStatusEditBlocked(t *testing.T) {
 					markEditStarted()
 					<-editGate
 				}
-				return tgfake.Reply{Result: &tele.Message{ID: 9001, Chat: &tele.Chat{ID: 1}}}
+				return tgfake.Sent(9001)
 			})
 
 			type handoff struct {
-				ctx         tele.Context
+				ctx         *incoming
 				text        string
 				isVoice     bool
 				voicePrefix string
 			}
 			routed := make(chan handoff, 1)
 			routeCalls := 0
-			processUserInputFn = func(_ *types.BotState, c tele.Context, _ *tele.Bot, text string, isVoice bool, voicePrefix string, _ ...string) error {
+			processUserInputFn = func(_ *types.BotState, c *incoming, _ *telegram.Client, text string, isVoice bool, voicePrefix string, _ ...string) error {
 				routeCalls++
 				if routeCalls == 1 {
 					routed <- handoff{c, text, isVoice, voicePrefix}
@@ -739,16 +740,16 @@ func TestHandleAudioTranscription_RoutesWhileStatusEditBlocked(t *testing.T) {
 				wantCalls = 3
 			}
 			if len(calls) != wantCalls || calls[0].Method != "sendMessage" {
-				t.Fatalf("Bot API calls = %+v, want one initial send and %d edits", calls, wantCalls-1)
+				t.Fatalf("Telegram RPC calls = %+v, want one initial send and %d edits", calls, wantCalls-1)
 			}
 			for _, call := range calls[1:] {
-				if call.Method != "editMessageText" || call.Params["message_id"] != "9001" {
+				if call.Method != "editMessageText" || call.Params["message_id"] != 9001 {
 					t.Errorf("call = %+v, want an edit of the original message", call)
 				}
 			}
 			final := calls[len(calls)-1].Params
-			if final["text"] != finalText || final["reply_markup"] != "{}" {
-				t.Errorf("final edit = %+v, want the transcript with explicit empty markup", final)
+			if final["text"] != finalText || final["reply_markup"] != nil {
+				t.Errorf("final edit = %+v, want the transcript without markup", final)
 			}
 		})
 	}
@@ -763,12 +764,14 @@ func TestHandleAudioTranscription_QueueLeavesBeforeRoutingCompletes(t *testing.T
 	origDL, origTF, origPUI := downloadAudio, transcribeFn, processUserInputFn
 	t.Cleanup(func() { downloadAudio, transcribeFn, processUserInputFn = origDL, origTF, origPUI })
 
-	downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
+	downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+		return writeTempFile(t, "audio-bytes"), nil
+	}
 	transcribeFn = func(path string) (string, string, error) { return "transcript", "whisper", nil }
 	routingEntered := make(chan struct{}, 1)
 	routingGate := make(chan struct{})
 	releaseRouting := sync.OnceFunc(func() { close(routingGate) })
-	processUserInputFn = func(bs *types.BotState, c tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
+	processUserInputFn = func(bs *types.BotState, c *incoming, bot *telegram.Client, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
 		select {
 		case routingEntered <- struct{}{}:
 		default:

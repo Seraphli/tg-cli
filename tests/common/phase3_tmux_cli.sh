@@ -78,7 +78,7 @@ echo "  tmux CLI tests complete."
     fi
     $TMUX_TEST kill-session -t "=$session" 2>/dev/null || true
     if [ -n "$topic" ]; then
-      phase3_telegram closeForumTopic "$(jq -n --argjson chat "$forum" --argjson topic "$topic" \
+      phase3_telegram deleteForumTopic "$(jq -n --argjson chat "$forum" --argjson topic "$topic" \
         '{chat_id:$chat,message_thread_id:$topic}')" >/dev/null || true
     fi
     return "$rc"
@@ -112,7 +112,7 @@ echo "  tmux CLI tests complete."
 
   phase3_message() {
     e2e_tg_receipts_since "$mark" | jq -ces --arg text "$1" --argjson chat "$2" --argjson topic "${3:-0}" \
-      'map(select(.method=="sendMessage" and .http==200 and .ok==true)
+      'map(select(.method=="sendMessage" and .ok==true)
            | select(.result.chat.id==$chat and (.result.message_thread_id // 0)==$topic)
            | select(.result.text | contains($text))) | last | select(. != null)'
   }
@@ -120,7 +120,7 @@ echo "  tmux CLI tests complete."
   phase3_reactions() {
     e2e_tg_receipts_since "$mark" | jq -ces --argjson chat "$forum" --argjson msg "$1" \
       'map(select(.method=="setMessageReaction" and (.request.chat_id | tonumber)==$chat))
-       | select(length==2 and all(.[]; .http==200 and .ok==true and .result==true and (.request.message_id | tonumber)==$msg))
+       | select(length==2 and all(.[]; .ok==true and (.result.type | test("^Updates(Combined)?$|^UpdateShort$")) and (.request.message_id | tonumber)==$msg))
        | select(map(.request.reaction) == [[{"type":"emoji","emoji":"✍"}],[]])'
   }
 
@@ -143,7 +143,7 @@ with stem.with_suffix(".keys").open("wb", buffering=0) as keys:
         if key == b"\r":
             break
 PY
-  topic="$(phase3_telegram createForumTopic "$(jq -n --argjson chat "$forum" --arg name "Plain terminal E2E $E2E_RUN_ID" \
+  topic="$(phase3_telegram createForumTopic "$(jq -n --argjson chat "$forum" --arg name "$E2E_RUN_ID Plain terminal" \
     '{chat_id:$chat,name:$name}')" | jq -er '.result.message_thread_id')"
   anchor="$(phase3_anchor "Plain terminal launch and binding anchor")"
   printf '  Forum chat=%s topic=%s command_anchor=%s\n' "$forum" "$topic" "$anchor"

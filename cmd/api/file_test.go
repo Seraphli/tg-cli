@@ -3,7 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
-	"io"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,7 +14,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
 
 func TestFileSendRouting(t *testing.T) {
@@ -56,20 +56,16 @@ func TestFileSendRouting(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			uploads := make(chan [2]string, 4)
-			telegram := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if filepath.Base(r.URL.Path) != "sendDocument" || r.ParseMultipartForm(1<<20) != nil {
-					http.Error(w, "expected a multipart document upload", http.StatusBadRequest)
-					return
+			server := tgfake.New(t)
+			server.On("sendDocument", func(p map[string]any) tgfake.Reply {
+				thread := ""
+				if id, ok := p["message_thread_id"]; ok {
+					thread = fmt.Sprint(id)
 				}
-				defer r.MultipartForm.RemoveAll()
-				uploads <- [2]string{r.FormValue("chat_id"), r.FormValue("message_thread_id")}
-				io.WriteString(w, `{"ok":true,"result":{"message_id":1,"chat":{"id":1}}}`)
-			}))
-			defer telegram.Close()
-			bot, err := tele.NewBot(tele.Settings{Token: "test", URL: telegram.URL, Client: telegram.Client(), Offline: true})
-			if err != nil {
-				t.Fatal(err)
-			}
+				uploads <- [2]string{fmt.Sprint(p["chat_id"]), thread}
+				return tgfake.Sent(1)
+			})
+			bot := server.Bot(t)
 			mux := http.NewServeMux()
 			registerFile(mux, &types.BotState{Bot: bot, SessionState: sessions})
 			body, err := json.Marshal(map[string]any{"file_path": file, "tmux_target": tc.target, "cwd": tc.cwd, "async": tc.async})

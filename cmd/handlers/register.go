@@ -3,7 +3,9 @@ package handlers
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,7 +24,9 @@ import (
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/pairing"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/constant"
+	"github.com/gotd/td/tg"
 )
 
 // BindMenuItem describes a session entry for the bind selection menu.
@@ -49,28 +53,28 @@ var builtinTools = []string{
 }
 
 // buildToolsMenu builds an inline keyboard for tool notification selection.
-func buildToolsMenu(selected []string) *tele.ReplyMarkup {
+func buildToolsMenu(selected []string) *tg.ReplyInlineMarkup {
 	availTools := builtinTools
-	menu := &tele.ReplyMarkup{}
+	menu := &tg.ReplyInlineMarkup{}
 	selectedSet := make(map[string]bool)
 	for _, t := range selected {
 		selectedSet[t] = true
 	}
-	var rows []tele.Row
-	var pending []tele.Btn
+	var rows []tg.KeyboardInlineButtonRow
+	var pending []tg.KeyboardInlineButton
 	for _, tool := range availTools {
 		label := "⬜ " + tool
 		if selectedSet[tool] {
 			label = "✅ " + tool
 		}
-		pending = append(pending, menu.Data(label, "tools_toggle", tool))
+		pending = append(pending, helpers.Button(label, "tools_toggle", tool))
 		if len(pending) == 3 {
-			rows = append(rows, menu.Row(pending...))
+			rows = append(rows, helpers.Row(pending...))
 			pending = nil
 		}
 	}
 	if len(pending) > 0 {
-		rows = append(rows, menu.Row(pending...))
+		rows = append(rows, helpers.Row(pending...))
 	}
 	// Add All toggle button on the last row
 	allSelected := len(selected) >= len(availTools)
@@ -86,8 +90,8 @@ func buildToolsMenu(selected []string) *tele.ReplyMarkup {
 	if allSelected {
 		allLabel = "✅ All"
 	}
-	rows = append(rows, menu.Row(menu.Data(allLabel, "tools_toggle_all")))
-	menu.Inline(rows...)
+	rows = append(rows, helpers.Row(helpers.Button(allLabel, "tools_toggle_all")))
+	menu = helpers.Keyboard(rows...)
 	return menu
 }
 
@@ -144,22 +148,20 @@ func ScanCustomCommands() map[string]stores.CustomCmd {
 	return result
 }
 
-// extractReplyTarget resolves the tmux target from a replied-to notification message by parsing the 📟 line
-// of its text. Rich Bot API 10.1 notifications carry their content in a rich_message field telebot does not
-// model; RichReplyPoller puts the header lines of such a message in .Payload and the rest in .Text, so one parse
-// of both covers legacy (empty .Payload) and rich notifications. Returns an error when there is no target.
-func extractReplyTarget(replyTo *tele.Message) (*injector.TmuxTarget, error) {
+// extractReplyTarget finds the pane in either a folded rich header or plain text.
+func extractReplyTarget(replyTo *tg.Message) (*injector.TmuxTarget, error) {
 	if replyTo == nil {
 		return nil, fmt.Errorf("no reply message")
 	}
-	if targetPtr, err := helpers.ExtractTmuxTargetFromText(replyTo.Payload + "\n" + replyTo.Text); err == nil && targetPtr != nil {
+	header, body := replyText(replyTo)
+	if targetPtr, err := helpers.ExtractTmuxTargetFromText(header + "\n" + body); err == nil && targetPtr != nil {
 		return targetPtr, nil
 	}
 	return nil, fmt.Errorf("no tmux target in reply")
 }
 
 // resolveReplyTargetFromReply resolves + liveness-checks a tmux target from a reply-to notification (its 📟 line).
-func resolveReplyTargetFromReply(bs *types.BotState, replyTo *tele.Message) (injector.TmuxTarget, error) {
+func resolveReplyTargetFromReply(bs *types.BotState, replyTo *tg.Message) (injector.TmuxTarget, error) {
 	targetPtr, err := extractReplyTarget(replyTo)
 	if err != nil || targetPtr == nil {
 		return injector.TmuxTarget{}, fmt.Errorf("no target found")
@@ -171,109 +173,14 @@ func resolveReplyTargetFromReply(bs *types.BotState, replyTo *tele.Message) (inj
 	return *targetPtr, nil
 }
 
-// msgKind classifies a message's media subtype for the "TG recv" summary line.
-func msgKind(msg *tele.Message) string {
-	switch {
-	case msg.Voice != nil:
-		return "voice"
-	case msg.Audio != nil:
-		return "audio"
-	case msg.Document != nil:
-		return "document"
-	case msg.Photo != nil:
-		return "photo"
-	default:
-		return "text"
-	}
-}
-
-// logMessageUpdate emits the "TG recv" INFO summary line for a message-shaped update. kind is the
-// media subtype for plain messages ("voice"/"audio"/"document"/"photo"/"text"), or "edited_message"/
-// "channel_post" for those update kinds. Guards Chat/Sender being nil (channel posts have no Sender).
-func logMessageUpdate(kind string, msg *tele.Message) {
-	var chatID, senderID int64
-	var chatType tele.ChatType
-	if msg.Chat != nil {
-		chatID = msg.Chat.ID
-		chatType = msg.Chat.Type
-	}
-	if msg.Sender != nil {
-		senderID = msg.Sender.ID
-	}
-	text := msg.Text
-	if msg.Caption != "" {
-		text = msg.Caption
-	}
-	preview := helpers.TruncateStr(text, 50)
-	replyInfo := ""
-	if msg.ReplyTo != nil {
-		replyInfo = fmt.Sprintf(" reply_to=%d", msg.ReplyTo.ID)
-	}
-	threadInfo := ""
-	if msg.ThreadID != 0 {
-		threadInfo = fmt.Sprintf(" thread_id=%d", msg.ThreadID)
-	}
-	topicInfo := ""
-	if msg.TopicMessage {
-		topicInfo = " is_topic=true"
-	}
-	logger.Info(fmt.Sprintf("TG recv %s: chat=%d type=%s sender=%d msg_id=%d%s%s%s text=%s",
-		kind, chatID, chatType, senderID, msg.ID, replyInfo, threadInfo, topicInfo, preview))
-}
-
-// LogIncomingUpdate logs every incoming Telegram update for debugging: one INFO summary line naming
-// the update kind, plus a DEBUG line with the raw JSON of the update. It reads directly from
-// *tele.Update (not tele.Context) so it can run at the poller level via NewIncomingLogPoller — telebot
-// only invokes bot.Use middleware for updates that match a registered handler, silently skipping
-// unhandled types (e.g. Audio); the poller filter runs for EVERY update before dispatch.
-func LogIncomingUpdate(u *tele.Update) {
-	if u == nil {
-		return
-	}
-	if cb := u.Callback; cb != nil {
-		var chatID, senderID int64
-		var msgID int
-		if cb.Sender != nil {
-			senderID = cb.Sender.ID
-		}
-		if cb.Message != nil {
-			msgID = cb.Message.ID
-			if cb.Message.Chat != nil {
-				chatID = cb.Message.Chat.ID
-			}
-		}
-		logger.Info(fmt.Sprintf("TG recv callback: chat=%d sender=%d msg_id=%d data=%s", chatID, senderID, msgID, cb.Data))
-	} else if msg := u.Message; msg != nil {
-		logMessageUpdate(msgKind(msg), msg)
-	} else if msg := u.EditedMessage; msg != nil {
-		logMessageUpdate("edited_message", msg)
-	} else if msg := u.ChannelPost; msg != nil {
-		logMessageUpdate("channel_post", msg)
-	} else {
-		logger.Info("TG recv other")
-	}
-	if raw, err := json.Marshal(u); err == nil {
-		logger.Debug(fmt.Sprintf("TG recv raw: %s", string(raw)))
-	}
-}
-
-// NewIncomingLogPoller wraps a Poller so LogIncomingUpdate runs for every update — production polling
-// and synthetic test dispatch alike — before it reaches any handler.
-func NewIncomingLogPoller(inner tele.Poller) tele.Poller {
-	return tele.NewMiddlewarePoller(inner, func(u *tele.Update) bool {
-		LogIncomingUpdate(u)
-		return true
-	})
-}
-
-func injectAGYCompact(bs *types.BotState, c tele.Context, tmuxTarget, text string) error {
-	msg := c.Message()
-	receipt := stores.ReactionEntry{ChatID: msg.Chat.ID, MsgID: msg.ID}
+func injectAGYCompact(bs *types.BotState, c *incoming, tmuxTarget, text string) error {
+	msg := c.msg
+	receipt := stores.ReactionEntry{ChatID: c.chatID, MsgID: msg.ID}
 	receipt.Acknowledge(bs.Bot)
 	p := injectParams(bs)
 	p.Receipt = &receipt
 	if err := helpers.SafeInjectText(p, tmuxTarget, text); err != nil {
-		return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
+		return c.replyText(fmt.Sprintf("❌ Injection failed: %v", err))
 	}
 	return nil
 }
@@ -281,52 +188,19 @@ func injectAGYCompact(bs *types.BotState, c tele.Context, tmuxTarget, text strin
 // Register registers all Telegram bot handlers.
 func Register(bs *types.BotState) {
 	bot := bs.Bot
-	// Track command usage for menu auto-sorting
-	bot.Use(func(next tele.HandlerFunc) tele.HandlerFunc {
-		return func(c tele.Context) error {
-			if msg := c.Message(); msg != nil && strings.HasPrefix(msg.Text, "/") {
-				cmdPart := strings.SplitN(msg.Text, " ", 2)[0]
-				cmdPart = strings.SplitN(cmdPart, "@", 2)[0]
-				cmdName := strings.TrimPrefix(cmdPart, "/")
-				if cmdName != "" {
-					bs.CommandStats.Record(cmdName)
-				}
-			}
-			return next(c)
-		}
+	d := bot.Dispatcher
+	d.OnBefore(func(_ context.Context, _ tg.Entities, u tg.UpdateClass) error {
+		logger.Info("TG recv " + u.TypeName())
+		return nil
 	})
-	// Incoming-message float-marker middleware: bump FloatMarker on entry so the busy manager knows
-	// a real message arrived (triggers re-float when it lands below a pre-existing status). Must be
-	// registered BEFORE the first bot.Handle so telebot includes it in every handler's group. The
-	// handler runs with a markingContext so its c.Reply/c.Send additionally marks the route only on
-	// send SUCCESS — replacing the old unconditional deferred Mark that spuriously re-floated.
-	bot.Use(func(next tele.HandlerFunc) tele.HandlerFunc {
-		return func(c tele.Context) error {
-			if helpers.FloatMarker == nil || c.Update().Message == nil || c.Chat() == nil {
-				return next(c)
-			}
-			mc := &markingContext{Context: c, marker: helpers.FloatMarker, now: time.Now}
-			return markIncoming(helpers.FloatMarker, c.Chat().ID, c.Message().ThreadID, time.Now, func() error { return next(mc) })
-		}
-	})
-	bot.Handle(tele.OnMigration, func(c tele.Context) error {
-		from, to := c.Migration()
-		logger.Info(fmt.Sprintf("Chat migration detected: %d → %d", from, to))
-		if err := config.MigrateChat(from, to); err != nil {
-			logger.Error(fmt.Sprintf("Failed to migrate chat: %v", err))
+	d.OnMessageID(func(ctx context.Context, _ tg.Entities, u *tg.UpdateMessageID) error {
+		err := bot.Confirm(ctx, u.RandomID, u.ID)
+		if errors.Is(err, telegram.ErrConflict) {
 			return nil
 		}
-		logger.Info(fmt.Sprintf("Chat migration completed: %d → %d", from, to))
-		helpers.RetrySend(bot, &tele.Chat{ID: to}, fmt.Sprintf("✅ Chat migrated: %d → %d\nAll route bindings updated.", from, to), tele.ModeHTML)
-		return nil
+		return err
 	})
-	// A group rename arrives as a new_chat_title service message: keep the stored route titles current.
-	bot.Handle(tele.OnNewGroupTitle, func(c tele.Context) error {
-		if err := config.SetChatTitle(c.Chat().ID, c.Message().NewGroupTitle); err != nil {
-			logger.Error(fmt.Sprintf("Failed to store new chat title: %v", err))
-		}
-		return nil
-	})
+	commands := handlerTable{}
 	// Build TG→CC name mapping
 	ccCommandMap := make(map[string]string)
 	for tgName := range stores.CCBuiltinCommands {
@@ -346,14 +220,14 @@ func Register(bs *types.BotState) {
 	// Register CC command handlers
 	for tgName, ccName := range ccCommandMap {
 		tg, cc := tgName, ccName
-		bot.Handle("/"+tg, func(c tele.Context) error {
+		commands.add("/"+tg, func(c *incoming) error {
 			text := "/" + cc
-			if payload := strings.TrimSpace(c.Message().Payload); payload != "" {
+			if payload := strings.TrimSpace(c.payload); payload != "" {
 				text += " " + payload
 			}
 			// Try reply path first when ReplyTo exists and contains target info
-			if c.Message().ReplyTo != nil {
-				target, err := resolveReplyTargetFromReply(bs, c.Message().ReplyTo)
+			if c.reply != nil {
+				target, err := resolveReplyTargetFromReply(bs, c.reply)
 				if err == nil {
 					tmuxStr := injector.FormatTarget(target)
 					if helpers.IsAGYCompactCommand(text) && helpers.IsAGYTarget(bs.SessionState, tmuxStr) {
@@ -370,7 +244,7 @@ func Register(bs *types.BotState) {
 								helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, text)
 							}()
 							logger.Info(fmt.Sprintf("Permission cancelled via CC command (reply) + delayed inject: target=%s text=%s", tmuxStr, text))
-							recordPending(bs, tmuxStr, c.Message().Chat.ID, c.Message().ID)
+							recordPending(bs, tmuxStr, c.chatID, c.msg.ID)
 							return nil
 						case "AskUserQuestion":
 							// Resolve AskQ — build answer from snap.Questions
@@ -390,9 +264,9 @@ func Register(bs *types.BotState) {
 								})
 								if won {
 									capturedMarkup := frozenMarkup
-									bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, _ string, _ int) {
-										editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-										_, err := helpers.RetryEdit(bot, editMsg, capturedMarkup)
+									bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, body string, _ int) {
+										editMsg := telegram.MessageAt(eChatID, eID)
+										err := helpers.RetryFreezeEditAuto(bot, editMsg, pwSnap.Rich, body, capturedMarkup)
 										if err != nil {
 											logger.Error(fmt.Sprintf("CC command (reply): AskQ EDIT failed msg_id=%d err=%v", eID, err))
 										} else {
@@ -402,29 +276,29 @@ func Register(bs *types.BotState) {
 									logger.Info(fmt.Sprintf("AskUserQuestion resolved via CC command (reply): uuid=%s text=%s", pwSnap.UUID, text))
 								}
 							}
-							recordPending(bs, tmuxStr, c.Message().Chat.ID, c.Message().ID)
+							recordPending(bs, tmuxStr, c.chatID, c.msg.ID)
 							return nil
 						}
 					}
 					if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, text); err != nil {
-						return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
+						return c.replyText(fmt.Sprintf("❌ Injection failed: %v", err))
 					}
-					recordPending(bs, tmuxStr, c.Message().Chat.ID, c.Message().ID)
+					recordPending(bs, tmuxStr, c.chatID, c.msg.ID)
 					return nil
 				}
 				// ReplyTo exists but no target found (e.g. topic anchor) — fall through to group path
 			}
 			// Group path
-			if c.Chat().Type == "group" || c.Chat().Type == "supergroup" {
-				tmuxStr, target, err := resolveGroupTarget(bs, c.Chat().ID, c.Message().ThreadID)
+			if c.chatID < 0 {
+				tmuxStr, target, err := resolveGroupTarget(bs, c.chatID, c.topicID)
 				if err != nil {
 					if err.Error() == "no targets bound" {
-						return c.Reply("💡 Please reply to a notification message to target a session.")
+						return c.replyText("💡 Please reply to a notification message to target a session.")
 					}
 					if err.Error() == "multiple sessions bound" {
-						return c.Reply("❌ Multiple sessions bound to this group. Reply to a specific notification.")
+						return c.replyText("❌ Multiple sessions bound to this group. Reply to a specific notification.")
 					}
-					return c.Reply("❌ tmux session not found.")
+					return c.replyText("❌ tmux session not found.")
 				}
 				if helpers.IsAGYCompactCommand(text) && helpers.IsAGYTarget(bs.SessionState, tmuxStr) {
 					return injectAGYCompact(bs, c, tmuxStr, text)
@@ -440,7 +314,7 @@ func Register(bs *types.BotState) {
 							helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, text)
 						}()
 						logger.Info(fmt.Sprintf("Permission cancelled via CC command (group) + delayed inject: target=%s text=%s", tmuxStr, text))
-						recordPending(bs, tmuxStr, c.Message().Chat.ID, c.Message().ID)
+						recordPending(bs, tmuxStr, c.chatID, c.msg.ID)
 						return nil
 					case "AskUserQuestion":
 						// Resolve AskQ — build answer from snap.Questions
@@ -460,9 +334,9 @@ func Register(bs *types.BotState) {
 							})
 							if won {
 								capturedMarkup := frozenMarkup
-								bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, _ string, _ int) {
-									editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
-									_, err := helpers.RetryEdit(bot, editMsg, capturedMarkup)
+								bs.PendingMsgStore.EditOrDefer(capturedUUID, func(eID int, eChatID int64, body string, _ int) {
+									editMsg := telegram.MessageAt(eChatID, eID)
+									err := helpers.RetryFreezeEditAuto(bot, editMsg, pwSnap.Rich, body, capturedMarkup)
 									if err != nil {
 										logger.Error(fmt.Sprintf("CC command (group): AskQ EDIT failed msg_id=%d err=%v", eID, err))
 									} else {
@@ -472,40 +346,40 @@ func Register(bs *types.BotState) {
 								logger.Info(fmt.Sprintf("AskUserQuestion resolved via CC command (group): uuid=%s text=%s", pwSnap.UUID, text))
 							}
 						}
-						recordPending(bs, tmuxStr, c.Message().Chat.ID, c.Message().ID)
+						recordPending(bs, tmuxStr, c.chatID, c.msg.ID)
 						return nil
 					}
 				}
 				if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, text); err != nil {
-					return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
+					return c.replyText(fmt.Sprintf("❌ Injection failed: %v", err))
 				}
 				logger.Info(fmt.Sprintf("Group quick reply (command): target=%s text=%s", tmuxStr, text))
-				recordPending(bs, tmuxStr, c.Message().Chat.ID, c.Message().ID)
+				recordPending(bs, tmuxStr, c.chatID, c.msg.ID)
 				return nil
 			}
-			return c.Reply("💡 Please reply to a notification message to target a session.")
+			return c.replyText("💡 Please reply to a notification message to target a session.")
 		})
 	}
 
-	bot.Handle("/resume", func(c tele.Context) error {
-		payload := strings.TrimSpace(c.Message().Payload)
+	commands.add("/resume", func(c *incoming) error {
+		payload := strings.TrimSpace(c.payload)
 		tmuxStr, target, msg := resolveSessionTarget(bs, c)
 		if msg != "" {
-			return c.Reply(msg)
+			return c.replyText(msg)
 		}
 		// With payload: inject /resume <payload> directly
 		agy := helpers.DetectBackend(tmuxStr) == "agy"
 		if payload != "" {
 			if agy {
 				if err := helpers.RestartAGY(bs.SessionState, target, payload); err != nil {
-					return c.Reply("❌ " + err.Error())
+					return c.replyText("❌ " + err.Error())
 				}
-				return c.Reply("✅ Antigravity conversation resumed.")
+				return c.replyText("✅ Antigravity conversation resumed.")
 			}
 			if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, target, "/resume "+payload); err != nil {
-				return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
+				return c.replyText(fmt.Sprintf("❌ Injection failed: %v", err))
 			}
-			recordPending(bs, tmuxStr, c.Message().Chat.ID, c.Message().ID)
+			recordPending(bs, tmuxStr, c.chatID, c.msg.ID)
 			return nil
 		}
 		// Without payload: show session picker
@@ -525,7 +399,7 @@ func Register(bs *types.BotState) {
 			logger.Debug(fmt.Sprintf("/resume: tmux fallback cwd=%s", cwd))
 		}
 		if cwd == "" {
-			return c.Reply("❌ No working directory info available for this session.")
+			return c.replyText("❌ No working directory info available for this session.")
 		}
 		currentSID, _ := bs.SessionState.FindByTarget(tmuxStr)
 		var sessions []helpers.SessionListEntry
@@ -538,10 +412,10 @@ func Register(bs *types.BotState) {
 			sessions, err = helpers.ListProjectSessions(cwd, 8, currentSID)
 		}
 		if err != nil || len(sessions) == 0 {
-			return c.Reply("📂 No previous sessions found for this project.")
+			return c.replyText("📂 No previous sessions found for this project.")
 		}
 		if len(sessions) == 0 {
-			return c.Reply("📂 No other sessions found for this project.")
+			return c.replyText("📂 No other sessions found for this project.")
 		}
 		kb := helpers.BuildResumeKeyboard(sessions)
 		var lines []string
@@ -555,51 +429,52 @@ func Register(bs *types.BotState) {
 			lines = append(lines, fmt.Sprintf("%d. %s %s — %s", i+1, prefix, markdown.EscapeHTML(helpers.TruncateStr(s.Summary, 500)), helpers.RelativeTime(s.Modified)))
 		}
 		text := strings.Join(lines, "\n")
-		_, err = helpers.RetrySend(bot, c.Chat(), text, inTopic(topicOf(c.Message()), kb, tele.ModeHTML)...)
+		_, err = helpers.RetrySend(bot, c.chatID, text, helpers.SendOpts{TopicID: c.topicID, HTML: true, Markup: kb})
 		if err != nil {
-			return c.Reply(fmt.Sprintf("❌ Failed to send: %v", err))
+			return c.replyText(fmt.Sprintf("❌ Failed to send: %v", err))
 		}
 		return nil
 	})
 
-	bot.Handle("/rewind", func(c tele.Context) error { return handleRewindCommand(bs, c) })
-	bot.Handle("/bot_history", func(c tele.Context) error { return handleAGYHistoryCommand(bs, c) })
+	commands.add("/rewind", func(c *incoming) error { return handleRewindCommand(bs, c) })
+	commands.add("/bot_history", func(c *incoming) error { return handleAGYHistoryCommand(bs, c) })
 
-	bot.Handle("/start", func(c tele.Context) error {
-		kb := &tele.ReplyMarkup{}
+	commands.add("/start", func(c *incoming) error {
+		kb := &tg.ReplyInlineMarkup{}
 		appendDeleteButton(kb)
-		return c.Reply("tg-cli bot is running. Use /bot_pair to pair this chat.", kb)
+		return c.replyText("tg-cli bot is running. Use /bot_pair to pair this chat.", kb)
 	})
 
-	bot.Handle("/bot_pair", func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
+	commands.add("/bot_pair", func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatID := strconv.FormatInt(c.chatID, 10)
 		if pairing.IsAllowed(userID) || pairing.IsAllowed(chatID) {
-			return c.Reply("Already paired.")
+			return c.replyText("Already paired.")
 		}
 		code := pairing.CreatePairingRequest(userID, chatID)
-		return c.Reply(fmt.Sprintf("Pairing code: %s\n\nEnter this code in the bot terminal to approve.\n\nCode expires in 10 minutes.", code))
+		return c.replyText(fmt.Sprintf("Pairing code: %s\n\nEnter this code in the bot terminal to approve.\n\nCode expires in 10 minutes.", code))
 	})
 
-	bot.Handle("/bot_bind", func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatIDStr := strconv.FormatInt(c.Chat().ID, 10)
+	commands.add("/bot_bind", func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatIDStr := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatIDStr) {
-			return c.Reply("❌ Not paired. Use /bot_pair first.")
+			return c.replyText("❌ Not paired. Use /bot_pair first.")
 		}
-		chatID := c.Chat().ID
-		topicID := c.Message().ThreadID
+		chatID := c.chatID
+		topicID := c.topicID
 		helpers.DiscoverAGYSessions(bs.SessionState)
 
 		// Mode 1: /bot_bind <name> — bind by name
-		name := strings.TrimSpace(c.Message().Payload)
+		name := strings.TrimSpace(c.payload)
 		if name != "" {
 			if err := config.UpdateRoutes(func(routes *config.Routes) bool {
-				routes.NameRouteMap[name] = config.NameRoute{ChatID: chatID, TopicID: topicID, Title: c.Chat().Title}
+				routes.NameRouteMap[name] = config.NameRoute{ChatID: chatID, TopicID: topicID, Title: c.title}
 				return true
 			}); err != nil {
-				return c.Reply(fmt.Sprintf("❌ Failed to save binding: %v", err))
+				return c.replyText(fmt.Sprintf("❌ Failed to save binding: %v", err))
 			}
+			bot.TrackRoute(chatID)
 			topicStr := ""
 			if topicID != 0 {
 				topicStr = fmt.Sprintf(", topic=%d", topicID)
@@ -609,15 +484,15 @@ func Register(bs *types.BotState) {
 		}
 
 		// Mode 2: reply to notification — bind session from replied message
-		if c.Message().ReplyTo != nil && !isTopicRootReply(c.Message()) {
-			targetPtr, err := extractReplyTarget(c.Message().ReplyTo)
+		if c.reply != nil && !isTopicRootReply(c.msg) {
+			targetPtr, err := extractReplyTarget(c.reply)
 			if err != nil || targetPtr == nil {
-				return c.Reply("❌ No tmux session info (📟) found in the replied message.")
+				return c.replyText("❌ No tmux session info (📟) found in the replied message.")
 			}
 			tmuxStr := injector.FormatTarget(*targetPtr)
 			sid, found := bs.SessionState.FindByTarget(tmuxStr)
 			if !found {
-				return c.Reply("❌ Session not found for that pane.")
+				return c.replyText("❌ Session not found for that pane.")
 			}
 			info := bs.SessionState.FindInfoByTarget(tmuxStr)
 			// Use name if available, otherwise session ID
@@ -628,11 +503,12 @@ func Register(bs *types.BotState) {
 				keyLabel = info.Name
 			}
 			if err := config.UpdateRoutes(func(routes *config.Routes) bool {
-				routes.NameRouteMap[key] = config.NameRoute{ChatID: chatID, TopicID: topicID, Title: c.Chat().Title}
+				routes.NameRouteMap[key] = config.NameRoute{ChatID: chatID, TopicID: topicID, Title: c.title}
 				return true
 			}); err != nil {
-				return c.Reply(fmt.Sprintf("❌ Failed to save binding: %v", err))
+				return c.replyText(fmt.Sprintf("❌ Failed to save binding: %v", err))
 			}
+			bot.TrackRoute(chatID)
 			topicStr := ""
 			if topicID != 0 {
 				topicStr = fmt.Sprintf(", topic=%d", topicID)
@@ -644,18 +520,18 @@ func Register(bs *types.BotState) {
 		// Mode 3: no args, no reply — show session list buttons
 		sessions := bs.SessionState.All()
 		if len(sessions) == 0 {
-			return c.Reply("No active sessions to bind.")
+			return c.replyText("No active sessions to bind.")
 		}
 		forum := false
-		if c.Chat().Type == tele.ChatSuperGroup {
+		if constant.TDLibPeerID(c.chatID).IsChannel() {
 			chatInfo, err := helpers.FetchChatInfo(bot, chatID)
 			if err != nil {
-				return c.Reply("❌ " + err.Error())
+				return c.replyText("❌ " + err.Error())
 			}
 			forum = chatInfo.IsForum
 		}
-		sel := &tele.ReplyMarkup{}
-		var rows []tele.Row
+		sel := &tg.ReplyInlineMarkup{}
+		var rows []tg.KeyboardInlineButtonRow
 		var lines []string
 		var items []BindMenuItem
 		idx := 1
@@ -675,36 +551,36 @@ func Register(bs *types.BotState) {
 			}
 			lines = append(lines, fmt.Sprintf("  %d. %s%s", idx, label, cwdStr))
 			items = append(items, BindMenuItem{Key: key, Label: label})
-			rows = append(rows, sel.Row(sel.Data(fmt.Sprintf("🔗 %d: %s", idx, label), "bind_select", fmt.Sprintf("%d", idx))))
+			rows = append(rows, helpers.Row(helpers.Button(fmt.Sprintf("🔗 %d: %s", idx, label), "bind_select", fmt.Sprintf("%d", idx))))
 			idx++
 		}
 		if len(items) == 0 {
-			return c.Reply("❌ No named sessions to bind. Name a session first with /bot_name.")
+			return c.replyText("❌ No named sessions to bind. Name a session first with /bot_name.")
 		}
-		sel.Inline(rows...)
-		sent, err := markedBotReply(bot, helpers.FloatMarker, time.Now, c.Message(), fmt.Sprintf("Select a session to bind to this chat:\n%s", strings.Join(lines, "\n")), sel)
+		sel = helpers.Keyboard(rows...)
+		sent, err := helpers.RetrySend(bot, c.chatID, fmt.Sprintf("Select a session to bind to this chat:\n%s", strings.Join(lines, "\n")), helpers.SendOpts{TopicID: c.topicID, ReplyID: c.msg.ID, Markup: sel})
 		if err == nil {
-			bs.BindMenuItems.Store(sent.ID, BindMenuContext{Items: items, ChatID: chatID, TopicID: topicID, Forum: forum, Title: c.Chat().Title})
+			bs.BindMenuItems.Store(stores.MessageKey(c.chatID, sent), BindMenuContext{Items: items, ChatID: chatID, TopicID: topicID, Forum: forum, Title: c.title})
 		}
 		return err
 	})
 
-	bot.Handle("/bot_unbind", func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatIDStr := strconv.FormatInt(c.Chat().ID, 10)
+	commands.add("/bot_unbind", func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatIDStr := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatIDStr) {
-			return c.Reply("❌ Not paired.")
+			return c.replyText("❌ Not paired.")
 		}
 		// Mode 1: reply to notification — unbind session from replied message
-		if c.Message().ReplyTo != nil && !isTopicRootReply(c.Message()) {
-			targetPtr, err := extractReplyTarget(c.Message().ReplyTo)
+		if c.reply != nil && !isTopicRootReply(c.msg) {
+			targetPtr, err := extractReplyTarget(c.reply)
 			if err != nil || targetPtr == nil {
-				return c.Reply("❌ No tmux session info (📟) found in the replied message.")
+				return c.replyText("❌ No tmux session info (📟) found in the replied message.")
 			}
 			tmuxStr := injector.FormatTarget(*targetPtr)
 			sid, found := bs.SessionState.FindByTarget(tmuxStr)
 			if !found {
-				return c.Reply("❌ Session not found for that pane.")
+				return c.replyText("❌ Session not found for that pane.")
 			}
 			info := bs.SessionState.FindInfoByTarget(tmuxStr)
 			// Try unbind by name first, then by session ID
@@ -724,16 +600,16 @@ func Register(bs *types.BotState) {
 				}
 				return unboundKey != ""
 			}); err != nil {
-				return c.Reply(fmt.Sprintf("❌ Failed to save: %v", err))
+				return c.replyText(fmt.Sprintf("❌ Failed to save: %v", err))
 			}
 			if unboundKey == "" {
-				return c.Reply("❌ No route binding found for this session.")
+				return c.replyText("❌ No route binding found for this session.")
 			}
 			logger.Info(fmt.Sprintf("Route unbound (reply): key=%s by user=%s", unboundKey, userID))
-			return c.Reply(fmt.Sprintf("✅ Unbound: %s", unboundKey))
+			return c.replyText(fmt.Sprintf("✅ Unbound: %s", unboundKey))
 		}
 		// With arg: direct delete
-		name := strings.TrimSpace(c.Message().Payload)
+		name := strings.TrimSpace(c.payload)
 		if name != "" {
 			found := false
 			if err := config.UpdateRoutes(func(routes *config.Routes) bool {
@@ -741,24 +617,24 @@ func Register(bs *types.BotState) {
 				delete(routes.NameRouteMap, name)
 				return found
 			}); err != nil {
-				return c.Reply(fmt.Sprintf("❌ Failed to save: %v", err))
+				return c.replyText(fmt.Sprintf("❌ Failed to save: %v", err))
 			}
 			if !found {
-				return c.Reply(fmt.Sprintf("❌ No route binding found for name: %s", name))
+				return c.replyText(fmt.Sprintf("❌ No route binding found for name: %s", name))
 			}
 			logger.Info(fmt.Sprintf("Route unbound (name): name=%s by user=%s", name, userID))
-			return c.Reply(fmt.Sprintf("✅ Unbound agent name: %s", name))
+			return c.replyText(fmt.Sprintf("✅ Unbound agent name: %s", name))
 		}
 		// No arg: show inline buttons listing NameRouteMap entries
 		routes, err := config.LoadRoutes()
 		if err != nil {
-			return c.Reply(fmt.Sprintf("❌ Failed to load config: %v", err))
+			return c.replyText(fmt.Sprintf("❌ Failed to load config: %v", err))
 		}
 		if len(routes.NameRouteMap) == 0 {
-			return c.Reply("No agent name route bindings to unbind.")
+			return c.replyText("No agent name route bindings to unbind.")
 		}
-		sel := &tele.ReplyMarkup{}
-		var rows []tele.Row
+		sel := &tg.ReplyInlineMarkup{}
+		var rows []tg.KeyboardInlineButtonRow
 		var lines []string
 		var keys []string
 		idx := 1
@@ -769,47 +645,47 @@ func Register(bs *types.BotState) {
 			}
 			lines = append(lines, fmt.Sprintf("  %d. %s → %d%s", idx, n, route.ChatID, topicStr))
 			keys = append(keys, n)
-			rows = append(rows, sel.Row(sel.Data(fmt.Sprintf("🗑 %d: %s", idx, n), "unbind_select", fmt.Sprintf("%d", idx))))
+			rows = append(rows, helpers.Row(helpers.Button(fmt.Sprintf("🗑 %d: %s", idx, n), "unbind_select", fmt.Sprintf("%d", idx))))
 			idx++
 		}
-		sel.Inline(rows...)
-		sent, err := markedBotReply(bot, helpers.FloatMarker, time.Now, c.Message(), "Select a route to unbind:\n"+strings.Join(lines, "\n"), sel)
+		sel = helpers.Keyboard(rows...)
+		sent, err := helpers.RetrySend(bot, c.chatID, "Select a route to unbind:\n"+strings.Join(lines, "\n"), helpers.SendOpts{TopicID: c.topicID, ReplyID: c.msg.ID, Markup: sel})
 		if err == nil {
-			bs.UnbindMenuItems.Store(sent.ID, keys)
+			bs.UnbindMenuItems.Store(stores.MessageKey(c.chatID, sent), keys)
 		}
 		return err
 	})
 
-	bot.Handle("/bot_name", func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatIDStr := strconv.FormatInt(c.Chat().ID, 10)
+	commands.add("/bot_name", func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatIDStr := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatIDStr) {
-			return c.Reply("❌ Not paired.")
+			return c.replyText("❌ Not paired.")
 		}
-		name := strings.TrimSpace(c.Message().Payload)
+		name := strings.TrimSpace(c.payload)
 		if name == "" {
-			return c.Reply("❌ Usage: /bot_name <name>")
+			return c.replyText("❌ Usage: /bot_name <name>")
 		}
 		helpers.DiscoverAGYSessions(bs.SessionState)
 		// Resolve session: from replied message or single active session
 		var sessionID string
-		if c.Message().ReplyTo != nil && !isTopicRootReply(c.Message()) {
-			targetPtr, err := extractReplyTarget(c.Message().ReplyTo)
+		if c.reply != nil && !isTopicRootReply(c.msg) {
+			targetPtr, err := extractReplyTarget(c.reply)
 			if err != nil || targetPtr == nil {
-				return c.Reply("❌ No tmux session info (📟) found in the replied message.")
+				return c.replyText("❌ No tmux session info (📟) found in the replied message.")
 			}
 			sid, found := bs.SessionState.FindByTarget(injector.FormatTarget(*targetPtr))
 			if !found {
-				return c.Reply("❌ Session not found for that pane.")
+				return c.replyText("❌ Session not found for that pane.")
 			}
 			sessionID = sid
 		} else {
 			sessions := bs.SessionState.All()
 			if len(sessions) == 0 {
-				return c.Reply("❌ No active sessions found.")
+				return c.replyText("❌ No active sessions found.")
 			}
 			if len(sessions) > 1 {
-				return c.Reply("❌ Multiple active sessions. Reply to a notification to target a specific session.")
+				return c.replyText("❌ Multiple active sessions. Reply to a notification to target a specific session.")
 			}
 			for sid := range sessions {
 				sessionID = sid
@@ -817,25 +693,25 @@ func Register(bs *types.BotState) {
 		}
 		ok, errMsg := bs.SessionState.SetName(sessionID, name)
 		if !ok {
-			return c.Reply(fmt.Sprintf("❌ Failed to set name: %s", errMsg))
+			return c.replyText(fmt.Sprintf("❌ Failed to set name: %s", errMsg))
 		}
 		bs.InjectQueue.ClearDeadTargets(injector.TargetExists)
 		logger.Info(fmt.Sprintf("Session name set: session=%s name=%s by user=%s", sessionID, name, userID))
-		return c.Reply(fmt.Sprintf("✅ Session named: %s", name))
+		return c.replyText(fmt.Sprintf("✅ Session named: %s", name))
 	})
 
-	bot.Handle("/bot_names", func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatIDStr := strconv.FormatInt(c.Chat().ID, 10)
+	commands.add("/bot_names", func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatIDStr := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatIDStr) {
-			return c.Reply("❌ Not paired.")
+			return c.replyText("❌ Not paired.")
 		}
 		sessions := bs.SessionState.All()
 		if len(sessions) == 0 {
-			return c.Reply("No active sessions.")
+			return c.replyText("No active sessions.")
 		}
-		sel := &tele.ReplyMarkup{}
-		var rows []tele.Row
+		sel := &tg.ReplyInlineMarkup{}
+		var rows []tg.KeyboardInlineButtonRow
 		var lines []string
 		for sid, info := range sessions {
 			label := notify.FormatPaneID(info.TmuxTarget)
@@ -846,44 +722,44 @@ func Register(bs *types.BotState) {
 				escapedNameTag = " [" + markdown.EscapeHTML(info.Name) + "]"
 			}
 			lines = append(lines, fmt.Sprintf("  %s%s → %s", markdown.EscapeHTML(label), escapedNameTag, markdown.EscapeHTML(notify.CompressPath(info.CWD))))
-			rows = append(rows, sel.Row(sel.Data(label+rawNameTag, "names", sid)))
+			rows = append(rows, helpers.Row(helpers.Button(label+rawNameTag, "names", sid)))
 		}
-		sel.Inline(rows...)
+		sel = helpers.Keyboard(rows...)
 		appendDeleteButton(sel)
-		_, err := helpers.RetrySend(bot, c.Chat(), "Select a session to name:\n"+strings.Join(lines, "\n"), inTopic(topicOf(c.Message()), sel, tele.ModeHTML)...)
+		_, err := helpers.RetrySend(bot, c.chatID, "Select a session to name:\n"+strings.Join(lines, "\n"), helpers.SendOpts{TopicID: c.topicID, HTML: true, Markup: sel})
 		return err
 	})
 
-	bot.Handle("/bot_new", func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
+	commands.add("/bot_new", func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatID := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("❌ Not paired.")
+			return c.replyText("❌ Not paired.")
 		}
-		args := strings.TrimSpace(c.Message().Payload)
+		args := strings.TrimSpace(c.payload)
 		sessionName, workDir, command := ParseBotNewArgs(args)
 		return StartLaunchFlow(bs, c, sessionName, workDir, command)
 	})
 
-	usageHandler := func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
+	usageHandler := func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatID := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("❌ Not paired.")
+			return c.replyText("❌ Not paired.")
 		}
 		return handleUsageCommand(bs, c)
 	}
-	bot.Handle("/bot_usage", usageHandler)
-	bot.Handle("/u", usageHandler)
+	commands.add("/bot_usage", usageHandler)
+	commands.add("/u", usageHandler)
 
-	checkUpdateHandler := func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
+	checkUpdateHandler := func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatID := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("❌ Not paired.")
+			return c.replyText("❌ Not paired.")
 		}
-		if c.Chat().Type != tele.ChatPrivate {
-			chatIDInt := c.Chat().ID
+		if c.chatID < 0 {
+			chatIDInt := c.chatID
 			found := false
 			for _, info := range bs.SessionState.All() {
 				if info.Name == "" {
@@ -897,83 +773,83 @@ func Register(bs *types.BotState) {
 				}
 			}
 			if !found {
-				return c.Reply("✅ All sessions in this group are up to date.")
+				return c.replyText("✅ All sessions in this group are up to date.")
 			}
 			return nil
 		}
 		count := checkAllSessionVersions(bs)
 		if count == 0 {
-			return c.Reply("✅ All sessions are up to date.")
+			return c.replyText("✅ All sessions are up to date.")
 		}
 		return nil
 	}
-	bot.Handle("/cu", checkUpdateHandler)
-	bot.Handle("/check_update", checkUpdateHandler)
+	commands.add("/cu", checkUpdateHandler)
+	commands.add("/check_update", checkUpdateHandler)
 
-	mergeHandler := func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
+	mergeHandler := func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatID := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("❌ Not paired.")
+			return c.replyText("❌ Not paired.")
 		}
-		if c.Chat().Type != "group" && c.Chat().Type != "supergroup" {
-			return c.Reply("❌ Merge mode is only available in groups.")
+		if c.chatID >= 0 {
+			return c.replyText("❌ Merge mode is only available in groups.")
 		}
-		key := stores.MergeKey(c.Chat().ID)
+		key := stores.MergeKey(c.chatID)
 		// Force cancel: /bot_merge cancel
-		if strings.TrimSpace(c.Message().Payload) == "cancel" {
+		if strings.TrimSpace(c.payload) == "cancel" {
 			buf, _ := bs.MergeBuffers.Finish(key)
-			logger.Info(fmt.Sprintf("Merge force cancelled: chat=%d key=%s", c.Chat().ID, key))
+			logger.Info(fmt.Sprintf("Merge force cancelled: chat=%d key=%s", c.chatID, key))
 			if buf != nil && buf.NotifyMsgID != 0 {
-				editMsg := &tele.Message{ID: buf.NotifyMsgID, Chat: &tele.Chat{ID: buf.ChatID}}
-				helpers.RetryEdit(bot, editMsg, BuildMergeNotifyText("❌ Cancelled", buf.Items), tele.ModeHTML)
+				editMsg := telegram.MessageAt(buf.ChatID, buf.NotifyMsgID)
+				helpers.RetryEdit(bot, editMsg, BuildMergeNotifyText("❌ Cancelled", buf.Items), helpers.SendOpts{HTML: true})
 			}
-			return c.Reply("📎 Merge mode cancelled.")
+			return c.replyText("📎 Merge mode cancelled.")
 		}
 		if bs.MergeBuffers.Get(key) != nil {
-			return c.Reply("⚠️ Merge mode already active. Send messages, then click Submit.")
+			return c.replyText("⚠️ Merge mode already active. Send messages, then click Submit.")
 		}
-		tmuxStr, _, err := resolveGroupTarget(bs, c.Chat().ID, c.Message().ThreadID)
+		tmuxStr, _, err := resolveGroupTarget(bs, c.chatID, c.topicID)
 		if err != nil {
 			if err.Error() == "multiple sessions bound" {
-				return c.Reply("❌ Multiple sessions bound. Reply to a specific notification.")
+				return c.replyText("❌ Multiple sessions bound. Reply to a specific notification.")
 			}
-			return c.Reply("❌ No tmux session bound to this chat.")
+			return c.replyText("❌ No tmux session bound to this chat.")
 		}
-		menu := &tele.ReplyMarkup{}
-		btnSubmit := menu.Data("📤 Submit", "merge_submit")
-		btnCancel := menu.Data("❌ Cancel", "merge_cancel")
-		menu.Inline(menu.Row(btnSubmit, btnCancel))
-		sent, err := markedBotReply(bot, helpers.FloatMarker, time.Now, c.Message(), BuildMergeNotifyText("📝 Collecting (0 messages)", nil), menu, tele.ModeHTML)
+		menu := &tg.ReplyInlineMarkup{}
+		btnSubmit := helpers.Button("📤 Submit", "merge_submit")
+		btnCancel := helpers.Button("❌ Cancel", "merge_cancel")
+		menu = helpers.Keyboard(helpers.Row(btnSubmit, btnCancel))
+		sent, err := helpers.RetrySend(bot, c.chatID, BuildMergeNotifyText("📝 Collecting (0 messages)", nil), helpers.SendOpts{TopicID: c.topicID, ReplyID: c.msg.ID, Markup: menu, HTML: true})
 		if err != nil {
 			return err
 		}
-		bs.MergeBuffers.Start(key, c.Chat().ID, tmuxStr, sent.ID)
-		logger.Info(fmt.Sprintf("Merge started: chat=%d target=%s key=%s notify_msg=%d", c.Chat().ID, tmuxStr, key, sent.ID))
+		bs.MergeBuffers.Start(key, c.chatID, tmuxStr, sent)
+		logger.Info(fmt.Sprintf("Merge started: chat=%d target=%s key=%s notify_msg=%d", c.chatID, tmuxStr, key, sent))
 		return nil
 	}
-	bot.Handle("/bot_merge", mergeHandler)
-	bot.Handle("/m", mergeHandler)
+	commands.add("/bot_merge", mergeHandler)
+	commands.add("/m", mergeHandler)
 
-	bot.Handle("/bot_settings", func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
+	commands.add("/bot_settings", func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatID := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("❌ Not paired. Use /bot_pair first.")
+			return c.replyText("❌ Not paired. Use /bot_pair first.")
 		}
-		_, err := SendSettingsMenu(bs, c.Chat(), topicOf(c.Message()))
+		_, err := SendSettingsMenu(bs, c.chatID, c.topicID)
 		return err
 	})
 
-	bot.Handle("/bot_at", func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
+	commands.add("/bot_at", func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatID := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("❌ Not paired. Use /bot_pair first.")
+			return c.replyText("❌ Not paired. Use /bot_pair first.")
 		}
-		payload := strings.TrimSpace(c.Message().Payload)
+		payload := strings.TrimSpace(c.payload)
 		if payload == "" {
-			return c.Reply("❌ Usage: /bot_at <Name> [message]\n/bot_at end <Name>")
+			return c.replyText("❌ Usage: /bot_at <Name> [message]\n/bot_at end <Name>")
 		}
 		parts := strings.SplitN(payload, " ", 2)
 		targetName := parts[0]
@@ -983,16 +859,16 @@ func Register(bs *types.BotState) {
 		}
 		if targetName == "end" {
 			if msg == "" {
-				return c.Reply("❌ Usage: /bot_at end <Name>")
+				return c.replyText("❌ Usage: /bot_at end <Name>")
 			}
 			endTarget := strings.TrimSpace(msg)
-			tmuxStr, _, err := resolveGroupTarget(bs, c.Chat().ID, c.Message().ThreadID)
+			tmuxStr, _, err := resolveGroupTarget(bs, c.chatID, c.topicID)
 			if err != nil {
-				return c.Reply("❌ No session bound to this group.")
+				return c.replyText("❌ No session bound to this group.")
 			}
 			initiatorInfo := bs.SessionState.FindInfoByTarget(tmuxStr)
 			if initiatorInfo == nil || initiatorInfo.Name == "" {
-				return c.Reply("❌ Session has no name.")
+				return c.replyText("❌ Session has no name.")
 			}
 			// Call /at/close API to reuse the full close logic (TG notifications + pane inject)
 			creds, _ := config.LoadCredentials()
@@ -1003,36 +879,36 @@ func Register(bs *types.BotState) {
 			closeBody, _ := json.Marshal(map[string]string{"initiator": initiatorInfo.Name, "target": endTarget})
 			closeResp, closeErr := http.Post(fmt.Sprintf("http://127.0.0.1:%d/at/close", port), "application/json", bytes.NewReader(closeBody))
 			if closeErr != nil {
-				return c.Reply(fmt.Sprintf("❌ Close failed: %v", closeErr))
+				return c.replyText(fmt.Sprintf("❌ Close failed: %v", closeErr))
 			}
 			defer closeResp.Body.Close()
 			if closeResp.StatusCode != 200 {
 				respBody, _ := io.ReadAll(closeResp.Body)
-				return c.Reply(fmt.Sprintf("❌ %s", string(respBody)))
+				return c.replyText(fmt.Sprintf("❌ %s", string(respBody)))
 			}
-			return c.Reply(fmt.Sprintf("@ channel closed: %s ↔ %s", initiatorInfo.Name, endTarget))
+			return c.replyText(fmt.Sprintf("@ channel closed: %s ↔ %s", initiatorInfo.Name, endTarget))
 		}
-		tmuxStr, _, err := resolveGroupTarget(bs, c.Chat().ID, c.Message().ThreadID)
+		tmuxStr, _, err := resolveGroupTarget(bs, c.chatID, c.topicID)
 		if err != nil {
-			return c.Reply("❌ No session bound to this group.")
+			return c.replyText("❌ No session bound to this group.")
 		}
 		initiatorInfo := bs.SessionState.FindInfoByTarget(tmuxStr)
 		if initiatorInfo == nil || initiatorInfo.Name == "" {
-			return c.Reply("❌ Session has no name. Use /bot_name to set one first.")
+			return c.replyText("❌ Session has no name. Use /bot_name to set one first.")
 		}
 		go openAtChannel(bs, initiatorInfo.Name, targetName, 3, 0, msg)
-		return c.Reply(fmt.Sprintf("📨 Opening @ channel: %s → %s", initiatorInfo.Name, targetName))
+		return c.replyText(fmt.Sprintf("📨 Opening @ channel: %s → %s", initiatorInfo.Name, targetName))
 	})
 
-	RegisterMessageHandlers(bs)
+	RegisterMessageHandlers(bs, commands)
 	RegisterCallbackHandlers(bs)
 }
 
 // resolveSessionTarget resolves the target of a command like /resume: the notification replied to, else the
 // session bound to the group. msg is the reply text when it cannot be resolved.
-func resolveSessionTarget(bs *types.BotState, c tele.Context) (tmuxStr string, target injector.TmuxTarget, msg string) {
-	if c.Message().ReplyTo != nil && !isTopicRootReply(c.Message()) {
-		t, err := resolveReplyTargetFromReply(bs, c.Message().ReplyTo)
+func resolveSessionTarget(bs *types.BotState, c *incoming) (tmuxStr string, target injector.TmuxTarget, msg string) {
+	if c.reply != nil && !isTopicRootReply(c.msg) {
+		t, err := resolveReplyTargetFromReply(bs, c.reply)
 		if err != nil {
 			if err.Error() == "no target found" {
 				return "", injector.TmuxTarget{}, "❌ No tmux session info found in the original message."
@@ -1041,8 +917,8 @@ func resolveSessionTarget(bs *types.BotState, c tele.Context) (tmuxStr string, t
 		}
 		return injector.FormatTarget(t), t, ""
 	}
-	if c.Chat().Type == "group" || c.Chat().Type == "supergroup" {
-		ts, t, err := resolveGroupTarget(bs, c.Chat().ID, c.Message().ThreadID)
+	if c.chatID < 0 {
+		ts, t, err := resolveGroupTarget(bs, c.chatID, c.topicID)
 		if err != nil {
 			if err.Error() == "no targets bound" {
 				return "", injector.TmuxTarget{}, "💡 Please reply to a notification message to target a session."

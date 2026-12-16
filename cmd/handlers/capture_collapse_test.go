@@ -13,18 +13,17 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 // TestCaptureCollapse sends a pane capture of 30 lines whose last rows are blank expanded the way /p sends it, taps Collapse and
 // Expand, and then sends a capture the way the rewind does: it arrives collapsed (the last 12 lines, blank rows dropped, escaped).
 func TestCaptureCollapse(t *testing.T) {
 	setupTestConfig(t, config.AppConfig{})
-	chat := &tele.Chat{ID: -1001234567890, Type: tele.ChatSuperGroup}
-	allowChat(t, chat.ID)
+	chat := int64(-1001234567890)
+	allowChat(t, chat)
 	s := tgfake.New(t)
 	s.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": 9001}}
+		return tgfake.Sent(int(9001))
 	})
 	bot := s.Bot(t)
 	bs := &types.BotState{Bot: bot, Pages: stores.NewPageCacheStore(), MessageQueue: stores.NewSessionEventStore(), SessionState: stores.NewSessionStateStore(t.TempDir()), CommandStats: stores.NewCommandStatsStore(t.TempDir())}
@@ -60,12 +59,12 @@ func TestCaptureCollapse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendCaptureReply (/p path): %v", err)
 	}
-	if page, ok := bs.Pages.Get(chat.ID, sent.ID); !ok || page.ChatID != chat.ID {
+	if page, ok := bs.Pages.Get(chat, sent); !ok || page.ChatID != chat {
 		t.Fatalf("capture was not stored under its recipient: %+v", page)
 	}
-	press(bot, chat, sent.ID, 0, "ce", "c")
+	press(bs, chat, sent, 0, "ce", "c")
 	check("after Collapse", lastCall(t, s, "editMessageText"), isCollapsed, collapsed, "📖 Expand", "🗑 Delete")
-	press(bot, chat, sent.ID, 0, "ce", "e")
+	press(bs, chat, sent, 0, "ce", "e")
 	check("after Expand", lastCall(t, s, "editMessageText"), func(html string) bool {
 		return strings.HasPrefix(html, "📺 Pane Capture<br>line 01<br>") &&
 			strings.Contains(html, "tgcli-archive-id") && strings.Contains(html, "line 30")
@@ -85,15 +84,15 @@ func TestCapturePagesRespectConfiguredBudget(t *testing.T) {
 			server := tgfake.New(t)
 			const msgID, topic = 123, 44
 			server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-				return tgfake.Reply{Result: map[string]interface{}{"message_id": msgID}}
+				return tgfake.Sent(int(msgID))
 			})
 			bs := &types.BotState{Bot: server.Bot(t), Pages: stores.NewPageCacheStore(), MessageQueue: stores.NewSessionEventStore()}
 			RegisterCallbackHandlers(bs)
-			chat := &tele.Chat{ID: -1001234}
+			chat := int64(-1001234)
 			if _, err := SendCaptureReply(bs.Bot, chat, topic, bs.Pages, content, false); err != nil {
 				t.Fatal(err)
 			}
-			initial, _ := bs.Pages.Get(chat.ID, msgID)
+			initial, _ := bs.Pages.Get(chat, msgID)
 			if initial == nil || len(initial.Chunks) < 2 || initial.CurrentPage != len(initial.Chunks) ||
 				initial.Source.Raw != content || strings.Join(initial.Chunks, "") != content {
 				t.Fatal("capture was not split into ordered raw ranges starting at the last page")
@@ -113,21 +112,21 @@ func TestCapturePagesRespectConfiguredBudget(t *testing.T) {
 				t.Fatal("initial capture did not deliver the original tail to its topic")
 			}
 			for i, raw := range initial.Chunks {
-				press(bs.Bot, chat, msgID, topic, "p", fmt.Sprint(i+1))
+				press(bs, chat, msgID, topic, "p", fmt.Sprint(i+1))
 				edit := lastCall(t, server, "editMessageText")
 				if got, want := payload(edit), helpers.FinalizeRichHTML(CaptureHeader+markdown.EscapeHTML(raw)); got != want {
 					t.Fatalf("page %d body differs: got %q, want %q", i+1, got, want)
 				}
 			}
-			press(bs.Bot, chat, msgID, topic, "p", "1")
-			press(bs.Bot, chat, msgID, topic, "ce", "c")
-			collapsed, _ := bs.Pages.Get(chat.ID, msgID)
+			press(bs, chat, msgID, topic, "p", "1")
+			press(bs, chat, msgID, topic, "ce", "c")
+			collapsed, _ := bs.Pages.Get(chat, msgID)
 			if got := payload(lastCall(t, server, "editMessageText")); !strings.HasSuffix(got, tailHTML) ||
 				!collapsed.Collapsed || collapsed.CurrentPage != 1 {
 				t.Fatalf("collapsed preview lost the tail or selected page: %q", got)
 			}
-			press(bs.Bot, chat, msgID, topic, "ce", "e")
-			expanded, _ := bs.Pages.Get(chat.ID, msgID)
+			press(bs, chat, msgID, topic, "ce", "e")
+			expanded, _ := bs.Pages.Get(chat, msgID)
 			if got, want := payload(lastCall(t, server, "editMessageText")),
 				helpers.FinalizeRichHTML(CaptureHeader+markdown.EscapeHTML(initial.Chunks[0])); got != want ||
 				expanded.Collapsed || expanded.CurrentPage != 1 || !collapsed.Collapsed {
@@ -141,11 +140,11 @@ func TestCaptureInitialG2RepagesLastRange(t *testing.T) {
 	setupTestConfig(t, config.AppConfig{})
 	server := tgfake.New(t)
 	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: can't parse rich message"}
+		return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 	})
-	chat := &tele.Chat{ID: -1001234}
+	chat := int64(-1001234)
 	server.On("sendMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": 732, "chat": chat}}
+		return tgfake.Sent(int(732))
 	})
 	pages := stores.NewPageCacheStore()
 	content := "first\n" + strings.Repeat("甲<&>乙", 1000) + "\n原始末行"
@@ -153,7 +152,7 @@ func TestCaptureInitialG2RepagesLastRange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, _ := pages.Get(chat.ID, sent.ID)
+	entry, _ := pages.Get(chat, sent)
 	if entry == nil || entry.Rich || entry.RawMode || len(entry.Chunks) < 2 ||
 		entry.CurrentPage != len(entry.Chunks) || strings.Join(entry.Chunks, "") != content {
 		t.Fatal("initial G2 did not publish the legacy last page")
@@ -161,7 +160,7 @@ func TestCaptureInitialG2RepagesLastRange(t *testing.T) {
 	call := lastCall(t, server, "sendMessage")
 	text := callText(call)
 	if !strings.HasSuffix(text, "\n原始末行") || utf8.RuneCountInString(text) > 4096 ||
-		call.Params["parse_mode"] != "HTML" || fmt.Sprint(call.Params["message_thread_id"]) != "12" ||
+		call.Params["rich_message"] != nil || fmt.Sprint(call.Params["message_thread_id"]) != "12" ||
 		server.Count("sendMessage") != 1 || server.Count("sendRichMessage") != 1 {
 		t.Fatal("ordinary HTML fallback did not deliver the bounded tail and original topic")
 	}

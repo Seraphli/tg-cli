@@ -13,8 +13,9 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 // topicRootNotifyText is the first line of the bot notification the reply tests reply to; its 📟 line names the target.
@@ -22,21 +23,20 @@ const topicRootNotifyText = "🔔 Stop"
 
 // topicRootMsg is a message as Telegram delivers one typed in topic 12 of forumChat: ThreadID 12, the topic flag
 // set, and reply_to_message = the topic's creation message (id 12).
-func topicRootMsg(id int, text string) *tele.Message {
-	return &tele.Message{
-		ID: id, Chat: forumChat, Sender: &tele.User{ID: 1}, Text: text, ThreadID: 12, TopicMessage: true,
-		ReplyTo: &tele.Message{ID: 12, Chat: forumChat, ThreadID: 12, TopicMessage: true},
-	}
+func topicRootMsg(id int, text string) *tg.Message {
+	return tgfake.Text(forumChat.ID, id, 12, text)
+
 }
 
 // topicRootEnv is one named session "troot" bound to topic 12 of forumChat: a pane on a private tmux server,
-// the real handlers (Register) on a fake Bot API, and a log file that receives the INFO lines.
+// the real handlers (Register) on a fake Telegram RPC, and a log file that receives the INFO lines.
 type topicRootEnv struct {
-	s    *tgfake.Server
-	bot  *tele.Bot
-	bs   *types.BotState
-	pane string
-	log  string
+	s         *tgfake.Server
+	bot       *telegram.Client
+	bs        *types.BotState
+	pane      string
+	log       string
+	callbacks handlerTable
 }
 
 func newTopicRootEnv(t *testing.T) *topicRootEnv {
@@ -85,7 +85,10 @@ func newTopicRootEnv(t *testing.T) *topicRootEnv {
 
 	s := tgfake.New(t)
 	s.On("getChat", func(p map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Result: map[string]interface{}{"id": forumChat.ID, "type": "supergroup", "title": "Test Forum", "is_forum": true}}
+		if fmt.Sprint(p["chat_id"]) == fmt.Sprint(plainChat.ID) {
+			return tgfake.Channel(plainChat.ID, plainChat.Title, false)
+		}
+		return tgfake.Channel(forumChat.ID, forumChat.Title, true)
 	})
 	bot := s.Bot(t)
 	bs := &types.BotState{
@@ -108,18 +111,41 @@ func newTopicRootEnv(t *testing.T) *topicRootEnv {
 		t.Fatalf("SetName: %s", msg)
 	}
 	Register(bs)
-	return &topicRootEnv{s: s, bot: bot, bs: bs, pane: panes[0], log: logPath}
+	return &topicRootEnv{s: s, bot: bot, bs: bs, pane: panes[0], log: logPath, callbacks: RegisterCallbackHandlers(bs)}
+}
+
+// Replace the test shell before any user text reaches it. The recorder
+// preserves UTF-8 input verbatim and exposes a prompt for the pane scan.
+func recordTopicInput(t *testing.T, pane string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "input")
+	target := injector.TmuxTarget{PaneID: pane}
+	const recorder = `system("stty","-icanon","-echo")==0 or die;
+ open my $f, ">", $ARGV[0] or die;
+ $|=1;print "❯ ";
+ while(sysread(STDIN,my $c,1)){syswrite($f,$c);next if $c eq "\x15";print $c;print "❯ " if $c eq "\n"}`
+	if out, err := injector.TmuxCmd(target, "respawn-pane", "-k", "-t", pane, "perl", "-e", recorder, path).CombinedOutput(); err != nil {
+		t.Fatalf("start input recorder: %v: %s", err, out)
+	}
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	t.Fatal("input recorder did not start")
+	return ""
 }
 
 // deliver runs msg through the registered handlers. Like the real hook, a goroutine reports the
 // UserPromptSubmit event with injected, the prompt the handler is expected to inject, so the injection
 // is confirmed at once instead of after SafeInjectText's timeout.
-func (e *topicRootEnv) deliver(msg *tele.Message, injected string) {
+func (e *topicRootEnv) deliver(t *testing.T, msg *tg.Message, injected string) {
+	recordTopicInput(t, e.pane)
 	go func() {
 		time.Sleep(200 * time.Millisecond)
 		e.bs.InjectConfirm.NotifyUserPromptSubmit(e.pane, injected)
 	}()
-	e.bot.ProcessUpdate(tele.Update{Message: msg})
+	tgfake.Deliver(e.bot, msg)
 }
 
 // replies returns the text of every sendMessage the bot made.
@@ -157,7 +183,7 @@ func (e *topicRootEnv) paneText(t *testing.T) string {
 func TestTopicRoot_TextReachesBoundSession(t *testing.T) {
 	e := newTopicRootEnv(t)
 	const text = "topicroot-text-1"
-	e.deliver(topicRootMsg(17, text), text)
+	e.deliver(t, topicRootMsg(17, text), text)
 	for _, r := range e.replies() {
 		if strings.Contains(r, "No tmux session info") {
 			t.Errorf("reply %q sent for a message typed in the topic", r)
@@ -181,23 +207,18 @@ func TestTopicRoot_TextReachesBoundSession(t *testing.T) {
 func TestTopicRoot_RealReplyKeepsReplyPath(t *testing.T) {
 	cases := []struct {
 		name  string
-		build func(id int, text, notify string) *tele.Message
-	}{
-		{"reply to a notification inside the topic", func(id int, text, notify string) *tele.Message {
-			return &tele.Message{ID: id, Chat: forumChat, Sender: &tele.User{ID: 1}, Text: text, ThreadID: 12, TopicMessage: true,
-				ReplyTo: &tele.Message{ID: 40, Chat: forumChat, Text: notify, ThreadID: 12, TopicMessage: true}}
-		}},
-		{"reply thread in a supergroup without topics", func(id int, text, notify string) *tele.Message {
-			return &tele.Message{ID: id, Chat: plainChat, Sender: &tele.User{ID: 1}, Text: text, ThreadID: 40,
-				ReplyTo: &tele.Message{ID: 40, Chat: plainChat, Text: notify}}
-		}},
-	}
+		chat  int64
+		topic int
+	}{{"reply to a notification inside the topic", forumChat.ID, 12}, {"reply thread in a supergroup without topics", plainChat.ID, 0}}
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			e := newTopicRootEnv(t)
 			text := fmt.Sprintf("topicroot-reply-%d", i)
 			notify := topicRootNotifyText + "\n📟 " + e.pane
-			e.deliver(c.build(18, text, notify), "> "+topicRootNotifyText+"\n> 📟 "+e.pane+"\n\n"+text)
+			e.s.On("getMessages", func(map[string]any) tgfake.Reply { return tgfake.Messages(tgfake.Text(c.chat, 40, c.topic, notify)) })
+			msg := tgfake.Text(c.chat, 18, c.topic, text)
+			msg.ReplyTo = &tg.MessageReplyHeader{ForumTopic: c.topic != 0, ReplyToTopID: c.topic, ReplyToMsgID: 40}
+			e.deliver(t, msg, "> "+topicRootNotifyText+"\n> 📟 "+e.pane+"\n\n"+text)
 			if pane := e.paneText(t); !strings.Contains(pane, text) {
 				t.Errorf("pane does not contain %q:\n%s", text, pane)
 			}
@@ -231,7 +252,7 @@ func TestTopicRoot_Commands(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.text, func(t *testing.T) {
 			e := newTopicRootEnv(t)
-			e.bot.ProcessUpdate(tele.Update{Message: topicRootMsg(19, c.text)})
+			tgfake.Deliver(e.bot, topicRootMsg(19, c.text))
 			replies := e.replies()
 			if len(replies) != 1 || !strings.HasPrefix(replies[0], c.prefix) {
 				t.Errorf("replies = %q, want one starting with %q", replies, c.prefix)

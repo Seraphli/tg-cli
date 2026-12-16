@@ -55,6 +55,9 @@ func registerRouting(mux *http.ServeMux, bs *types.BotState) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if req.TopicID != 0 || !info.IsForum {
+			bs.Bot.TrackRoute(route.ChatID)
+		}
 		logger.Info(fmt.Sprintf("Route bound via API: name=%s → chat=%d topic=%d title=%q", req.Name, route.ChatID, route.TopicID, route.Title))
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "chat_id": route.ChatID, "topic_id": route.TopicID, "title": route.Title})

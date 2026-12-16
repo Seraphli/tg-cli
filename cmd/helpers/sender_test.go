@@ -1,13 +1,14 @@
 package helpers
 
 import (
-	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,8 +16,13 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/internal/archive"
+	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/bin"
+	gotd "github.com/gotd/td/telegram"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 // Fix 22: FinalizeRichHTML applies the exact send-time transforms (collapse header metadata into a
@@ -85,37 +91,6 @@ func TestFinalizeRichHTMLDoesNotCollapsePlainWarnings(t *testing.T) {
 	}
 }
 
-// Fix 21: network/transient errors must retry indefinitely; only Telegram 4xx business errors (other
-// than 429) fail fast. IsNonRetryable is the discriminator used by all four retry functions.
-func TestIsNonRetryable(t *testing.T) {
-	cases := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"nil", nil, false},
-		{"400 bad request", tele.NewError(400, "Bad Request"), true},
-		{"403 forbidden", tele.NewError(403, "Forbidden"), true},
-		{"404 not found", tele.NewError(404, "Not Found"), true},
-		{"409 conflict", tele.NewError(409, "Conflict"), true},
-		{"429 rate limit is retryable", tele.NewError(429, "Too Many Requests"), false},
-		{"500 internal is retryable", tele.NewError(500, "Internal Server Error"), false},
-		{"502 bad gateway is retryable", tele.NewError(502, "Bad Gateway"), false},
-		{"503 unavailable is retryable", tele.NewError(503, "Service Unavailable"), false},
-		{"wrapped 400 fmt error", fmt.Errorf("telegram: something bad (400)"), true},
-		{"wrapped 502 fmt error is retryable", fmt.Errorf("telegram: Bad Gateway (502)"), false},
-		{"transport error is retryable", fmt.Errorf("Post \"https://api.telegram.org\": dial tcp: connection refused"), false},
-		{"json parse of gateway body is retryable", fmt.Errorf("telegram: invalid character '<' looking for beginning of value"), false},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := IsNonRetryable(c.err); got != c.want {
-				t.Errorf("IsNonRetryable(%v) = %v, want %v", c.err, got, c.want)
-			}
-		})
-	}
-}
-
 // Fix 21: exponential backoff (1,2,4,8,16s) capped at 30s, no attempt limit (plateaus at 30s).
 func TestNetworkRetryBackoff(t *testing.T) {
 	cases := map[int]time.Duration{
@@ -133,64 +108,6 @@ func TestNetworkRetryBackoff(t *testing.T) {
 			t.Errorf("networkRetryBackoff(%d) = %v, want %v", attempt, got, want)
 		}
 	}
-}
-
-// Fix 21: a nil error from bot.Raw does NOT mean success — telebot swallows non-JSON gateway bodies.
-// responseOK must require an actual {"ok":true} body so 502 HTML pages trigger a retry, not a fake ok.
-func TestResponseOK(t *testing.T) {
-	cases := []struct {
-		name string
-		data string
-		want bool
-	}{
-		{"genuine success message", `{"ok":true,"result":{"message_id":5}}`, true},
-		{"genuine success true", `{"ok":true,"result":true}`, true},
-		{"api error", `{"ok":false,"error_code":400,"description":"Bad Request"}`, false},
-		{"html gateway 502 page", `<html><head><title>502 Bad Gateway</title></head></html>`, false},
-		{"empty body", ``, false},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := responseOK([]byte(c.data)); got != c.want {
-				t.Errorf("responseOK(%q) = %v, want %v", c.data, got, c.want)
-			}
-		})
-	}
-}
-
-func TestFreezeEditArgs(t *testing.T) {
-	markup := &tele.ReplyMarkup{}
-	t.Run("empty text returns markup-only", func(t *testing.T) {
-		what, opts := freezeEditArgs("", markup)
-		if _, ok := what.(*tele.ReplyMarkup); !ok {
-			t.Fatalf("expected *tele.ReplyMarkup, got %T", what)
-		}
-		if what != markup {
-			t.Fatal("expected the same markup pointer")
-		}
-		if opts != nil {
-			t.Fatalf("expected nil opts for markup-only, got %v", opts)
-		}
-	})
-	t.Run("non-empty text returns text with markup and HTML mode", func(t *testing.T) {
-		what, opts := freezeEditArgs("hello", markup)
-		s, ok := what.(string)
-		if !ok {
-			t.Fatalf("expected string, got %T", what)
-		}
-		if s != "hello" {
-			t.Fatalf("expected hello, got %q", s)
-		}
-		if len(opts) != 2 {
-			t.Fatalf("expected 2 opts, got %d", len(opts))
-		}
-		if opts[0] != markup {
-			t.Fatal("expected markup as first opt")
-		}
-		if opts[1] != tele.ModeHTML {
-			t.Fatalf("expected ModeHTML, got %v", opts[1])
-		}
-	})
 }
 
 func newTempArchive(t *testing.T) *archive.Archive {
@@ -271,154 +188,130 @@ func TestResolveReservation(t *testing.T) {
 	}
 }
 
-// floodLogMsg: send form omits msg_id; edit form includes it; both carry FloodError and attempt.
-func TestFloodLogMsg(t *testing.T) {
-	wait := 3 * time.Second
-	sendMsg := floodLogMsg("sendRichMessage", "123456", "", wait, 2)
-	if !strings.Contains(sendMsg, "FloodError") {
-		t.Errorf("send form missing FloodError: %q", sendMsg)
-	}
-	if !strings.Contains(sendMsg, "chat=") {
-		t.Errorf("send form missing chat=: %q", sendMsg)
-	}
-	if strings.Contains(sendMsg, "msg_id=") {
-		t.Errorf("send form must not contain msg_id=: %q", sendMsg)
-	}
-	if !strings.Contains(sendMsg, "attempt") {
-		t.Errorf("send form missing attempt: %q", sendMsg)
-	}
-	editMsg := floodLogMsg("edit", "123456", "789", wait, 1)
-	if !strings.Contains(editMsg, "FloodError") {
-		t.Errorf("edit form missing FloodError: %q", editMsg)
-	}
-	if !strings.Contains(editMsg, "chat=") {
-		t.Errorf("edit form missing chat=: %q", editMsg)
-	}
-	if !strings.Contains(editMsg, "msg_id=") {
-		t.Errorf("edit form missing msg_id=: %q", editMsg)
-	}
-	if !strings.Contains(editMsg, "attempt") {
-		t.Errorf("edit form missing attempt: %q", editMsg)
-	}
+type floodRPC struct {
+	first  time.Time
+	random int64
+	calls  int
+	secret string
+	rich   bool
 }
 
-func TestRetryTelegramFloodHTTP(t *testing.T) {
-	chat := &tele.Chat{ID: 999}
-	msg := &tele.Message{ID: 531, Chat: chat}
-	send := func(b *tele.Bot) (*tele.Message, error) {
-		return RetrySend(b, chat, "hello")
+func (r *floodRPC) Invoke(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+	r.calls++
+	var id int64
+	var rich tg.InputRichMessageClass
+	switch req := in.(type) {
+	case *tg.MessagesSendMessageRequest:
+		id = req.RandomID
+		rich = req.RichMessage
+	case *tg.MessagesEditMessageRequest:
+		rich = req.RichMessage
+	default:
+		return telegram.ErrRejected
 	}
-	sendRich := func(b *tele.Bot) (*tele.Message, error) {
-		return RetrySendRich(b, chat, "<b>hello</b>", RichSendOpts{})
+	if (rich != nil) != r.rich {
+		return telegram.ErrRejected
 	}
-	edit := func(b *tele.Bot) (*tele.Message, error) {
-		return RetryEdit(b, msg, "hello")
+	if r.calls == 1 {
+		r.first = time.Now()
+		r.random = id
+		return fmt.Errorf("%s %s: %w", r.secret, url.QueryEscape(r.secret), tgerr.New(420, "FLOOD_WAIT_6"))
 	}
-	editRich := func(b *tele.Bot) (*tele.Message, error) {
-		return RetryEditRich(b, msg, "<b>hello</b>", RichSendOpts{})
+	if id != r.random || time.Since(r.first) < 6*time.Second {
+		return telegram.ErrRejected
 	}
-	editRichNoRetry := func(b *tele.Bot) (*tele.Message, error) {
-		return RetryEditRich(b, msg, "<b>hello</b>", RichSendOpts{NoFloodRetry: true})
-	}
-	editFinalizedRich := func(b *tele.Bot) (*tele.Message, error) {
-		return RetryEditFinalizedRich(b, msg, "<b>hello</b>", RichSendOpts{})
-	}
-	for _, tc := range []struct {
-		name         string
-		method       string
-		floods       int
-		noFloodRetry bool
-		rich         bool
-		call         func(*tele.Bot) (*tele.Message, error)
-	}{
-		{"send", "sendMessage", 1, false, false, send},
-		{"send_rich", "sendRichMessage", 1, false, true, sendRich},
-		{"edit", "editMessageText", 1, false, false, edit},
-		{"edit_rich", "editMessageText", 1, false, true, editRich},
-		{"consecutive_floods", "sendRichMessage", 2, false, true, sendRich},
-		{"finalized_edit_floods", "editMessageText", 2, false, true, editFinalizedRich},
-		{"no_flood_retry", "editMessageText", 1, true, true, editRichNoRetry},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			type request struct {
-				path, method string
-				body         []byte
-				when         time.Time
-			}
-			wantCalls := tc.floods + 1
-			if tc.noFloodRetry {
-				wantCalls = tc.floods
-			}
-			var mu sync.Mutex
-			var calls []request
-			var successes int
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				when := time.Now()
-				body, err := io.ReadAll(r.Body)
-				mu.Lock()
-				defer mu.Unlock()
-				calls = append(calls, request{r.URL.Path, r.Method, body, when})
-				w.Header().Set("Content-Type", "application/json")
-				switch {
-				case err != nil || len(calls) > wantCalls:
-					w.WriteHeader(http.StatusForbidden)
-					fmt.Fprint(w, `{"ok":false,"error_code":403,"description":"Forbidden"}`)
-				case len(calls) <= tc.floods:
-					w.WriteHeader(http.StatusTooManyRequests)
-					fmt.Fprint(w, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 1","parameters":{"retry_after":1}}`)
-				default:
-					successes++
-					fmt.Fprint(w, okResponse(4242))
-				}
-			}))
-			defer srv.Close()
+	out.(*tg.UpdatesBox).Updates = &tg.UpdateShortSentMessage{ID: 531}
+	return nil
+}
 
-			sent, err := tc.call(makeFakeBot(t, srv))
-			wantSuccesses := 1
-			if tc.noFloodRetry {
-				wantSuccesses = 0
-				var flood tele.FloodError
-				if sent != nil || !errors.As(err, &flood) || flood.RetryAfter != 1 {
-					t.Fatalf("NoFloodRetry returned message=%v, err=%v", sent, err)
+func TestRetryTelegramFloodRPC(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "bot.log")
+	logger.Init(log, true)
+	defer logger.Init(os.DevNull, false)
+	const secret = "123456:test/sensitive+value"
+	failure := errors.New(secret + " " + url.QueryEscape(secret))
+	telegram.LogReconnect(gotd.ConnDeadEvent{Kind: gotd.ConnKindData, Err: failure})
+	telegram.LogReconnect(gotd.ConnDeadEvent{Kind: gotd.ConnKindPrimary, Err: context.Canceled})
+	telegram.LogReconnect(gotd.ConnDeadEvent{Kind: gotd.ConnKindPrimary, Err: failure})
+	const chat = -100
+	msg := telegram.MessageAt(chat, 531)
+	var wg sync.WaitGroup
+	for i := range 5 {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			rpc := &floodRPC{rich: i >= 2, secret: secret}
+			b := telegram.NewClient(ctx, t.TempDir(), 71, tg.NewUpdateDispatcher())
+			b.Client = tg.NewClient(b.Debug(secret).Handle(rpc))
+			if err := b.OpenPending(ctx); err != nil {
+				t.Error(err)
+				return
+			}
+			defer b.ClosePending()
+			backoff := NewFloodBackoffStore()
+			b.OnFlood = backoff.Set
+			var err error
+			switch i {
+			case 0:
+				_, err = RetrySend(b, chat, "hello")
+			case 1:
+				err = RetryEdit(b, msg, "hello")
+			case 2:
+				body := `<pre>base_url="https://example.invalid/v1" mode="local"</pre>`
+				_, err = RetrySendRich(b, chat, body, RichSendOpts{})
+			default:
+				err = RetryEditRich(b, msg, "<b>hello</b>", RichSendOpts{NoFloodRetry: i == 4})
+			}
+			if !backoff.InBackoff(chat, rpc.first.Add(5900*time.Millisecond)) {
+				t.Errorf("operation %d lost deadline", i)
+			}
+			if i == 4 {
+				if wait, ok := FloodWait(err); !ok || wait != 6*time.Second || rpc.calls != 1 || time.Since(rpc.first) >= 5*time.Second {
+					t.Error("NoFloodRetry did not return immediately")
 				}
-			} else if err != nil || sent == nil || sent.ID != 4242 {
-				t.Fatalf("retry returned message=%v, err=%v, want ID 4242", sent, err)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if len(calls) != wantCalls || successes != wantSuccesses {
-				t.Fatalf("HTTP calls=%d successes=%d, want %d and %d", len(calls), successes, wantCalls, wantSuccesses)
-			}
-			var payload map[string]json.RawMessage
-			if err := json.Unmarshal(calls[0].body, &payload); err != nil {
-				t.Fatal(err)
-			}
-			if strings.Trim(string(payload["chat_id"]), "\"") != "999" {
-				t.Errorf("chat_id = %s, want 999", payload["chat_id"])
-			}
-			if tc.method == "editMessageText" && strings.Trim(string(payload["message_id"]), "\"") != "531" {
-				t.Errorf("message_id = %s, want 531", payload["message_id"])
-			}
-			if tc.rich {
-				var rich struct{ HTML string }
-				if err := json.Unmarshal(payload["rich_message"], &rich); err != nil || rich.HTML != "<b>hello</b>" {
-					t.Errorf("rich_message = %s, want HTML <b>hello</b>", payload["rich_message"])
-				}
-			} else if string(payload["text"]) != `"hello"` {
-				t.Errorf("text = %s, want hello", payload["text"])
-			}
-			for i, call := range calls {
-				if call.path != "/bottest/"+tc.method || call.method != http.MethodPost {
-					t.Errorf("call %d = %s %s, want POST /bottest/%s", i+1, call.method, call.path, tc.method)
-				}
-				if !bytes.Equal(call.body, calls[0].body) {
-					t.Errorf("retry %d changed JSON: got %s, first %s", i+1, call.body, calls[0].body)
-				}
-				if i > 0 && call.when.Sub(calls[i-1].when) < time.Second {
-					t.Errorf("retry %d waited %s, want at least 1s", i+1, call.when.Sub(calls[i-1].when))
-				}
+			} else if err != nil || rpc.calls != 2 {
+				t.Errorf("operation %d calls=%d err=%v", i, rpc.calls, err)
 			}
 		})
+	}
+	wg.Wait()
+	data, err := os.ReadFile(log)
+	if err != nil || strings.Count(string(data), "Telegram primary reconnect:") != 1 || !strings.Contains(string(data), "category=flood") || strings.Contains(string(data), secret) || strings.Contains(string(data), url.QueryEscape(secret)) {
+		t.Fatal("missing or unsafe flood or reconnect logs")
+	}
+
+	var accepted int
+	for _, line := range strings.Split(string(data), "\n") {
+		_, raw, ok := strings.Cut(line, "TG API: ")
+		if !ok {
+			continue
+		}
+		var event struct {
+			Method  string
+			OK      bool
+			Request struct {
+				ChatID int64                 `json:"chat_id"`
+				Rich   struct{ HTML string } `json:"rich_message"`
+			}
+			Result struct {
+				ID int `json:"message_id"`
+			}
+		}
+		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+			t.Fatalf("invalid RPC receipt: %v", err)
+		}
+		if strings.Contains(raw, "example.invalid") {
+			t.Fatal("URL leaked into RPC receipt")
+		}
+		if event.Method == "sendRichMessage" && event.OK {
+			accepted++
+			if event.Request.ChatID != chat || event.Result.ID != 531 || !strings.Contains(event.Request.Rich.HTML, `base_url="[redacted]" mode="local"`) {
+				t.Fatal("quoted URL redaction damaged rich receipt")
+			}
+		}
+	}
+	if accepted != 1 {
+		t.Fatalf("expected one successful rich receipt, got %d", accepted)
 	}
 }
 
@@ -453,5 +346,197 @@ func TestEditArchiveIDSkip(t *testing.T) {
 	Archive = a
 	if got := editArchiveID("999", 55, true); got != 1 {
 		t.Errorf("valid editArchiveID = %d, want 1 — a skip leaked a row", got)
+	}
+}
+
+type lateReceiptRPC struct {
+	mu     sync.Mutex
+	writes []int64
+	second chan struct{}
+}
+
+func (r *lateReceiptRPC) Invoke(ctx context.Context, in bin.Encoder, out bin.Decoder) error {
+	req, ok := in.(*tg.MessagesSendMessageRequest)
+	if !ok {
+		return fmt.Errorf("unexpected %T", in)
+	}
+	reply, ok := req.ReplyTo.(*tg.InputReplyToMessage)
+	if !ok || reply.ReplyToMsgID != 12 {
+		return errors.New("wrong topic")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.writes = append(r.writes, req.RandomID)
+	switch len(r.writes) {
+	case 1:
+		return io.ErrUnexpectedEOF
+	case 2:
+		return tgerr.New(400, "RANDOM_ID_DUPLICATE")
+	case 3:
+		close(r.second)
+		out.(*tg.UpdatesBox).Updates = &tg.UpdateShortSentMessage{ID: 93}
+		return nil
+	default:
+		return errors.New("unexpected replay")
+	}
+}
+
+func TestLateMessageIDDoesNotBlockTopic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "messages.db")
+	a, err := archive.New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := Archive
+	Archive = a
+	defer func() { Archive = previous; a.Close() }()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rpc := &lateReceiptRPC{second: make(chan struct{})}
+	ctx := t.Context()
+	open := func() *telegram.Client {
+		b := telegram.NewClient(ctx, dir, 71, tg.NewUpdateDispatcher())
+		b.Client = tg.NewClient(rpc)
+		if err := b.OpenPending(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	recoverRows := func(b *telegram.Client) func() {
+		run, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b.RunRecovery(run, func(_ context.Context, p telegram.PendingSend) error { return CompletePrepared(b, p) })
+		}()
+		return func() { cancel(); <-done }
+	}
+	await := func(ok func() bool, reason string) {
+		t.Helper()
+		deadline := time.After(4 * time.Second)
+		for !ok() {
+			select {
+			case <-deadline:
+				t.Fatal(reason)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	first := open()
+	other := telegram.NewClient(ctx, dir, 71, tg.NewUpdateDispatcher())
+	if err := other.OpenPending(ctx); err == nil {
+		other.ClosePending()
+		t.Fatal("two processes can own pending rows")
+	}
+	opts := RichSendOpts{TopicID: 12}
+	result := make(chan error, 1)
+	go func() {
+		id, err := RetrySendRich(first, -45, "Task Completed", opts)
+		if id != 0 {
+			err = fmt.Errorf("unconfirmed id %d", id)
+		}
+		result <- err
+	}()
+	var pending *telegram.PendingError
+	select {
+	case err := <-result:
+		if !errors.As(err, &pending) {
+			t.Fatalf("expected pending delivery, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first send blocked the topic waiting for a mapping")
+	}
+	key := pending.RandomID
+	stop := recoverRows(first)
+	await(func() bool {
+		p, err := first.Pending(ctx, key)
+		return err == nil && p.MsgID == 0 && p.NextAttempt == nil
+	}, "duplicate was not parked")
+	stop()
+	original, err := first.Pending(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.ClosePending()
+
+	second := open()
+	stop = recoverRows(second)
+	go func() {
+		id, err := RetrySendRich(second, -45, "Update", opts)
+		if err == nil && id != 93 {
+			err = fmt.Errorf("unexpected second id %d", id)
+		}
+		result <- err
+	}()
+	select {
+	case <-rpc.second:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second request did not reach Telegram before first mapping")
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second send blocked on first mapping")
+	}
+	stop()
+	checkArchive := func(id int64, msg, count int) {
+		t.Helper()
+		var got, n int
+		err := db.QueryRow(`SELECT tg_msg_id,(SELECT count(*) FROM operations WHERE msg_id=messages.id AND op='send') FROM messages WHERE id=? AND chat_id=-45`, id).Scan(&got, &n)
+		if err != nil || got != msg || n != count {
+			t.Fatalf("archive %d: got (%d,%d), want (%d,%d), err=%v", id, got, n, msg, count, err)
+		}
+	}
+	var nextID int64
+	if err := db.QueryRow("SELECT id FROM messages WHERE tg_msg_id=93 AND chat_id=-45").Scan(&nextID); err != nil {
+		t.Fatal(err)
+	}
+	checkArchive(original.ArchiveID, 0, 0)
+	checkArchive(nextID, 93, 1)
+	if err := second.Confirm(ctx, key+1, 99); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := second.Pending(ctx, key); err != nil || p.MsgID != 0 || p.NextAttempt != nil {
+		t.Fatal("unrelated update woke parked send")
+	}
+	for range 2 {
+		if err := second.Confirm(ctx, key, 90); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := second.Confirm(ctx, key, 93); err == nil {
+		t.Fatal("conflicting mapping accepted")
+	}
+	// Simulate an exit after the archive commit but before pending cleanup.
+	p, err := second.Pending(ctx, key)
+	if err != nil || p.MsgID != 90 {
+		t.Fatal("lost durable receipt")
+	}
+	if err := CompletePrepared(second, p); err != nil {
+		t.Fatal(err)
+	}
+	second.ClosePending()
+
+	third := open()
+	defer third.ClosePending()
+	stop = recoverRows(third)
+	defer stop()
+	await(func() bool { _, err := third.Pending(ctx, key); return errors.Is(err, sql.ErrNoRows) }, "confirmed send was not retired")
+	if err := third.Confirm(ctx, key, 90); err != nil {
+		t.Fatal(err)
+	}
+	checkArchive(original.ArchiveID, 90, 1)
+	checkArchive(nextID, 93, 1)
+	rpc.mu.Lock()
+	defer rpc.mu.Unlock()
+	if len(rpc.writes) != 3 || rpc.writes[0] != key || rpc.writes[1] != key || rpc.writes[2] == key {
+		t.Fatalf("unexpected logical sends %v", rpc.writes)
 	}
 }

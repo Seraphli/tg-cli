@@ -9,7 +9,6 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	tele "gopkg.in/telebot.v3"
 )
 
 func registerAt(mux *http.ServeMux, bs *types.BotState) {
@@ -39,13 +38,10 @@ func registerAt(mux *http.ServeMux, bs *types.BotState) {
 		targetInfo := bs.SessionState.FindByName(req.Target)
 		if targetInfo == nil {
 			// Send error TG notification to initiator's chat
-			chat, _, topicID := helpers.ResolveChat(bs.SessionState, initiatorInfo.TmuxTarget)
-			if chat != nil {
-				var sendOpts []interface{}
-				if topicID > 0 {
-					sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
-				}
-				helpers.RetrySend(bot, chat, fmt.Sprintf("❌ @ open failed: target session %q not found", req.Target), sendOpts...)
+			chat, topicID := helpers.ResolveChat(bs.SessionState, initiatorInfo.TmuxTarget)
+			if chat != 0 {
+				sendOpts := helpers.SendOpts{TopicID: topicID}
+				helpers.RetrySend(bot, chat, fmt.Sprintf("❌ @ open failed: target session %q not found", req.Target), sendOpts)
 			}
 			http.Error(w, "target session not found", http.StatusNotFound)
 			return
@@ -60,8 +56,8 @@ func registerAt(mux *http.ServeMux, bs *types.BotState) {
 
 		p := buildSafeInjectParams(bs)
 
-		targetChat, _, targetTopicID := helpers.ResolveChat(bs.SessionState, targetInfo.TmuxTarget)
-		initiatorChat, _, initiatorTopicID := helpers.ResolveChat(bs.SessionState, initiatorInfo.TmuxTarget)
+		targetChat, targetTopicID := helpers.ResolveChat(bs.SessionState, targetInfo.TmuxTarget)
+		initiatorChat, initiatorTopicID := helpers.ResolveChat(bs.SessionState, initiatorInfo.TmuxTarget)
 
 		if isNew {
 			// Read context from initiator's transcript
@@ -106,22 +102,16 @@ func registerAt(mux *http.ServeMux, bs *types.BotState) {
 			}
 
 			// TG to initiator
-			if initiatorChat != nil {
-				var sendOpts []interface{}
-				if initiatorTopicID > 0 {
-					sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: initiatorTopicID})
-				}
-				helpers.RetrySend(bot, initiatorChat, initiatorMsg, sendOpts...)
+			if initiatorChat != 0 {
+				sendOpts := helpers.SendOpts{TopicID: initiatorTopicID}
+				helpers.RetrySend(bot, initiatorChat, initiatorMsg, sendOpts)
 			}
 
 			// TG to target (paginated)
-			if targetChat != nil {
-				var sendOpts []interface{}
-				if targetTopicID > 0 {
-					sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: targetTopicID})
-				}
+			if targetChat != 0 {
+				sendOpts := helpers.SendOpts{TopicID: targetTopicID}
 				targetHeader := helpers.BuildAtHeader(req.Initiator, req.Target) + "\n---\n" + targetInstructions + "\n---\n"
-				helpers.SendPagedForward(bot, targetChat, targetHeader, targetBody, bs.Pages, "", sendOpts...)
+				helpers.SendPagedForward(bot, targetChat, targetHeader, targetBody, bs.Pages, "", sendOpts)
 			}
 
 			// Auto-forward open message to other existing channels
@@ -143,13 +133,10 @@ func registerAt(mux *http.ServeMux, bs *types.BotState) {
 				if err := helpers.SafeInjectText(p, otherInfo.TmuxTarget, fwdMsg); err != nil {
 					logger.Info(fmt.Sprintf("@ open auto-forward inject error: %v", err))
 				}
-				otherChat, _, otherTopicID := helpers.ResolveChat(bs.SessionState, otherInfo.TmuxTarget)
-				if otherChat != nil {
-					var fwdOpts []interface{}
-					if otherTopicID > 0 {
-						fwdOpts = append(fwdOpts, &tele.SendOptions{ThreadID: otherTopicID})
-					}
-					helpers.RetrySend(bot, otherChat, fwdMsg, fwdOpts...)
+				otherChat, otherTopicID := helpers.ResolveChat(bs.SessionState, otherInfo.TmuxTarget)
+				if otherChat != 0 {
+					fwdOpts := helpers.SendOpts{TopicID: otherTopicID}
+					helpers.RetrySend(bot, otherChat, fwdMsg, fwdOpts)
 				}
 			}
 		} else if req.Message != "" {
@@ -159,12 +146,9 @@ func registerAt(mux *http.ServeMux, bs *types.BotState) {
 			// Build initiator message and TG to initiator (no-instructions variant: header + content)
 			initiatorContent := fmt.Sprintf("[%s → %s]: %s", req.Initiator, req.Target, req.Message)
 			initiatorMsg := helpers.BuildAtMsg(req.Initiator, req.Target, "", initiatorContent)
-			if initiatorChat != nil {
-				var sendOpts []interface{}
-				if initiatorTopicID > 0 {
-					sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: initiatorTopicID})
-				}
-				helpers.RetrySend(bot, initiatorChat, initiatorMsg, sendOpts...)
+			if initiatorChat != 0 {
+				sendOpts := helpers.SendOpts{TopicID: initiatorTopicID}
+				helpers.RetrySend(bot, initiatorChat, initiatorMsg, sendOpts)
 			}
 
 			// Build target instructions and message
@@ -180,12 +164,9 @@ func registerAt(mux *http.ServeMux, bs *types.BotState) {
 			if err := helpers.SafeInjectText(p, targetInfo.TmuxTarget, targetMsg); err != nil {
 				logger.Info(fmt.Sprintf("@ open inject target error: %v", err))
 			}
-			if targetChat != nil {
-				var sendOpts []interface{}
-				if targetTopicID > 0 {
-					sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: targetTopicID})
-				}
-				helpers.RetrySend(bot, targetChat, targetMsg, sendOpts...)
+			if targetChat != 0 {
+				sendOpts := helpers.SendOpts{TopicID: targetTopicID}
+				helpers.RetrySend(bot, targetChat, targetMsg, sendOpts)
 			}
 		}
 
@@ -240,13 +221,10 @@ func registerAt(mux *http.ServeMux, bs *types.BotState) {
 			if info == nil {
 				continue
 			}
-			chat, _, topicID := helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
-			if chat != nil {
-				var sendOpts []interface{}
-				if topicID > 0 {
-					sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
-				}
-				helpers.RetrySend(bot, chat, notifyMsg, sendOpts...)
+			chat, topicID := helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
+			if chat != 0 {
+				sendOpts := helpers.SendOpts{TopicID: topicID}
+				helpers.RetrySend(bot, chat, notifyMsg, sendOpts)
 			}
 			// Only the closed side (req.Target) gets pane inject
 			if name == req.Target {
@@ -306,14 +284,11 @@ func registerAt(mux *http.ServeMux, bs *types.BotState) {
 		}
 
 		// TG to receiver using SendPagedForward
-		chat, _, topicID := helpers.ResolveChat(bs.SessionState, toInfo.TmuxTarget)
-		if chat != nil {
-			var sendOpts []interface{}
-			if topicID > 0 {
-				sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
-			}
+		chat, topicID := helpers.ResolveChat(bs.SessionState, toInfo.TmuxTarget)
+		if chat != 0 {
+			sendOpts := helpers.SendOpts{TopicID: topicID}
 			targetHeader := helpers.BuildAtHeader(req.From, req.To) + "\n---\n" + instructions + "\n---\n"
-			helpers.SendPagedForward(bot, chat, targetHeader, replyBody, bs.Pages, "", sendOpts...)
+			helpers.SendPagedForward(bot, chat, targetHeader, replyBody, bs.Pages, "", sendOpts)
 		}
 
 		logger.Info(fmt.Sprintf("@ reply: from=%s to=%s text=%s", req.From, req.To, req.Text))

@@ -3,12 +3,14 @@ package helpers
 import (
 	"errors"
 	"fmt"
+	"html"
 	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/Seraphli/tg-cli/internal/markdown"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 const (
@@ -20,7 +22,7 @@ var (
 	// ErrRichPageLimit indicates that a rich HTML request exceeds a size limit.
 	ErrRichPageLimit = errors.New("rich page limit exceeded")
 	// ErrLegacyPageLimit indicates that an ordinary HTML request exceeds its rune limit.
-	ErrLegacyPageLimit = errors.New("legacy page limit exceeded")
+	ErrLegacyPageLimit = telegram.ErrLegacyPageLimit
 )
 
 // EffectiveRichRunes applies the default and Telegram's hard ceiling to a configured page budget.
@@ -122,6 +124,12 @@ func BuildSourcePagesFrom(source string, offset int, mode PageSourceMode, format
 	if cuts == nil {
 		cuts = sourcePageCuts(source, mode)
 	}
+	if mode == PageHTML && format == PageRich {
+		cuts = richDetailCuts(source, cuts, start)
+		if cuts[len(cuts)-1].offset != len(source) {
+			return nil, ErrRichPageLimit
+		}
+	}
 	upper := utf8.RuneCountInString(source[offset:]) + 1
 	ends := make([]int, 0, 2)
 	for index := start; index < len(cuts)-1; {
@@ -191,11 +199,16 @@ type sourceCut struct {
 	priority cutPriority
 	tags     *sourceTag
 	fence    *sourceFence
+	bodyEnd  int
 }
 
 type sourceTag struct {
 	name, opening string
 	parent        *sourceTag
+	start         int
+	summary       string
+	summaryEnd    int
+	lastBody      int
 }
 
 type sourceFence struct {
@@ -206,7 +219,16 @@ type sourceFence struct {
 // Probe nearby cuts first so a long source does not have to be rendered in
 // full for each page. Every chosen cut has passed the actual wrapping check.
 func fittingSourceEnd(cuts []sourceCut, start int, check func(int) error) (int, error) {
-	best := start + 1
+	// A continuation may start before blank lines inside a details block.
+	// Skip those prefixes before probing sizes, including during backtracking.
+	first := start + 1
+	for first < len(cuts) && cuts[first].bodyEnd != 0 && cuts[first].bodyEnd <= cuts[start].offset {
+		first++
+	}
+	if first == len(cuts) {
+		return 0, ErrRichPageLimit
+	}
+	best := first
 	if err := check(best); err != nil {
 		return 0, err
 	}
@@ -224,7 +246,7 @@ func fittingSourceEnd(cuts []sourceCut, start int, check func(int) error) (int, 
 		return best, nil
 	}
 	line := 0
-	for end := best; end > start; end-- {
+	for end := best; end >= first; end-- {
 		if cuts[end].priority == paragraphCut && check(end) == nil {
 			return end, nil
 		}
@@ -236,6 +258,47 @@ func fittingSourceEnd(cuts []sourceCut, start int, check func(int) error) (int, 
 		return line, nil
 	}
 	return best, nil
+}
+
+// Exclude cuts that leave either half of a details block without body text.
+// Only compact the rich pagination candidates, never the coordinate lookup
+// used by RenderSourceRange. The size search then sees no holes at summaries.
+func richDetailCuts(source string, cuts []sourceCut, start int) []sourceCut {
+	if !slices.ContainsFunc(cuts, func(c sourceCut) bool { return c.tags != nil && c.tags.name == "details" }) {
+		return cuts
+	}
+	var bodyEnd int
+	for i := 1; i < len(cuts); i++ {
+		cut := &cuts[i]
+		atom := source[cuts[i-1].offset:cut.offset]
+		text := atom[0] != '<' && strings.TrimSpace(html.UnescapeString(atom)) != ""
+		for tag := cut.tags; tag != nil; tag = tag.parent {
+			if tag.name == "summary" {
+				text = false
+			}
+			if tag.name == "details" && text {
+				tag.lastBody = cut.offset
+			}
+		}
+		if text {
+			bodyEnd = cut.offset
+		}
+		cut.bodyEnd = bodyEnd
+	}
+	out := cuts[:start+1]
+	for _, cut := range cuts[start+1:] {
+		valid := cut.bodyEnd != 0
+		for tag := cut.tags; tag != nil; tag = tag.parent {
+			if tag.name == "details" && (cut.bodyEnd <= tag.start || cut.offset >= tag.lastBody) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			out = append(out, cut)
+		}
+	}
+	return out
 }
 
 func sourcePageCuts(source string, mode PageSourceMode) []sourceCut {
@@ -276,9 +339,13 @@ func sourcePageCuts(source string, mode PageSourceMode) []sourceCut {
 					lineBreak = tag.name == "br"
 					if mode == PageHTML {
 						if tag.closing {
+							if tag.name == "summary" && tags != nil && tags.name == "summary" && tags.parent != nil && tags.parent.name == "details" {
+								tags.parent.summary = source[tags.start:end]
+								tags.parent.summaryEnd = end
+							}
 							tags = closeSourceTag(tags, tag.name)
 						} else if !tag.void && trackedSourceTag(tag.name) {
-							tags = &sourceTag{tag.name, source[i:end], tags}
+							tags = &sourceTag{name: tag.name, opening: source[i:end], parent: tags, start: i}
 						}
 						if tag.closing && isRichBlock(tag.name) || tag.name == "hr" {
 							priority = paragraphCut
@@ -293,7 +360,7 @@ func sourcePageCuts(source string, mode PageSourceMode) []sourceCut {
 				priority = paragraphCut
 			}
 		}
-		cuts = append(cuts, sourceCut{end, priority, tags, fence})
+		cuts = append(cuts, sourceCut{offset: end, priority: priority, tags: tags, fence: fence})
 		previousLineBreak = lineBreak
 		i = end
 	}
@@ -385,7 +452,7 @@ func renderSourceSlice(source string, start, end sourceCut, mode PageSourceMode,
 			return raw
 		}
 		var out strings.Builder
-		writeOpeningTags(&out, start.tags)
+		writeOpeningTags(&out, start.tags, start.offset, format)
 		out.WriteString(raw)
 		for tag := end.tags; tag != nil; tag = tag.parent {
 			fmt.Fprintf(&out, "</%s>", tag.name)
@@ -398,10 +465,13 @@ func renderSourceSlice(source string, start, end sourceCut, mode PageSourceMode,
 	}
 }
 
-func writeOpeningTags(out *strings.Builder, tag *sourceTag) {
+func writeOpeningTags(out *strings.Builder, tag *sourceTag, offset int, format PageFormat) {
 	if tag != nil {
-		writeOpeningTags(out, tag.parent)
+		writeOpeningTags(out, tag.parent, offset, format)
 		out.WriteString(tag.opening)
+		if format == PageRich && tag.summary != "" && offset >= tag.summaryEnd {
+			out.WriteString(tag.summary)
+		}
 	}
 }
 

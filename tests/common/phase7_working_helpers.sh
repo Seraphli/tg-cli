@@ -40,7 +40,7 @@ trap 'exit 143' TERM
 callback_receipt() {
   printf '[2026-12-06 00:00:00] [PID=123] [DEBUG] TG API: %s\n' \
     "$(jq -nc --arg id "$1" --arg text "$2" \
-      '{method:"answerCallbackQuery",http:400,ok:false,request:{callback_query_id:$id,text:$text}}')" \
+      '{method:"answerCallbackQuery",error:"QUERY_ID_INVALID",ok:false,request:{callback_query_id:$id,text:$text}}')" \
     >> "$LOG_FILE"
 }
 callback_receipt 102 'before window'

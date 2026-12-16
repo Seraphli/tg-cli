@@ -15,8 +15,8 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/injector"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 func newAGYReceiptInput(t *testing.T, screen string, state helpers.AGYInputState) (*topicRootEnv, string) {
@@ -87,10 +87,10 @@ func TestAGYManualInputReceipt(t *testing.T) {
 						t.Error("receipt HTTP call blocked the session dispatcher")
 					}
 				}
-				return tgfake.Reply{Result: true}
+				return tgfake.Updated()
 			})
 			msg := topicRootMsg(91, tc.text)
-			if err := processUserInput(e.bs, e.bot.NewContext(tele.Update{Message: msg}), e.bot, tc.text, false, ""); err != nil {
+			if err := processUserInput(e.bs, messageContext(e.bot, msg), e.bot, tc.text, false, ""); err != nil {
 				t.Fatal(err)
 			}
 			clears := 0
@@ -102,7 +102,7 @@ func TestAGYManualInputReceipt(t *testing.T) {
 				t.Logf("reaction HTTP request: %s", body)
 				if reactions, ok := call.Params["reaction"].([]interface{}); ok && len(reactions) == 0 {
 					clears++
-					if call.Params["chat_id"] != float64(forumChat.ID) || call.Params["message_id"] != float64(msg.ID) {
+					if call.Params["chat_id"] != int64(forumChat.ID) || call.Params["message_id"] != int(msg.ID) {
 						t.Errorf("manual input cleared another message: %s", body)
 					}
 				}
@@ -147,7 +147,7 @@ func TestAGYQueuedTextReceiptSurvivesTrackerDrain(t *testing.T) {
 			previous := stores.ReactionEntry{ChatID: forumChat.ID, MsgID: 90}
 			e.bs.ReactionTracker.RecordPending(e.bot, e.pane, previous.ChatID, previous.MsgID)
 			msg := topicRootMsg(91, text)
-			if err := processUserInput(e.bs, e.bot.NewContext(tele.Update{Message: msg}), e.bot, text, false, ""); err != nil {
+			if err := processUserInput(e.bs, messageContext(e.bot, msg), e.bot, text, false, ""); err != nil {
 				t.Fatal(err)
 			}
 			oldTurn := e.bs.ReactionTracker.TakeReactions(e.pane)
@@ -156,7 +156,7 @@ func TestAGYQueuedTextReceiptSurvivesTrackerDrain(t *testing.T) {
 			}
 			e.bs.ReactionTracker.ApplyClear(e.bot, oldTurn)
 			for _, call := range e.s.Calls() {
-				if call.Method == "setMessageReaction" && call.Params["message_id"] == float64(msg.ID) {
+				if call.Method == "setMessageReaction" && call.Params["message_id"] == int(msg.ID) {
 					body, _ := json.Marshal(call.Params)
 					t.Logf("queued message reaction HTTP request: %s", body)
 					if reaction, ok := call.Params["reaction"].([]interface{}); !ok || len(reaction) == 0 {
@@ -165,7 +165,7 @@ func TestAGYQueuedTextReceiptSurvivesTrackerDrain(t *testing.T) {
 				}
 			}
 			items := e.bs.InjectQueue.Flush(e.pane)
-			wantReceipt := &stores.ReactionEntry{ChatID: msg.Chat.ID, MsgID: msg.ID}
+			wantReceipt := &stores.ReactionEntry{ChatID: telegram.ChatID(msg.PeerID), MsgID: msg.ID}
 			if len(items) != 1 || items[0].Text != text || !reflect.DeepEqual(items[0].Receipt, wantReceipt) {
 				t.Errorf("queued text lost its original receipt: %+v", items)
 			}

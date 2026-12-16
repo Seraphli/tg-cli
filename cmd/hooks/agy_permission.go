@@ -16,7 +16,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 type agyPermissionAPI interface {
@@ -74,8 +74,8 @@ func logAGYPermissionError(p helpers.HookPayload, err error) {
 	logger.Warn(fmt.Sprintf("Antigravity approval API: session=%s tool_use_id=%s err=%v", p.SessionID, p.ToolUseID, err))
 }
 
-func watchAGYPermission(bs *types.BotState, p *helpers.HookPayload, chat *tele.Chat, topic int) {
-	if chat == nil || p.ToolUseID == "" {
+func watchAGYPermission(bs *types.BotState, p *helpers.HookPayload, chat int64, topic int) {
+	if chat == 0 || p.ToolUseID == "" {
 		return
 	}
 	target, err := injector.ParseTarget(p.TmuxTarget)
@@ -87,13 +87,13 @@ func watchAGYPermission(bs *types.BotState, p *helpers.HookPayload, chat *tele.C
 
 // PreToolUse precedes native policy evaluation. Observe until that exact step
 // finishes or requests permission; do not turn a hook into an approval itself.
-func observeAGYPermission(bs *types.BotState, p helpers.HookPayload, chat *tele.Chat, topic int, target injector.TmuxTarget) {
+func observeAGYPermission(bs *types.BotState, p helpers.HookPayload, chat int64, topic int, target injector.TmuxTarget) {
 	client, pid, err := openAGYPermissionAPI(target)
 	if err != nil {
 		logAGYPermissionError(p, err)
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(bs.Bot.Context)
 	updates := make(chan helpers.AGYNativeStep)
 	go func() {
 		defer close(updates)
@@ -145,6 +145,9 @@ func observeAGYPermission(bs *types.BotState, p helpers.HookPayload, chat *tele.
 				}
 			}
 		case step, ok := <-updates:
+			if ctx.Err() != nil {
+				return
+			}
 			if !ok {
 				if id != "" {
 					_ = resolveAGYPermission(bs, id, target, nil, pid, "")
@@ -181,7 +184,7 @@ func observeAGYPermission(bs *types.BotState, p helpers.HookPayload, chat *tele.
 	}
 }
 
-func registerAGYPermission(bs *types.BotState, p helpers.HookPayload, pid string, step helpers.AGYNativeStep, chat *tele.Chat, topic int, target injector.TmuxTarget) (string, error) {
+func registerAGYPermission(bs *types.BotState, p helpers.HookPayload, pid string, step helpers.AGYNativeStep, chat int64, topic int, target injector.TmuxTarget) (string, error) {
 	var id string
 	err := injector.WithInjectLock(target, func() error {
 		if !agyPermissionSessionMatches(bs, p.SessionID, p.TmuxTarget) {
@@ -202,7 +205,7 @@ func registerAGYPermission(bs *types.BotState, p helpers.HookPayload, pid string
 		bs.PendingWait.Register(&stores.PendingWaitEntry{
 			UUID: id, Backend: "agy", SessionID: p.SessionID, TmuxTarget: p.TmuxTarget, ToolName: p.ToolName,
 			ToolUseID: p.ToolUseID, ToolInputCanonical: helpers.CanonicalToolInput(p.ToolInput),
-			Payload: payload, ChatID: chat.ID, TopicID: topic,
+			Payload: payload, ChatID: chat, TopicID: topic,
 		})
 		return nil
 	})
@@ -217,15 +220,16 @@ func registerAGYPermission(bs *types.BotState, p helpers.HookPayload, pid string
 		data := agyPermissionCardData(bs, p, *step.Permission)
 		result := sendPermissionCard(bs, p.SessionID, id, chat, topic, data, "")
 		if result.MainErr != nil {
+			var pending *telegram.PendingError
+			if errors.As(result.MainErr, &pending) {
+				return nil
+			}
 			bs.PendingWait.Remove(id)
 			bs.PendingMsgStore.Delete(id)
 			logAGYPermissionError(p, fmt.Errorf("send approval card: %w", result.MainErr))
 			return nil
 		}
-		bs.PendingWait.BackfillMsgID(id, result.MsgID, result.ChatID, result.TopicID, result.MsgText)
-		if edit := bs.PendingMsgStore.SetAndTakeEdit(id, result.MsgID, result.ChatID, result.MsgText, result.TopicID); edit != nil {
-			go edit()
-		}
+		publishCard(bs, id, result, nil)
 		logger.Info(fmt.Sprintf("Antigravity approval sent: chat=%d topic=%d msg_id=%d tool_use_id=%s", result.ChatID, result.TopicID, result.MsgID, p.ToolUseID))
 		return nil
 	})

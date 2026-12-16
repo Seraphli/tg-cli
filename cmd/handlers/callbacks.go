@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -21,7 +22,9 @@ import (
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/pairing"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/constant"
+	"github.com/gotd/td/tg"
 )
 
 // BuildMergeNotifyText builds the merge notification text with title, status line, and collected items.
@@ -67,7 +70,7 @@ var (
 )
 
 // buildPageView renders the selected page in both formats using the same boundaries.
-func buildPageView(entry *stores.PageEntry) (rich, legacy string, markup *tele.ReplyMarkup) {
+func buildPageView(entry *stores.PageEntry) (rich, legacy string, markup *tg.ReplyInlineMarkup) {
 	page, total := entry.CurrentPage, len(entry.Chunks)
 	if entry.Header != "" {
 		var text string
@@ -142,7 +145,7 @@ func repageLegacy(entry *stores.PageEntry) error {
 }
 
 // PreviewPage renders the requested page or collapse view without editing the message or its cache.
-func PreviewPage(entry *stores.PageEntry, page int, collapsed bool) (string, *tele.ReplyMarkup, int, int, error) {
+func PreviewPage(entry *stores.PageEntry, page int, collapsed bool) (string, *tg.ReplyInlineMarkup, int, int, error) {
 	if page < 1 || page > len(entry.Chunks) {
 		return "", nil, 0, 0, ErrPageOutOfRange
 	}
@@ -172,7 +175,7 @@ func PreviewPage(entry *stores.PageEntry, page int, collapsed bool) (string, *te
 	return text, markup, next.CurrentPage, len(next.Chunks), nil
 }
 
-func legacyPageView(entry *stores.PageEntry, text string, markup *tele.ReplyMarkup) (string, *tele.ReplyMarkup, error) {
+func legacyPageView(entry *stores.PageEntry, text string, markup *tg.ReplyInlineMarkup) (string, *tg.ReplyInlineMarkup, error) {
 	err := helpers.CheckLegacyPageHTML(text)
 	if err == nil || entry.Source == nil {
 		return text, markup, err
@@ -185,15 +188,15 @@ func legacyPageView(entry *stores.PageEntry, text string, markup *tele.ReplyMark
 }
 
 // EditPage sends a page turn from Telegram or the HTTP callback.
-func EditPage(bs *types.BotState, msg *tele.Message, entry *stores.PageEntry, page int) error {
-	if msg == nil || msg.Chat == nil || msg.Chat.ID != entry.ChatID {
+func EditPage(bs *types.BotState, msg *tg.Message, entry *stores.PageEntry, page int) error {
+	if msg == nil || msg.PeerID == nil || telegram.ChatID(msg.PeerID) != entry.ChatID {
 		return ErrPageExpired
 	}
 	if page < 1 || page > len(entry.Chunks) {
 		return ErrPageOutOfRange
 	}
 	if entry.IsPermissionPage() {
-		if !entry.MatchesPermissionPage(msg.Chat.ID, msg.ThreadID, entry.SessionID) {
+		if !entry.MatchesPermissionPage(telegram.ChatID(msg.PeerID), topicOf(msg), entry.SessionID) {
 			return ErrPageExpired
 		}
 		return helpers.NavigatePermissionPage(bs, msg.ID, entry, page)
@@ -201,13 +204,13 @@ func EditPage(bs *types.BotState, msg *tele.Message, entry *stores.PageEntry, pa
 	return editPageQueued(bs, msg, entry, page, false)
 }
 
-func editPageQueued(bs *types.BotState, msg *tele.Message, entry *stores.PageEntry, page int, collapsed bool) error {
+func editPageQueued(bs *types.BotState, msg *tg.Message, entry *stores.PageEntry, page int, collapsed bool) error {
 	key := entry.SessionID
 	if key == "" {
 		key = fmt.Sprintf("page-chat:%d", entry.ChatID)
 	}
 	return bs.MessageQueue.Dispatch(key, "msg:page", func() error {
-		current, ok := bs.Pages.Get(msg.Chat.ID, msg.ID)
+		current, ok := bs.Pages.Get(telegram.ChatID(msg.PeerID), msg.ID)
 		if !ok || current.IsPermissionPage() || current.SessionID != entry.SessionID || current.TopicID != entry.TopicID {
 			return ErrPageExpired
 		}
@@ -228,24 +231,24 @@ func editPageQueued(bs *types.BotState, msg *tele.Message, entry *stores.PageEnt
 		if err := deliverPageEdit(bs.Bot, msg, &next); err != nil {
 			return err
 		}
-		bs.Pages.Replace(msg.Chat.ID, msg.ID, current, &next)
+		bs.Pages.Replace(telegram.ChatID(msg.PeerID), msg.ID, current, &next)
 		return nil
 	})
 }
 
-func deliverPageEdit(bot *tele.Bot, msg tele.Editable, entry *stores.PageEntry) error {
+func deliverPageEdit(bot *telegram.Client, msg *tg.Message, entry *stores.PageEntry) error {
 	if entry.Source != nil && entry.Header == "" {
 		_, err := helpers.EditNotificationPage(bot, msg, entry, false)
 		return err
 	}
 	rich, legacy, markup := buildPageView(entry)
 	if entry.RawMode {
-		_, err := helpers.RetryEdit(bot, msg, rich, markup)
+		err := helpers.RetryEdit(bot, msg, rich, helpers.SendOpts{Markup: markup})
 		return err
 	}
 	if entry.Rich {
 		var delivery helpers.RichDelivery
-		_, err := helpers.RetryEditRich(bot, msg, rich, helpers.RichSendOpts{
+		err := helpers.RetryEditRich(bot, msg, rich, helpers.RichSendOpts{
 			Markup: markup, SkipEntityDetection: entry.PermRows != nil || entry.Header != "",
 			LegacyHTML: legacy, Delivery: &delivery,
 		})
@@ -261,7 +264,7 @@ func deliverPageEdit(bot *tele.Bot, msg tele.Editable, entry *stores.PageEntry) 
 	if err != nil {
 		return err
 	}
-	if _, err := helpers.RetryEdit(bot, msg, legacy, markup, tele.ModeHTML); err != nil {
+	if err := helpers.RetryEdit(bot, msg, legacy, helpers.SendOpts{Markup: markup, HTML: true}); err != nil {
 		return err
 	}
 	entry.Rich = false
@@ -270,10 +273,10 @@ func deliverPageEdit(bot *tele.Bot, msg tele.Editable, entry *stores.PageEntry) 
 
 // askMarkupLabels flattens an inline keyboard's button labels (row-major). Used to inspect the ✅
 // prefix on selected AskUserQuestion options from tests.
-func askMarkupLabels(m *tele.ReplyMarkup) []string {
+func askMarkupLabels(m *tg.ReplyInlineMarkup) []string {
 	var labels []string
-	for _, row := range m.InlineKeyboard {
-		for _, b := range row {
+	for _, row := range m.Rows {
+		for _, b := range row.Buttons {
 			labels = append(labels, b.Text)
 		}
 	}
@@ -282,7 +285,7 @@ func askMarkupLabels(m *tele.ReplyMarkup) []string {
 
 // ToggleAskAndReedit toggles an option and updates only the delivered action card's keyboard.
 // It returns the displayed labels and any error from editing the keyboard.
-func ToggleAskAndReedit(bs *types.BotState, editMsg tele.Editable, snap stores.EntrySnapshot, qIdx, optIdx int) ([]string, error) {
+func ToggleAskAndReedit(bs *types.BotState, editMsg *tg.Message, snap stores.EntrySnapshot, qIdx, optIdx int) ([]string, error) {
 	if qIdx < 0 || qIdx >= len(snap.Questions) || optIdx < 0 || optIdx >= len(snap.Questions[qIdx].OptionLabels) {
 		return nil, errors.New("invalid question option")
 	}
@@ -291,7 +294,7 @@ func ToggleAskAndReedit(bs *types.BotState, editMsg tele.Editable, snap stores.E
 		return nil, err
 	}
 	newMarkup := helpers.RebuildAskMarkup(questions, snap.MsgText)
-	_, editErr := helpers.RetryEdit(bs.Bot, editMsg, newMarkup)
+	editErr := helpers.RetryFreezeEdit(bs.Bot, editMsg, "", newMarkup)
 	return askMarkupLabels(newMarkup), editErr
 }
 
@@ -310,310 +313,327 @@ func audioExt(fileName, mime string) string {
 }
 
 // RegisterCallbackHandlers registers all Telegram inline button callback handlers.
-func RegisterCallbackHandlers(bs *types.BotState) {
+func RegisterCallbackHandlers(bs *types.BotState) handlerTable {
+	h := handlerTable{}
+	bs.Bot.Dispatcher.OnBotCallbackQuery(func(ctx context.Context, _ tg.Entities, q *tg.UpdateBotCallbackQuery) error {
+		m, err := bs.Bot.ReadMessage(ctx, telegram.ChatID(q.Peer), q.MsgID, q.QueryID)
+		if err != nil && !errors.Is(err, telegram.ErrMessageMissing) {
+			return err
+		}
+		return h.DispatchCallback(ctx, bs.Bot, q, m)
+	})
+
 	bot := bs.Bot
-	registerAGYHistory(bs)
-	bot.Handle(&tele.InlineButton{Unique: "p"}, func(c tele.Context) error {
-		pageNum, err := strconv.Atoi(c.Data())
+	registerAGYHistory(bs, h)
+	h.add("p", func(c *incoming) error {
+		pageNum, err := strconv.Atoi(c.data)
 		if err != nil {
-			return c.Respond()
+			return c.answer("", false)
 		}
-		msg := c.Message()
-		if msg == nil || msg.Chat == nil {
-			return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
+		msg := c.msg
+		if msg == nil || msg.PeerID == nil {
+			return c.answer("Page expired", false)
 		}
-		entry, ok := bs.Pages.Get(msg.Chat.ID, msg.ID)
-		if !ok {
-			return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
+		entry, ok := bs.Pages.Get(telegram.ChatID(msg.PeerID), msg.ID)
+		if !ok || entry.TopicID != c.topicID {
+			return c.answer("Page expired", false)
 		}
 		err = EditPage(bs, msg, entry, pageNum)
 		switch {
 		case errors.Is(err, ErrPageExpired), errors.Is(err, helpers.ErrPermissionPageExpired):
-			return c.Respond(&tele.CallbackResponse{Text: "Page expired"})
+			return c.answer("Page expired", false)
 		case err != nil && !errors.Is(err, ErrPageOutOfRange):
 			logger.Debug(fmt.Sprintf("edit page error: %v", err))
 		}
-		return c.Respond()
+		return c.answer("", false)
 	})
 
 	// "ce" callback: collapse or expand a capture or forward.
-	bot.Handle(&tele.Btn{Unique: "ce"}, func(c tele.Context) error {
-		msg := c.Message()
-		if msg == nil || msg.Chat == nil {
-			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+	h.add("ce", func(c *incoming) error {
+		msg := c.msg
+		if msg == nil || msg.PeerID == nil {
+			return c.answer("Expired", false)
 		}
-		entry, ok := bs.Pages.Get(msg.Chat.ID, msg.ID)
-		if !ok || entry.IsPermissionPage() || entry.Header == "" {
-			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+		entry, ok := bs.Pages.Get(telegram.ChatID(msg.PeerID), msg.ID)
+		if !ok || entry.TopicID != c.topicID || entry.IsPermissionPage() || entry.Header == "" {
+			return c.answer("Expired", false)
 		}
-		err := editPageQueued(bs, msg, entry, 0, c.Data() == "c")
+		err := editPageQueued(bs, msg, entry, 0, c.data == "c")
 		if errors.Is(err, ErrPageExpired) {
-			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+			return c.answer("Expired", false)
 		}
 		if err != nil {
 			logger.Debug(fmt.Sprintf("ce edit error: %v", err))
 		}
-		return c.Respond()
+		return c.answer("", false)
 	})
 
 	// "del" callback: delete the transient message the button sits on
-	bot.Handle(&tele.InlineButton{Unique: "del"}, func(c tele.Context) error {
-		msgID := c.Message().ID
-		if err := c.Delete(); err != nil {
-			logger.Info(fmt.Sprintf("del callback: delete failed msg_id=%d err=%v", msgID, err))
-			return c.Respond(&tele.CallbackResponse{Text: "⚠️ Can't delete (>48h)"})
+	h.add("del", func(c *incoming) error {
+		msgID := c.msg.ID
+		if err := bot.Delete(bot.Context, c.chatID, msgID); err != nil {
+			logger.Info(fmt.Sprintf("del callback: delete failed msg_id=%d", msgID))
+			return c.answer("⚠️ Can't delete (>48h)", false)
 		}
 		logger.Info(fmt.Sprintf("del callback: deleted msg_id=%d", msgID))
-		return c.Respond()
+		return c.answer("", false)
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "perm"}, func(c tele.Context) error {
-		msg := c.Message()
-		if msg == nil || msg.Chat == nil || msg.Chat.ID == 0 {
-			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+	h.add("perm", func(c *incoming) error {
+		msg := c.msg
+		if msg == nil || msg.PeerID == nil || telegram.ChatID(msg.PeerID) == 0 {
+			return c.answer("Expired", false)
 		}
-		snap, ok := bs.PendingWait.FindByMessageSnapshot(msg.ID, msg.Chat.ID, msg.ThreadID)
+		snap, ok := bs.PendingWait.FindByMessageSnapshot(msg.ID, telegram.ChatID(msg.PeerID), topicOf(msg))
 		if !ok || snap.Resolved || snap.ToolName == "AskUserQuestion" {
-			return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+			return c.answer("Expired", false)
 		}
-		decision := c.Data()
+		decision := c.data
 		if snap.Backend == "agy" {
-			if c.Sender() == nil ||
-				(!pairing.IsAllowed(strconv.FormatInt(c.Sender().ID, 10)) && !pairing.IsAllowed(strconv.FormatInt(msg.Chat.ID, 10))) {
-				return c.Respond(&tele.CallbackResponse{Text: "Not paired"})
+			if c.senderID == 0 ||
+				(!pairing.IsAllowed(strconv.FormatInt(c.senderID, 10)) && !pairing.IsAllowed(strconv.FormatInt(telegram.ChatID(msg.PeerID), 10))) {
+				return c.answer("Not paired", false)
 			}
 			if err := hooks.DecideAGYPermission(bs, snap, decision); err != nil {
 				if errors.Is(err, helpers.ErrAGYApprovalExpired) {
-					return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+					return c.answer("Expired", false)
 				}
-				return c.Respond(&tele.CallbackResponse{Text: err.Error()})
+				return c.answer(err.Error(), false)
 			}
 		} else if decision == "cancel" {
 			if doCancelPerm(bs, snap) == "" {
-				return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+				return c.answer("Expired", false)
 			}
 		} else if _, err := doDecidePerm(bs, snap, decision); err != nil {
 			if err.Error() == "session disconnected" {
-				return c.Respond(&tele.CallbackResponse{Text: "⚠️ Session disconnected"})
+				return c.answer("⚠️ Session disconnected", false)
 			}
-			return c.Respond(&tele.CallbackResponse{Text: "Expired or invalid"})
+			return c.answer("Expired or invalid", false)
 		}
 		if decision == "cancel" {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Cancelled"})
+			return c.answer("❌ Cancelled", false)
 		}
 		if strings.HasPrefix(decision, "s") {
 			decision = "Always Allow"
 		}
-		return c.Respond(&tele.CallbackResponse{Text: "✅ " + decision})
+		return c.answer("✅ "+decision, false)
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "tool"}, func(c tele.Context) error {
-		parts := strings.SplitN(c.Data(), "|", 2)
+	h.add("tool", func(c *incoming) error {
+		parts := strings.SplitN(c.data, "|", 2)
 		if len(parts) < 2 {
-			return c.Respond(&tele.CallbackResponse{Text: "Invalid data"})
+			return c.answer("Invalid data", false)
 		}
 		toolName := parts[0]
 		switch toolName {
 		case "AskUserQuestion":
-			msg := c.Message()
-			if msg == nil || msg.Chat == nil {
-				return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+			msg := c.msg
+			if msg == nil || msg.PeerID == nil {
+				return c.answer("Expired", false)
 			}
-			snap, ok := bs.PendingWait.FindByMessageSnapshot(msg.ID, msg.Chat.ID, msg.ThreadID)
+			snap, ok := bs.PendingWait.FindByMessageSnapshot(msg.ID, telegram.ChatID(msg.PeerID), topicOf(msg))
 			if !ok || snap.ToolName != "AskUserQuestion" {
-				return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+				return c.answer("Expired", false)
 			}
 			// Check session alive before processing tool response
 			if snap.TmuxTarget != "" && !checkSessionAlive(bs, snap.TmuxTarget) {
-				return c.Respond(&tele.CallbackResponse{Text: "⚠️ Session disconnected"})
+				return c.answer("⚠️ Session disconnected", false)
 			}
 			if snap.Resolved {
-				return c.Respond(&tele.CallbackResponse{Text: "Already answered"})
+				return c.answer("Already answered", false)
 			}
 			if parts[1] == "cancel" {
 				helpers.DoCancelAsk(bot, bs.PendingWait, bs.PendingMsgStore, snap)
-				return c.Respond(&tele.CallbackResponse{Text: "❌ Cancelled"})
+				return c.answer("❌ Cancelled", false)
 			} else if parts[1] == "chat" {
 				if err := helpers.DoChatAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap); err != nil {
-					return c.Respond(&tele.CallbackResponse{Text: "❌ " + err.Error()})
+					return c.answer("❌ "+err.Error(), false)
 				}
-				return c.Respond(&tele.CallbackResponse{Text: "Chat mode"})
+				return c.answer("Chat mode", false)
 			} else if parts[1] == "submit" {
 				// Get current questions from store for building answers
 				questions, hasQ := bs.PendingWait.GetQuestions(snap.UUID)
 				if !hasQ {
-					return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+					return c.answer("Expired", false)
 				}
 				snap.Questions = questions
 				if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap, helpers.BuildAnswers(questions), ""); err != nil {
-					return c.Respond(&tele.CallbackResponse{Text: "❌ " + err.Error()})
+					return c.answer("❌ "+err.Error(), false)
 				}
-				return c.Respond(&tele.CallbackResponse{Text: "✅ Submitted"})
+				return c.answer("✅ Submitted", false)
 			} else {
 				question, option, found := strings.Cut(parts[1], ":")
 				qIdx, qErr := strconv.Atoi(question)
 				optIdx, optErr := strconv.Atoi(option)
 				if !found || qErr != nil || qIdx < 0 || qIdx >= len(snap.Questions) {
-					return c.Respond(&tele.CallbackResponse{Text: "Invalid question"})
+					return c.answer("Invalid question", false)
 				}
 				if optErr != nil || optIdx < 0 || optIdx >= len(snap.Questions[qIdx].OptionLabels) {
-					return c.Respond(&tele.CallbackResponse{Text: "Invalid option"})
+					return c.answer("Invalid option", false)
 				}
 				if snap.Questions[qIdx].MultiSelect {
 					// Toggle option + rich-aware re-edit (Fix 15). Shared with /test/callback via
 					// ToggleAskAndReedit so the ✅ checkmark path is E2E-tested.
-					logger.Info(fmt.Sprintf("AskUserQuestion multiSelect toggle: msg_id=%d q=%d opt=%d label=%s", c.Message().ID, qIdx, optIdx, snap.Questions[qIdx].OptionLabels[optIdx]))
+					logger.Info(fmt.Sprintf("AskUserQuestion multiSelect toggle: msg_id=%d q=%d opt=%d label=%s", c.msg.ID, qIdx, optIdx, snap.Questions[qIdx].OptionLabels[optIdx]))
 					// labels==nil only when the store toggle failed (entry expired); a transient re-edit error
 					// is non-fatal (matches the pre-refactor behavior of ignoring the edit error).
 					if labels, _ := ToggleAskAndReedit(bs, msg, snap, qIdx, optIdx); labels == nil {
-						return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+						return c.answer("Expired", false)
 					}
-					return c.Respond(&tele.CallbackResponse{Text: "Toggled"})
+					return c.answer("Toggled", false)
 				} else {
 					// Select option — use store method for atomic update
 					questions, err := bs.PendingWait.SelectQuestionOption(snap.UUID, qIdx, optIdx)
 					if err != nil {
-						return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+						return c.answer("Expired", false)
 					}
 					if len(questions) == 1 {
 						snap.Questions = questions
 						if err := helpers.DoRespondAsk(bot, bs.PendingWait, bs.ReactionTracker, bs.PendingMsgStore, snap, helpers.BuildAnswers(questions), ""); err != nil {
-							return c.Respond(&tele.CallbackResponse{Text: "❌ " + err.Error()})
+							return c.answer("❌ "+err.Error(), false)
 						}
-						return c.Respond(&tele.CallbackResponse{Text: "✅ Selected"})
+						return c.answer("✅ Selected", false)
 					}
-					logger.Info(fmt.Sprintf("AskUserQuestion option selected: msg_id=%d q=%d opt=%d label=%s", c.Message().ID, qIdx, optIdx, snap.Questions[qIdx].OptionLabels[optIdx]))
+					logger.Info(fmt.Sprintf("AskUserQuestion option selected: msg_id=%d q=%d opt=%d label=%s", c.msg.ID, qIdx, optIdx, snap.Questions[qIdx].OptionLabels[optIdx]))
 					newMarkup := helpers.RebuildAskMarkup(questions, snap.MsgText)
-					helpers.RetryEdit(bot, msg, newMarkup)
-					return c.Respond(&tele.CallbackResponse{Text: "Selected"})
+					helpers.RetryFreezeEdit(bot, msg, "", newMarkup)
+					return c.answer("Selected", false)
 				}
 			}
 		}
-		return c.Respond()
+		return c.answer("", false)
 	})
 
 	// namesPendingSession tracks session name inputs (msgID -> sessionID)
 	var namesPendingSession sync.Map
-	bot.Handle(&tele.InlineButton{Unique: "names"}, func(c tele.Context) error {
-		sessionID := c.Data()
+	h.add("names", func(c *incoming) error {
+		sessionID := c.data
 		info, ok := bs.SessionState.All()[sessionID]
 		if !ok {
-			return c.Respond(&tele.CallbackResponse{Text: "Session not found"})
+			return c.answer("Session not found", false)
 		}
-		helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("Session: %s\nReply with the new name for this session.", notify.FormatPaneID(info.TmuxTarget)), tele.ModeHTML)
-		namesPendingSession.Store(c.Message().ID, sessionID)
-		return c.Respond(&tele.CallbackResponse{Text: "Reply with name"})
+		helpers.RetryEdit(bot, c.msg, fmt.Sprintf("Session: %s\nReply with the new name for this session.", notify.FormatPaneID(info.TmuxTarget)), helpers.SendOpts{HTML: true})
+		namesPendingSession.Store(stores.MessageKey(c.chatID, c.msg.ID), sessionID)
+		return c.answer("Reply with name", false)
 	})
 
 	// "cwd" callback: update CWDSource setting
-	bot.Handle(&tele.InlineButton{Unique: "cwd"}, func(c tele.Context) error {
-		source := c.Data() // "tmux" or "payload"
+	h.add("cwd", func(c *incoming) error {
+		source := c.data // "tmux" or "payload"
 		cfg, err := config.LoadAppConfig()
 		if err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to load config"})
+			return c.answer("❌ Failed to load config", false)
 		}
 		cfg.CWDSource = source
 		if err := config.SaveAppConfig(cfg); err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save"})
+			return c.answer("❌ Failed to save", false)
 		}
 		logger.Info(fmt.Sprintf("CWDSource updated to: %s", source))
-		if IsSettingsMenu(bs, c.Message().ID) {
-			sel := &tele.ReplyMarkup{}
-			btnTmux := sel.Data("📟 tmux", "cwd", "tmux")
-			btnPayload := sel.Data("📦 payload", "cwd", "payload")
-			sel.Inline(sel.Row(btnTmux, btnPayload))
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
+			sel := &tg.ReplyInlineMarkup{}
+			btnTmux := helpers.Button("📟 tmux", "cwd", "tmux")
+			btnPayload := helpers.Button("📦 payload", "cwd", "payload")
+			sel = helpers.Keyboard(helpers.Row(btnTmux, btnPayload))
 			appendBackButton(sel)
-			helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("🔧 CWD source: %s\n\n✅ Saved. Select source:", source), sel, tele.ModeHTML)
+			helpers.RetryEdit(bot, c.msg, fmt.Sprintf("🔧 CWD source: %s\n\n✅ Saved. Select source:", source), helpers.SendOpts{HTML: true, Markup: sel})
 		} else {
-			helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("✅ CWD source set to: %s", source), tele.ModeHTML)
+			helpers.RetryEdit(bot, c.msg, fmt.Sprintf("✅ CWD source set to: %s", source), helpers.SendOpts{HTML: true})
 		}
-		return c.Respond(&tele.CallbackResponse{Text: "✅ Saved: " + source})
+		return c.answer("✅ Saved: "+source, false)
 	})
 
 	// "usage_src" callback: update UsageSource setting and fetch usage
-	bot.Handle(&tele.Btn{Unique: "usage_src"}, func(c tele.Context) error {
-		source := c.Data()
+	h.add("usage_src", func(c *incoming) error {
+		source := c.data
 		cfg, _ := config.LoadAppConfig()
 		cfg.UsageSource = source
 		config.SaveAppConfig(cfg)
-		fetchKb := &tele.ReplyMarkup{}
+		fetchKb := &tg.ReplyInlineMarkup{}
 		appendDeleteButton(fetchKb)
-		helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("📊 Usage source → <b>%s</b>\n⏳ Fetching...", source), fetchKb, tele.ModeHTML)
+		helpers.RetryEdit(bot, c.msg, fmt.Sprintf("📊 Usage source → <b>%s</b>\n⏳ Fetching...", source), helpers.SendOpts{HTML: true, Markup: fetchKb})
 		if source == "api" {
-			return handleUsageCommandAPI(bs, c, c.Message())
+			return handleUsageCommandAPI(bs, c, c.msg)
 		}
-		return handleUsageCommandTmux(bs, c, c.Message(), helpers.FetchUsageTmux)
+		return handleUsageCommandTmux(bs, c, c.msg, helpers.FetchUsageTmux)
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "resume"}, func(c tele.Context) error {
-		sessionID := c.Data()
-		targetPtr, err := helpers.ExtractTmuxTargetFromText(c.Message().Text)
+	h.add("resume", func(c *incoming) error {
+		sessionID := c.data
+		targetPtr, err := helpers.ExtractTmuxTargetFromText(c.msg.Message)
 		if err != nil || targetPtr == nil {
-			return c.Respond(&tele.CallbackResponse{Text: "No tmux target found"})
+			return c.answer("No tmux target found", false)
 		}
 		if !checkSessionAlive(bs, injector.FormatTarget(*targetPtr)) {
-			return c.Respond(&tele.CallbackResponse{Text: "⚠️ Session disconnected"})
+			return c.answer("⚠️ Session disconnected", false)
 		}
 		if helpers.DetectBackend(injector.FormatTarget(*targetPtr)) == "agy" {
-			c.Respond()
+			c.answer("", false)
 			if err := helpers.RestartAGY(bs.SessionState, *targetPtr, sessionID); err != nil {
-				return c.Reply("❌ " + err.Error())
+				return c.replyText("❌ " + err.Error())
 			}
-			return c.Reply("✅ Antigravity conversation resumed.")
+			return c.replyText("✅ Antigravity conversation resumed.")
 		}
 		if err := helpers.QueuedInject(bs.SessionEvents, bs.SessionState, *targetPtr, "/resume "+sessionID); err != nil {
 			logger.Error(fmt.Sprintf("resume inject failed: target=%s session=%s err=%v", injector.FormatTarget(*targetPtr), sessionID, err))
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Injection failed"})
+			return c.answer("❌ Injection failed", false)
 		}
 		logger.Info(fmt.Sprintf("Resume injected: target=%s session=%s", injector.FormatTarget(*targetPtr), sessionID))
 		// Rebuild keyboard with ✅ on selected button
-		markup := &tele.ReplyMarkup{}
-		var rows []tele.Row
-		for _, row := range c.Message().ReplyMarkup.InlineKeyboard {
-			var btns []tele.Btn
-			for _, btn := range row {
+		markup := &tg.ReplyInlineMarkup{}
+		var rows []tg.KeyboardInlineButtonRow
+		for _, row := range c.msg.ReplyMarkup.(*tg.ReplyInlineMarkup).Rows {
+			var btns []tg.KeyboardInlineButton
+			for _, btn := range row.Buttons {
+				cb, ok := btn.Type.(*tg.InlineButtonTypeCallback)
+				if !ok {
+					continue
+				}
+				data := string(cb.Data)
 				label := btn.Text
 				// Extract per-button session ID from callback data (\f<unique>|<sessionID>)
 				btnSessionID := sessionID
-				if idx := strings.Index(btn.Data, "|"); idx != -1 {
-					btnSessionID = btn.Data[idx+1:]
+				if idx := strings.Index(data, "|"); idx != -1 {
+					btnSessionID = data[idx+1:]
 				}
 				if btnSessionID == sessionID && !strings.HasPrefix(label, "✅") {
 					label = "✅ " + label
 				}
-				btns = append(btns, markup.Data(label, "resume", btnSessionID))
+				btns = append(btns, helpers.Button(label, "resume", btnSessionID))
 			}
-			rows = append(rows, markup.Row(btns...))
+			rows = append(rows, helpers.Row(btns...))
 		}
-		markup.Inline(rows...)
-		if _, err := helpers.RetryEdit(bot, c.Message(), c.Message().Text, markup, tele.ModeHTML); err != nil {
+		markup = helpers.Keyboard(rows...)
+		if err := helpers.RetryEdit(bot, c.msg, c.msg.Message, helpers.SendOpts{Markup: markup}); err != nil {
 			logger.Debug(fmt.Sprintf("resume edit markup error: %v", err))
 		}
-		recordPending(bs, injector.FormatTarget(*targetPtr), c.Message().Chat.ID, c.Message().ID)
-		return c.Respond(&tele.CallbackResponse{Text: "✅ Resuming"})
+		recordPending(bs, injector.FormatTarget(*targetPtr), c.chatID, c.msg.ID)
+		return c.answer("✅ Resuming", false)
 	})
-	bot.Handle(&tele.InlineButton{Unique: "agy_perm"}, func(c tele.Context) error {
-		return c.Respond(&tele.CallbackResponse{Text: "Expired"})
+	h.add("agy_perm", func(c *incoming) error {
+		return c.answer("Expired", false)
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "bind_select"}, func(c tele.Context) error {
+	h.add("bind_select", func(c *incoming) error {
 		// Answer first: a forum bind makes a createForumTopic request before the edit.
-		c.Respond()
-		data := strings.TrimSpace(c.Data())
+		c.answer("", false)
+		data := strings.TrimSpace(c.data)
 		num, err := strconv.Atoi(data)
 		if err != nil {
-			helpers.RetryEdit(bot, c.Message(), "❌ Invalid selection.", tele.ModeHTML)
+			helpers.RetryEdit(bot, c.msg, "❌ Invalid selection.", helpers.SendOpts{HTML: true})
 			return nil
 		}
-		val, ok := bs.BindMenuItems.LoadAndDelete(c.Message().ID)
+		val, ok := bs.BindMenuItems.LoadAndDelete(stores.MessageKey(c.chatID, c.msg.ID))
 		if !ok {
-			helpers.RetryEdit(bot, c.Message(), "❌ Menu expired. Send /bot_bind again.", tele.ModeHTML)
+			helpers.RetryEdit(bot, c.msg, "❌ Menu expired. Send /bot_bind again.", helpers.SendOpts{HTML: true})
 			return nil
 		}
 		ctx := val.(BindMenuContext)
+		if ctx.ChatID != c.chatID || ctx.TopicID != c.topicID {
+			return c.answer("Expired", false)
+		}
 		idx := num - 1
 		if idx < 0 || idx >= len(ctx.Items) {
-			helpers.RetryEdit(bot, c.Message(), "❌ Selection out of range.", tele.ModeHTML)
+			helpers.RetryEdit(bot, c.msg, "❌ Selection out of range.", helpers.SendOpts{HTML: true})
 			return nil
 		}
 		item := ctx.Items[idx]
@@ -622,7 +642,7 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		if ctx.Forum {
 			route, err := helpers.BindForumTopic(bot, item.Key, ctx.ChatID, ctx.Title)
 			if err != nil {
-				helpers.RetryEdit(bot, c.Message(), "❌ "+markdown.EscapeHTML(err.Error()), tele.ModeHTML)
+				helpers.RetryEdit(bot, c.msg, "❌ "+markdown.EscapeHTML(err.Error()), helpers.SendOpts{HTML: true})
 				return nil
 			}
 			topicID = route.TopicID
@@ -633,65 +653,65 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				routes.NameRouteMap[item.Key] = config.NameRoute{ChatID: ctx.ChatID, TopicID: ctx.TopicID, Title: ctx.Title}
 				return true
 			}); err != nil {
-				helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("❌ Failed to save binding: %s", markdown.EscapeHTML(err.Error())), tele.ModeHTML)
+				helpers.RetryEdit(bot, c.msg, fmt.Sprintf("❌ Failed to save binding: %s", markdown.EscapeHTML(err.Error())), helpers.SendOpts{HTML: true})
 				return nil
 			}
+			bot.TrackRoute(ctx.ChatID)
 			logger.Info(fmt.Sprintf("Route bound (menu): key=%s → chat=%d topic=%d", item.Key, ctx.ChatID, ctx.TopicID))
 		}
 		topicStr := ""
 		if topicID != 0 {
 			topicStr = fmt.Sprintf(", topic=%d", topicID)
 		}
-		if IsSettingsMenu(bs, c.Message().ID) {
-			showSettingsRoutes(bot, bs, c.Message())
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
+			showSettingsRoutes(bot, bs, c.msg)
 			return nil
 		}
-		helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("%s\n🏷 %s → %d%s", head, markdown.EscapeHTML(item.Label), ctx.ChatID, topicStr), tele.ModeHTML)
+		helpers.RetryEdit(bot, c.msg, fmt.Sprintf("%s\n🏷 %s → %d%s", head, markdown.EscapeHTML(item.Label), ctx.ChatID, topicStr), helpers.SendOpts{HTML: true})
 		return nil
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "unbind_select"}, func(c tele.Context) error {
-		data := strings.TrimSpace(c.Data())
+	h.add("unbind_select", func(c *incoming) error {
+		data := strings.TrimSpace(c.data)
 		num, err := strconv.Atoi(data)
 		if err != nil {
-			helpers.RetryEdit(bot, c.Message(), "❌ Invalid selection.", tele.ModeHTML)
-			return c.Respond()
+			helpers.RetryEdit(bot, c.msg, "❌ Invalid selection.", helpers.SendOpts{HTML: true})
+			return c.answer("", false)
 		}
-		val, ok := bs.UnbindMenuItems.LoadAndDelete(c.Message().ID)
+		val, ok := bs.UnbindMenuItems.LoadAndDelete(stores.MessageKey(c.chatID, c.msg.ID))
 		if !ok {
-			helpers.RetryEdit(bot, c.Message(), "❌ Menu expired. Send /bot_unbind again.", tele.ModeHTML)
-			return c.Respond()
+			helpers.RetryEdit(bot, c.msg, "❌ Menu expired. Send /bot_unbind again.", helpers.SendOpts{HTML: true})
+			return c.answer("", false)
 		}
 		keys := val.([]string)
 		idx := num - 1
 		if idx < 0 || idx >= len(keys) {
-			helpers.RetryEdit(bot, c.Message(), "❌ Selection out of range.", tele.ModeHTML)
-			return c.Respond()
+			helpers.RetryEdit(bot, c.msg, "❌ Selection out of range.", helpers.SendOpts{HTML: true})
+			return c.answer("", false)
 		}
 		name := keys[idx]
 		if err := config.UpdateRoutes(func(routes *config.Routes) bool {
 			delete(routes.NameRouteMap, name)
 			return true
 		}); err != nil {
-			helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("❌ Failed to save: %s", markdown.EscapeHTML(err.Error())), tele.ModeHTML)
-			return c.Respond()
+			helpers.RetryEdit(bot, c.msg, fmt.Sprintf("❌ Failed to save: %s", markdown.EscapeHTML(err.Error())), helpers.SendOpts{HTML: true})
+			return c.answer("", false)
 		}
 		logger.Info(fmt.Sprintf("Route unbound (menu/name): name=%s", name))
-		if IsSettingsMenu(bs, c.Message().ID) {
-			showSettingsRoutes(bot, bs, c.Message())
-			return c.Respond()
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
+			showSettingsRoutes(bot, bs, c.msg)
+			return c.answer("", false)
 		}
-		helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("✅ Unbound agent name route: %s", markdown.EscapeHTML(name)), tele.ModeHTML)
-		return c.Respond()
+		helpers.RetryEdit(bot, c.msg, fmt.Sprintf("✅ Unbound agent name route: %s", markdown.EscapeHTML(name)), helpers.SendOpts{HTML: true})
+		return c.answer("", false)
 	})
 
-	btnVerbose := tele.InlineButton{Unique: "verbose"}
-	bot.Handle(&btnVerbose, func(c tele.Context) error {
+	h.add("verbose", func(c *incoming) error {
 		cfg, err := config.LoadAppConfig()
 		if err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to load config"})
+			return c.answer("❌ Failed to load config", false)
 		}
-		action := c.Data()
+		action := c.data
 		if action == "toggle" {
 			enabled := cfg.ToolNotifyEnabled == nil || *cfg.ToolNotifyEnabled
 			newEnabled := !enabled
@@ -701,7 +721,7 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 			cfg.ToolNotifyEnabled = &enabled
 		}
 		if err := config.SaveAppConfig(cfg); err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save config"})
+			return c.answer("❌ Failed to save config", false)
 		}
 		resultEnabled := cfg.ToolNotifyEnabled != nil && *cfg.ToolNotifyEnabled
 		var statusText string
@@ -710,45 +730,43 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		} else {
 			statusText = "❌ OFF"
 		}
-		if IsSettingsMenu(bs, c.Message().ID) {
-			showSettingsToolNotify(bot, bs, c.Message())
-			return c.Respond(&tele.CallbackResponse{Text: "Saved: " + statusText})
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
+			showSettingsToolNotify(bot, bs, c.msg)
+			return c.answer("Saved: "+statusText, false)
 		}
-		menu := &tele.ReplyMarkup{}
-		btnOn := menu.Data("✅ ON", "verbose", "on")
-		btnOff := menu.Data("❌ OFF", "verbose", "off")
-		menu.Inline(menu.Row(btnOn, btnOff))
-		c.Edit(fmt.Sprintf("🔧 Tool Notifications: %s\n\nSelect to toggle:", statusText), menu)
-		return c.Respond(&tele.CallbackResponse{Text: "Saved: " + statusText})
+		menu := &tg.ReplyInlineMarkup{}
+		btnOn := helpers.Button("✅ ON", "verbose", "on")
+		btnOff := helpers.Button("❌ OFF", "verbose", "off")
+		menu = helpers.Keyboard(helpers.Row(btnOn, btnOff))
+		helpers.RetryEdit(c.bot, c.msg, fmt.Sprintf("🔧 Tool Notifications: %s\n\nSelect to toggle:", statusText), helpers.SendOpts{Markup: menu})
+		return c.answer("Saved: "+statusText, false)
 	})
 
-	btnToolCompact := tele.InlineButton{Unique: "tool_compact"}
-	bot.Handle(&btnToolCompact, func(c tele.Context) error {
+	h.add("tool_compact", func(c *incoming) error {
 		cfg, err := config.LoadAppConfig()
 		if err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to load config"})
+			return c.answer("❌ Failed to load config", false)
 		}
 		cfg.ToolNotifyCompact = !cfg.ToolNotifyCompact
 		if err := config.SaveAppConfig(cfg); err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save config"})
+			return c.answer("❌ Failed to save config", false)
 		}
 		statusText := "OFF"
 		if cfg.ToolNotifyCompact {
 			statusText = "ON"
 		}
-		if IsSettingsMenu(bs, c.Message().ID) {
-			showSettingsToolNotify(bot, bs, c.Message())
-			return c.Respond(&tele.CallbackResponse{Text: "Compact: " + statusText})
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
+			showSettingsToolNotify(bot, bs, c.msg)
+			return c.answer("Compact: "+statusText, false)
 		}
-		return c.Respond(&tele.CallbackResponse{Text: "Compact: " + statusText})
+		return c.answer("Compact: "+statusText, false)
 	})
 
-	btnToolsToggle := tele.InlineButton{Unique: "tools_toggle"}
-	bot.Handle(&btnToolsToggle, func(c tele.Context) error {
-		toolName := c.Data()
+	h.add("tools_toggle", func(c *incoming) error {
+		toolName := c.data
 		cfg, err := config.LoadAppConfig()
 		if err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to load config"})
+			return c.answer("❌ Failed to load config", false)
 		}
 		// Toggle tool in list
 		found := false
@@ -765,26 +783,26 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		}
 		cfg.ToolNotifyList = newList
 		if err := config.SaveAppConfig(cfg); err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save"})
+			return c.answer("❌ Failed to save", false)
 		}
 		menu := buildToolsMenu(cfg.ToolNotifyList)
-		if IsSettingsMenu(bs, c.Message().ID) {
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
 			appendBackButton(menu)
 		}
-		c.Edit("🔧 Select tools for notifications:\n(Click to toggle)", menu)
+		helpers.RetryEdit(c.bot, c.msg, "🔧 Select tools for notifications:\n(Click to toggle)", helpers.SendOpts{Markup: menu})
 		var action string
 		if found {
 			action = "OFF"
 		} else {
 			action = "ON"
 		}
-		return c.Respond(&tele.CallbackResponse{Text: toolName + ": " + action})
+		return c.answer(toolName+": "+action, false)
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "tools_toggle_all"}, func(c tele.Context) error {
+	h.add("tools_toggle_all", func(c *incoming) error {
 		cfg, err := config.LoadAppConfig()
 		if err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to load config"})
+			return c.answer("❌ Failed to load config", false)
 		}
 		// Toggle: if all selected, clear; otherwise select all
 		allTools := builtinTools
@@ -808,22 +826,22 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 			copy(cfg.ToolNotifyList, allTools)
 		}
 		if err := config.SaveAppConfig(cfg); err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save"})
+			return c.answer("❌ Failed to save", false)
 		}
 		menu := buildToolsMenu(cfg.ToolNotifyList)
-		if IsSettingsMenu(bs, c.Message().ID) {
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
 			appendBackButton(menu)
 		}
-		c.Edit("🔧 Select tools for notifications:\n(Click to toggle)", menu)
+		helpers.RetryEdit(c.bot, c.msg, "🔧 Select tools for notifications:\n(Click to toggle)", helpers.SendOpts{Markup: menu})
 		action := "All ON"
 		if len(cfg.ToolNotifyList) == 0 {
 			action = "All OFF"
 		}
-		return c.Respond(&tele.CallbackResponse{Text: action})
+		return c.answer(action, false)
 	})
 
-	bot.Handle(&tele.Btn{Unique: "tools_route_toggle"}, func(c tele.Context) error {
-		key := c.Callback().Data
+	h.add("tools_route_toggle", func(c *incoming) error {
+		key := c.data
 		var route config.NameRoute
 		found := false
 		if err := config.UpdateRoutes(func(routes *config.Routes) bool {
@@ -834,32 +852,32 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 			routes.NameRouteMap[key] = route
 			return true
 		}); err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save"})
+			return c.answer("❌ Failed to save", false)
 		}
 		if !found {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Route not found"})
+			return c.answer("❌ Route not found", false)
 		}
 		status := "ON"
 		if route.ToolNotifyOff {
 			status = "OFF"
 		}
-		if IsSettingsMenu(bs, c.Message().ID) {
-			showSettingsToolNotify(bot, bs, c.Message())
-			return c.Respond(&tele.CallbackResponse{Text: "Tool notify: " + status})
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
+			showSettingsToolNotify(bot, bs, c.msg)
+			return c.answer("Tool notify: "+status, false)
 		}
 		label := "✅ Tool Notify: ON"
 		if route.ToolNotifyOff {
 			label = "⬜ Tool Notify: OFF"
 		}
-		menu := &tele.ReplyMarkup{}
-		btn := menu.Data(label, "tools_route_toggle", key)
-		menu.Inline(menu.Row(btn))
-		c.Bot().Edit(c.Message(), "🔧 Tool notification for this group:", menu)
-		return c.Respond(&tele.CallbackResponse{Text: "Tool notify: " + status})
+		menu := &tg.ReplyInlineMarkup{}
+		btn := helpers.Button(label, "tools_route_toggle", key)
+		menu = helpers.Keyboard(helpers.Row(btn))
+		helpers.RetryEdit(c.bot, c.msg, "🔧 Tool notification for this group:", helpers.SendOpts{Markup: menu})
+		return c.answer("Tool notify: "+status, false)
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "merge_submit"}, func(c tele.Context) error {
-		chatID := c.Message().Chat.ID
+	h.add("merge_submit", func(c *incoming) error {
+		chatID := c.chatID
 		key := stores.MergeKey(chatID)
 		buf, ok := bs.MergeBuffers.Finish(key)
 		itemCount := 0
@@ -869,27 +887,27 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		logger.Info(fmt.Sprintf("Merge submit: key=%s found=%v items=%d", key, ok, itemCount))
 		if !ok {
 			// Buffer expired — parse items from existing message text
-			items := ParseMergeItems(c.Message().Text)
-			c.Respond(&tele.CallbackResponse{Text: "⚠️ Buffer expired"})
-			return c.Edit(BuildMergeNotifyText("⚠️ Buffer expired", items), tele.ModeHTML)
+			items := ParseMergeItems(c.msg.Message)
+			c.answer("⚠️ Buffer expired", false)
+			return helpers.RetryEdit(c.bot, c.msg, BuildMergeNotifyText("⚠️ Buffer expired", items), helpers.SendOpts{HTML: true})
 		}
 		if len(buf.Items) == 0 {
-			c.Respond(&tele.CallbackResponse{Text: "⚠️ No messages collected"})
-			return c.Edit(BuildMergeNotifyText("⚠️ No messages collected", nil), tele.ModeHTML)
+			c.answer("⚠️ No messages collected", false)
+			return helpers.RetryEdit(c.bot, c.msg, BuildMergeNotifyText("⚠️ No messages collected", nil), helpers.SendOpts{HTML: true})
 		}
 		merged := strings.Join(buf.Items, "\n")
 		if err := safeInjectText(bs, buf.TmuxTarget, merged); err != nil {
-			c.Respond(&tele.CallbackResponse{Text: "❌ Injection failed"})
-			return c.Edit(BuildMergeNotifyText(fmt.Sprintf("❌ Injection failed: %v", err), buf.Items), tele.ModeHTML)
+			c.answer("❌ Injection failed", false)
+			return helpers.RetryEdit(c.bot, c.msg, BuildMergeNotifyText(fmt.Sprintf("❌ Injection failed: %v", err), buf.Items), helpers.SendOpts{HTML: true})
 		}
 		logger.Info(fmt.Sprintf("Merge submitted: target=%s items=%d text=%s", buf.TmuxTarget, len(buf.Items), merged))
-		recordPending(bs, buf.TmuxTarget, chatID, c.Message().ID)
-		c.Respond(&tele.CallbackResponse{Text: fmt.Sprintf("✅ Submitted %d messages", len(buf.Items))})
-		return c.Edit(BuildMergeNotifyText(fmt.Sprintf("✅ Submitted (%d messages)", len(buf.Items)), buf.Items), tele.ModeHTML)
+		recordPending(bs, buf.TmuxTarget, chatID, c.msg.ID)
+		c.answer(fmt.Sprintf("✅ Submitted %d messages", len(buf.Items)), false)
+		return helpers.RetryEdit(c.bot, c.msg, BuildMergeNotifyText(fmt.Sprintf("✅ Submitted (%d messages)", len(buf.Items)), buf.Items), helpers.SendOpts{HTML: true})
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "merge_cancel"}, func(c tele.Context) error {
-		chatID := c.Message().Chat.ID
+	h.add("merge_cancel", func(c *incoming) error {
+		chatID := c.chatID
 		key := stores.MergeKey(chatID)
 		logger.Info(fmt.Sprintf("Merge cancel: key=%s", key))
 		buf, ok := bs.MergeBuffers.Finish(key)
@@ -897,57 +915,60 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 		if ok && buf != nil {
 			items = buf.Items
 		} else {
-			items = ParseMergeItems(c.Message().Text)
+			items = ParseMergeItems(c.msg.Message)
 		}
-		c.Respond(&tele.CallbackResponse{Text: "Cancelled"})
-		return c.Edit(BuildMergeNotifyText("❌ Cancelled", items), tele.ModeHTML)
+		c.answer("Cancelled", false)
+		return helpers.RetryEdit(c.bot, c.msg, BuildMergeNotifyText("❌ Cancelled", items), helpers.SendOpts{HTML: true})
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "bot_new"}, func(c tele.Context) error {
-		data := c.Data()
-		msgID := c.Message().ID
-		val, ok := bs.LaunchPending.Load(msgID)
+	h.add("bot_new", func(c *incoming) error {
+		data := c.data
+		msgID := c.msg.ID
+		val, ok := bs.LaunchPending.Load(stores.MessageKey(c.chatID, msgID))
 		if !ok {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Expired"})
+			return c.answer("❌ Expired", false)
 		}
 		state := val.(*LaunchState)
+		if state.ChatID != c.chatID || state.TopicID != c.topicID {
+			return c.answer("❌ Expired", false)
+		}
 		cfg, err := config.LoadAppConfig()
 		if err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to load config"})
+			return c.answer("❌ Failed to load config", false)
 		}
 		switch {
 		case data == "session_agy":
 			if state.Step == "session" && state.Command == "" {
 				state.Command = "agy"
 				if err := writeLaunchState(state); err != nil {
-					return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save session choice"})
+					return c.answer("❌ Failed to save session choice", false)
 				}
 				text, menu := launchNameView(state, cfg.DefaultSessionName)
-				c.Respond()
-				_, err := helpers.RetryEdit(bot, c.Message(), text, menu, tele.ModeHTML)
+				c.answer("", false)
+				err := helpers.RetryEdit(bot, c.msg, text, helpers.SendOpts{HTML: true, Markup: menu})
 				return err
 			}
 		case data == "session_default":
 			state.SessionName = cfg.DefaultSessionName
-			c.Bot().Edit(c.Message(), fmt.Sprintf("📦 Session name\n✅ %s", state.SessionName))
-			bs.LaunchPending.Delete(msgID)
+			helpers.RetryEdit(c.bot, c.msg, fmt.Sprintf("📦 Session name\n✅ %s", state.SessionName))
+			bs.LaunchPending.Delete(stores.MessageKey(c.chatID, msgID))
 			if state.WorkDir == "" {
-				AskWorkDir(bs, c.Bot(), state.ChatID, state)
+				AskWorkDir(bs, c.bot, state.ChatID, state)
 			} else {
-				go ExecuteLaunch(bs, c.Bot(), state.ChatID, state)
+				go ExecuteLaunch(bs, c.bot, state.ChatID, state)
 			}
 		case data == "dir_select":
 			state.WorkDir = state.BrowsePath
-			c.Bot().Edit(c.Message(), fmt.Sprintf("📂 Working directory\n✅ %s", state.WorkDir))
-			bs.LaunchPending.Delete(msgID)
-			go ExecuteLaunch(bs, c.Bot(), state.ChatID, state)
+			helpers.RetryEdit(c.bot, c.msg, fmt.Sprintf("📂 Working directory\n✅ %s", state.WorkDir))
+			bs.LaunchPending.Delete(stores.MessageKey(c.chatID, msgID))
+			go ExecuteLaunch(bs, c.bot, state.ChatID, state)
 		case data == "cd_up":
 			parent := filepath.Dir(state.BrowsePath)
 			if parent != state.BrowsePath {
 				state.BrowsePath = parent
 				state.DirPage = 0
 			}
-			RefreshDirBrowser(c.Bot(), c.Message(), state)
+			RefreshDirBrowser(c.bot, c.msg, state)
 		case strings.HasPrefix(data, "cd:"):
 			idx, err := strconv.Atoi(strings.TrimPrefix(data, "cd:"))
 			if err == nil {
@@ -957,50 +978,50 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 					state.DirPage = 0
 				}
 			}
-			RefreshDirBrowser(c.Bot(), c.Message(), state)
+			RefreshDirBrowser(c.bot, c.msg, state)
 		case data == "toggle_hidden":
 			state.ShowHidden = !state.ShowHidden
 			state.DirPage = 0
-			RefreshDirBrowser(c.Bot(), c.Message(), state)
+			RefreshDirBrowser(c.bot, c.msg, state)
 		case data == "page_prev":
 			if state.DirPage > 0 {
 				state.DirPage--
 			}
-			RefreshDirBrowser(c.Bot(), c.Message(), state)
+			RefreshDirBrowser(c.bot, c.msg, state)
 		case data == "page_next":
 			state.DirPage++
-			RefreshDirBrowser(c.Bot(), c.Message(), state)
+			RefreshDirBrowser(c.bot, c.msg, state)
 		case data == "page_noop":
 			// no-op
 		case data == "cancel":
-			c.Bot().Edit(c.Message(), "❌ Launch cancelled.")
-			bs.LaunchPending.Delete(msgID)
+			helpers.RetryEdit(c.bot, c.msg, "❌ Launch cancelled.")
+			bs.LaunchPending.Delete(stores.MessageKey(c.chatID, msgID))
 			DeleteLaunchState(state.UUID)
 			logger.Info(fmt.Sprintf("bot_new: cancel pressed msg_id=%d uuid=%s", msgID, state.UUID))
 		}
-		return c.Respond()
+		return c.answer("", false)
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "voice"}, func(c tele.Context) error {
-		data := c.Data()
+	h.add("voice", func(c *incoming) error {
+		data := c.data
 		cfg, err := config.LoadAppConfig()
 		if err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to load config"})
+			return c.answer("❌ Failed to load config", false)
 		}
 		if strings.HasPrefix(data, "engine:") {
 			engine := strings.TrimPrefix(data, "engine:")
 			if engine == "sensevoice" {
-				helpers.RetryEdit(bot, c.Message(), "⏳ Checking sensevoice dependencies...", tele.ModeHTML)
+				helpers.RetryEdit(bot, c.msg, "⏳ Checking sensevoice dependencies...", helpers.SendOpts{HTML: true})
 				sherpaPath, err := helpers.EnsureSherpaOnnx()
 				if err != nil {
-					helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("❌ sherpa-onnx: %s", markdown.EscapeHTML(err.Error())), tele.ModeHTML)
-					return c.Respond()
+					helpers.RetryEdit(bot, c.msg, fmt.Sprintf("❌ sherpa-onnx: %s", markdown.EscapeHTML(err.Error())), helpers.SendOpts{HTML: true})
+					return c.answer("", false)
 				}
 				cfg.SherpaOnnxPath = sherpaPath
 				modelPath, err := helpers.EnsureSenseVoiceModel()
 				if err != nil {
-					helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("❌ SenseVoice model: %s", markdown.EscapeHTML(err.Error())), tele.ModeHTML)
-					return c.Respond()
+					helpers.RetryEdit(bot, c.msg, fmt.Sprintf("❌ SenseVoice model: %s", markdown.EscapeHTML(err.Error())), helpers.SendOpts{HTML: true})
+					return c.answer("", false)
 				}
 				cfg.SenseVoiceModelPath = modelPath
 			}
@@ -1015,35 +1036,35 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 					}
 				}
 				if whisperPath == "" {
-					helpers.RetryEdit(bot, c.Message(), "❌ whisper.cpp not found. Install: `yay -S whisper.cpp-cuda`", tele.ModeHTML)
-					return c.Respond()
+					helpers.RetryEdit(bot, c.msg, "❌ whisper.cpp not found. Install: `yay -S whisper.cpp-cuda`", helpers.SendOpts{HTML: true})
+					return c.answer("", false)
 				}
 				cfg.WhisperPath = whisperPath
-				helpers.RetryEdit(bot, c.Message(), "⏳ Checking whisper model...", tele.ModeHTML)
+				helpers.RetryEdit(bot, c.msg, "⏳ Checking whisper model...", helpers.SendOpts{HTML: true})
 				modelPath, err := helpers.EnsureWhisperModel()
 				if err != nil {
-					helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("❌ Whisper model: %s", markdown.EscapeHTML(err.Error())), tele.ModeHTML)
-					return c.Respond()
+					helpers.RetryEdit(bot, c.msg, fmt.Sprintf("❌ Whisper model: %s", markdown.EscapeHTML(err.Error())), helpers.SendOpts{HTML: true})
+					return c.answer("", false)
 				}
 				cfg.ModelPath = modelPath
 			}
 			if engine == "api" {
 				if cfg.VoiceAPIBaseURL == "" {
-					return c.Respond(&tele.CallbackResponse{Text: "❌ Run `tg-cli voice` to configure the API engine first"})
+					return c.answer("❌ Run `tg-cli voice` to configure the API engine first", false)
 				}
 			}
 			cfg.VoiceEngine = engine
 			if err := config.SaveAppConfig(cfg); err != nil {
-				return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save"})
+				return c.answer("❌ Failed to save", false)
 			}
 			text := buildVoiceText(cfg)
 			menu := buildVoiceMenu(engine, cfg.VoiceAPIBaseURL != "")
-			if IsSettingsMenu(bs, c.Message().ID) {
+			if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
 				appendBackButton(menu)
 			}
-			c.Edit(text, menu)
+			helpers.RetryEdit(c.bot, c.msg, text, helpers.SendOpts{Markup: menu})
 			logger.Info(fmt.Sprintf("Voice engine changed to: %s", engine))
-			return c.Respond(&tele.CallbackResponse{Text: "✅ Engine: " + engine})
+			return c.answer("✅ Engine: "+engine, false)
 		}
 		if strings.HasPrefix(data, "lang:") {
 			lang := strings.TrimPrefix(data, "lang:")
@@ -1053,7 +1074,7 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				cfg.Language = lang
 			}
 			if err := config.SaveAppConfig(cfg); err != nil {
-				return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save"})
+				return c.answer("❌ Failed to save", false)
 			}
 			engine := cfg.VoiceEngine
 			if engine == "" {
@@ -1061,12 +1082,12 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 			}
 			text := buildVoiceText(cfg)
 			menu := buildVoiceMenu(engine, cfg.VoiceAPIBaseURL != "")
-			if IsSettingsMenu(bs, c.Message().ID) {
+			if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
 				appendBackButton(menu)
 			}
-			c.Edit(text, menu)
+			helpers.RetryEdit(c.bot, c.msg, text, helpers.SendOpts{Markup: menu})
 			logger.Info(fmt.Sprintf("Voice language changed to: %s", lang))
-			return c.Respond(&tele.CallbackResponse{Text: "✅ Language: " + lang})
+			return c.answer("✅ Language: "+lang, false)
 		}
 		if strings.HasPrefix(data, "model:") {
 			modelName := strings.TrimPrefix(data, "model:")
@@ -1080,9 +1101,9 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				}
 			}
 			if !found {
-				return c.Respond(&tele.CallbackResponse{Text: "❌ Unknown model"})
+				return c.answer("❌ Unknown model", false)
 			}
-			helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("⏳ Checking whisper model %s...", markdown.EscapeHTML(selected.Name)), tele.ModeHTML)
+			helpers.RetryEdit(bot, c.msg, fmt.Sprintf("⏳ Checking whisper model %s...", markdown.EscapeHTML(selected.Name)), helpers.SendOpts{HTML: true})
 			modelsDir := filepath.Join(config.GetConfigDir(), "models")
 			home, _ := os.UserHomeDir()
 			systemModelsDir := filepath.Join(home, ".local", "share", "whisper.cpp", "models")
@@ -1095,17 +1116,17 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				modelPath = filepath.Join(systemModelsDir, selected.Filename)
 				modelURL := fmt.Sprintf("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/%s", selected.Filename)
 				if err := os.MkdirAll(systemModelsDir, 0755); err != nil {
-					helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("❌ Failed to create dir: %s", markdown.EscapeHTML(err.Error())), tele.ModeHTML)
-					return c.Respond()
+					helpers.RetryEdit(bot, c.msg, fmt.Sprintf("❌ Failed to create dir: %s", markdown.EscapeHTML(err.Error())), helpers.SendOpts{HTML: true})
+					return c.answer("", false)
 				}
 				if err := helpers.DownloadFile(modelPath, modelURL); err != nil {
-					helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("❌ Download failed: %s", markdown.EscapeHTML(err.Error())), tele.ModeHTML)
-					return c.Respond()
+					helpers.RetryEdit(bot, c.msg, fmt.Sprintf("❌ Download failed: %s", markdown.EscapeHTML(err.Error())), helpers.SendOpts{HTML: true})
+					return c.answer("", false)
 				}
 			}
 			cfg.ModelPath = modelPath
 			if err := config.SaveAppConfig(cfg); err != nil {
-				return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save"})
+				return c.answer("❌ Failed to save", false)
 			}
 			engine := cfg.VoiceEngine
 			if engine == "" {
@@ -1113,34 +1134,34 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 			}
 			text := buildVoiceText(cfg)
 			menu := buildVoiceMenu(engine, cfg.VoiceAPIBaseURL != "")
-			if IsSettingsMenu(bs, c.Message().ID) {
+			if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
 				appendBackButton(menu)
 			}
-			c.Edit(text, menu)
+			helpers.RetryEdit(c.bot, c.msg, text, helpers.SendOpts{Markup: menu})
 			logger.Info(fmt.Sprintf("Whisper model changed to: %s path=%s", selected.Name, modelPath))
-			return c.Respond(&tele.CallbackResponse{Text: "✅ Model: " + selected.Name})
+			return c.answer("✅ Model: "+selected.Name, false)
 		}
-		return c.Respond()
+		return c.answer("", false)
 	})
 
-	bot.Handle(&tele.Btn{Unique: "cron_delete"}, func(c tele.Context) error {
-		jobID := c.Data()
+	h.add("cron_delete", func(c *incoming) error {
+		jobID := c.data
 		if bs.CronJobs.Remove(jobID) {
-			c.Respond(&tele.CallbackResponse{Text: "✅ Job deleted"})
+			c.answer("✅ Job deleted", false)
 			logger.Info(fmt.Sprintf("Cron job deleted via TG: id=%s", jobID[:8]))
 			jobs := bs.CronJobs.All()
 			if len(jobs) == 0 {
-				if IsSettingsMenu(bs, c.Message().ID) {
-					menu := &tele.ReplyMarkup{}
+				if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
+					menu := &tg.ReplyInlineMarkup{}
 					appendBackButton(menu)
-					return c.Edit("⏰ <b>Cron Jobs</b>\n\nNo cron jobs configured.", menu, tele.ModeHTML)
+					return helpers.RetryEdit(c.bot, c.msg, "⏰ <b>Cron Jobs</b>\n\nNo cron jobs configured.", helpers.SendOpts{HTML: true, Markup: menu})
 				}
-				return c.Edit("📋 No cron jobs configured.")
+				return helpers.RetryEdit(c.bot, c.msg, "📋 No cron jobs configured.")
 			}
 			var text strings.Builder
 			text.WriteString("📋 <b>Cron Jobs</b>\n\n")
-			markup := &tele.ReplyMarkup{}
-			var rows []tele.Row
+			markup := &tg.ReplyInlineMarkup{}
+			var rows []tg.KeyboardInlineButtonRow
 			for _, j := range jobs {
 				modeIcon := "🖥️"
 				if j.Mode == "inject" {
@@ -1168,142 +1189,140 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				if j.Name != "" {
 					btnLabel = "🗑 " + j.Name
 				}
-				rows = append(rows, markup.Row(markup.Data(btnLabel, "cron_delete", j.ID)))
+				rows = append(rows, helpers.Row(helpers.Button(btnLabel, "cron_delete", j.ID)))
 			}
 			fullText := text.String()
 			chunks := helpers.SplitBody(fullText, 3900)
 			if len(chunks) <= 1 {
-				markup.Inline(rows...)
-				if IsSettingsMenu(bs, c.Message().ID) {
+				markup = helpers.Keyboard(rows...)
+				if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
 					appendBackButton(markup)
 				}
-				return c.Edit(fullText, markup, tele.ModeHTML)
+				return helpers.RetryEdit(c.bot, c.msg, fullText, helpers.SendOpts{HTML: true, Markup: markup})
 			}
 			kb := helpers.BuildPageKeyboardWithExtra(1, len(chunks), rows)
-			if IsSettingsMenu(bs, c.Message().ID) {
+			if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
 				appendBackButton(kb)
 			}
-			sent, err := helpers.RetrySend(bot, c.Chat(), chunks[0]+fmt.Sprintf("\n\n📄 1/%d", len(chunks)), inTopic(topicOf(c.Message()), kb, tele.ModeHTML)...)
+			sent, err := helpers.RetrySend(bot, c.chatID, chunks[0]+fmt.Sprintf("\n\n📄 1/%d", len(chunks)), helpers.SendOpts{TopicID: c.topicID, HTML: true, Markup: kb})
 			if err != nil {
 				return err
 			}
-			bs.Pages.Store(helpers.MessageChatID(sent, c.Chat()), sent.ID, "", &stores.PageEntry{Chunks: chunks, PermRows: rows})
+			bs.Pages.Store(c.chatID, sent, "", &stores.PageEntry{TopicID: c.topicID, Chunks: chunks, PermRows: rows})
 			return nil
 		}
-		c.Respond(&tele.CallbackResponse{Text: "❌ Job not found"})
+		c.answer("❌ Job not found", false)
 		return nil
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "mailbox_bind"}, func(c tele.Context) error {
-		chatID := c.Message().Chat.ID
+	h.add("mailbox_bind", func(c *incoming) error {
+		chatID := c.chatID
 		if err := config.UpdateRoutes(func(routes *config.Routes) bool {
 			routes.MailboxChatID = chatID
 			return true
 		}); err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save"})
+			return c.answer("❌ Failed to save", false)
 		}
 		logger.Info(fmt.Sprintf("Mailbox group bound: chat=%d", chatID))
-		if IsSettingsMenu(bs, c.Message().ID) {
-			menu := &tele.ReplyMarkup{}
-			menu.Inline(menu.Row(menu.Data("✅ Bound (click to unbind)", "mailbox_unbind")))
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
+			menu := helpers.Keyboard(helpers.Row(helpers.Button("✅ Bound (click to unbind)", "mailbox_unbind")))
 			appendBackButton(menu)
-			c.Bot().Edit(c.Message(), fmt.Sprintf("📬 <b>Mailbox Group</b>\nStatus: ✅ Bound as mailbox group\nChat ID: %d", chatID), menu, tele.ModeHTML)
-			return c.Respond(&tele.CallbackResponse{Text: "✅ Bound"})
+			helpers.RetryEdit(c.bot, c.msg, fmt.Sprintf("📬 <b>Mailbox Group</b>\nStatus: ✅ Bound as mailbox group\nChat ID: %d", chatID), helpers.SendOpts{HTML: true, Markup: menu})
+			return c.answer("✅ Bound", false)
 		}
-		c.Respond(&tele.CallbackResponse{Text: "✅ Bound"})
-		menu := &tele.ReplyMarkup{}
-		menu.Inline(menu.Row(menu.Data("✅ Bound (click to unbind)", "mailbox_unbind")))
-		return c.Edit(fmt.Sprintf("📬 Mailbox Group\nStatus: ✅ Bound as mailbox group\nChat ID: %d", chatID), menu)
+		c.answer("✅ Bound", false)
+		menu := helpers.Keyboard(helpers.Row(helpers.Button("✅ Bound (click to unbind)", "mailbox_unbind")))
+		return helpers.RetryEdit(c.bot, c.msg, fmt.Sprintf("📬 Mailbox Group\nStatus: ✅ Bound as mailbox group\nChat ID: %d", chatID), helpers.SendOpts{Markup: menu})
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "mailbox_unbind"}, func(c tele.Context) error {
+	h.add("mailbox_unbind", func(c *incoming) error {
 		if err := config.UpdateRoutes(func(routes *config.Routes) bool {
 			routes.MailboxChatID = 0
 			return true
 		}); err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Failed to save"})
+			return c.answer("❌ Failed to save", false)
 		}
 		logger.Info("Mailbox group unbound")
-		if IsSettingsMenu(bs, c.Message().ID) {
-			chatID := c.Message().Chat.ID
-			menu := &tele.ReplyMarkup{}
-			menu.Inline(menu.Row(menu.Data("📬 Bind as mailbox group", "mailbox_bind")))
+		if IsSettingsMenu(bs, c.chatID, c.msg.ID) {
+			chatID := c.chatID
+			menu := helpers.Keyboard(helpers.Row(helpers.Button("📬 Bind as mailbox group", "mailbox_bind")))
 			appendBackButton(menu)
-			c.Bot().Edit(c.Message(), fmt.Sprintf("📬 <b>Mailbox Group</b>\nStatus: Not bound\nChat ID: %d", chatID), menu, tele.ModeHTML)
-			return c.Respond(&tele.CallbackResponse{Text: "Unbound"})
+			helpers.RetryEdit(c.bot, c.msg, fmt.Sprintf("📬 <b>Mailbox Group</b>\nStatus: Not bound\nChat ID: %d", chatID), helpers.SendOpts{HTML: true, Markup: menu})
+			return c.answer("Unbound", false)
 		}
-		c.Respond(&tele.CallbackResponse{Text: "Unbound"})
-		chatID := c.Message().Chat.ID
-		menu := &tele.ReplyMarkup{}
-		menu.Inline(menu.Row(menu.Data("📬 Bind as mailbox group", "mailbox_bind")))
-		return c.Edit(fmt.Sprintf("📬 Mailbox Group\nStatus: Not bound\nChat ID: %d", chatID), menu)
+		c.answer("Unbound", false)
+		chatID := c.chatID
+		menu := helpers.Keyboard(helpers.Row(helpers.Button("📬 Bind as mailbox group", "mailbox_bind")))
+		return helpers.RetryEdit(c.bot, c.msg, fmt.Sprintf("📬 Mailbox Group\nStatus: Not bound\nChat ID: %d", chatID), helpers.SendOpts{Markup: menu})
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "settings"}, func(c tele.Context) error {
+	h.add("settings", func(c *incoming) error {
 		// Answer first: a submenu render can take seconds and Telegram's callback timeout would leave the click without a reaction.
-		c.Respond()
-		RenderSettingsSubmenu(bs, c.Message(), c.Data())
+		c.answer("", false)
+		RenderSettingsSubmenu(bs, c.msg, c.data)
 		return nil
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "settings_perm"}, func(c tele.Context) error {
-		action := c.Data()
-		val, ok := bs.SettingsMenuMsgs.Load(c.Message().ID)
+	h.add("settings_perm", func(c *incoming) error {
+		action := c.data
+		val, ok := bs.SettingsMenuMsgs.Load(stores.MessageKey(c.chatID, c.msg.ID))
 		if !ok {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Session expired"})
+			return c.answer("❌ Session expired", false)
 		}
 		tmuxStr, _ := val.(string)
 		target, err := injector.ParseTarget(tmuxStr)
 		if err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: "❌ Invalid target"})
+			return c.answer("❌ Invalid target", false)
 		}
 		if action == "status" {
 			mode, _, err := helpers.DetectPermMode(target)
 			if err != nil {
-				return c.Respond(&tele.CallbackResponse{Text: fmt.Sprintf("❌ %v", err)})
+				return c.answer(fmt.Sprintf("❌ %v", err), false)
 			}
-			return c.Respond(&tele.CallbackResponse{Text: fmt.Sprintf("Current: %s", mode)})
+			return c.answer(fmt.Sprintf("Current: %s", mode), false)
 		}
 		finalMode, err := helpers.SwitchPermMode(target, action)
 		if err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: fmt.Sprintf("❌ %v", err)})
+			return c.answer(fmt.Sprintf("❌ %v", err), false)
 		}
 		menu := buildPermSubMenu(finalMode, helpers.DetectBackend(tmuxStr) == "agy")
-		bs.SettingsMenuMsgs.Store(c.Message().ID, tmuxStr)
+		bs.SettingsMenuMsgs.Store(stores.MessageKey(c.chatID, c.msg.ID), tmuxStr)
 		appendBackButton(menu)
-		helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("🔒 <b>Permission Mode</b>\n📟 %s\nCurrent: %s", notify.FormatPaneID(tmuxStr), finalMode), menu, tele.ModeHTML)
-		return c.Respond(&tele.CallbackResponse{Text: "✅ " + finalMode})
+		helpers.RetryEdit(bot, c.msg, fmt.Sprintf("🔒 <b>Permission Mode</b>\n📟 %s\nCurrent: %s", notify.FormatPaneID(tmuxStr), finalMode), helpers.SendOpts{HTML: true, Markup: menu})
+		return c.answer("✅ "+finalMode, false)
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "settings_displayname"}, func(c tele.Context) error {
-		if c.Data() == "set" {
-			helpers.RetryEdit(bot, c.Message(), "👤 <b>Display Name</b>\n\nReply to this message with your desired display name:", tele.ModeHTML)
-			bs.SettingsMenuMsgs.Store(c.Message().ID, "displayname")
-			return c.Respond(&tele.CallbackResponse{Text: "Reply with name"})
+	h.add("settings_displayname", func(c *incoming) error {
+		if c.data == "set" {
+			helpers.RetryEdit(bot, c.msg, "👤 <b>Display Name</b>\n\nReply to this message with your desired display name:", helpers.SendOpts{HTML: true})
+			bs.SettingsMenuMsgs.Store(stores.MessageKey(c.chatID, c.msg.ID), "displayname")
+			return c.answer("Reply with name", false)
 		}
-		return c.Respond()
+		return c.answer("", false)
 	})
 
-	bot.Handle(&tele.InlineButton{Unique: "settings_bind"}, func(c tele.Context) error {
+	h.add("settings_bind", func(c *incoming) error {
 		sessions := bs.SessionState.All()
 		if len(sessions) == 0 {
-			return c.Respond(&tele.CallbackResponse{Text: "No active sessions"})
+			return c.answer("No active sessions", false)
 		}
 		// Answer first: a supergroup needs a getChat request before the edit.
-		c.Respond()
-		chat := c.Message().Chat
-		topicID := c.Message().ThreadID
+		c.answer("", false)
+		chat := c.chatID
+		title := c.title
+		topicID := c.topicID
 		forum := false
-		if chat.Type == tele.ChatSuperGroup {
-			chatInfo, err := helpers.FetchChatInfo(bot, chat.ID)
+		if constant.TDLibPeerID(chat).IsChannel() {
+			chatInfo, err := helpers.FetchChatInfo(bot, chat)
 			if err != nil {
-				helpers.RetryEdit(bot, c.Message(), "❌ "+markdown.EscapeHTML(err.Error()), tele.ModeHTML)
+				helpers.RetryEdit(bot, c.msg, "❌ "+markdown.EscapeHTML(err.Error()), helpers.SendOpts{HTML: true})
 				return nil
 			}
 			forum = chatInfo.IsForum
+			title = chatInfo.Title
 		}
-		sel := &tele.ReplyMarkup{}
-		var rows []tele.Row
+		sel := &tg.ReplyInlineMarkup{}
+		var rows []tg.KeyboardInlineButtonRow
 		var items []BindMenuItem
 		idx := 1
 		for sid, info := range sessions {
@@ -1321,85 +1340,83 @@ func RegisterCallbackHandlers(bs *types.BotState) {
 				cwdStr = " " + notify.CompressPath(info.CWD)
 			}
 			items = append(items, BindMenuItem{Key: key, Label: label})
-			rows = append(rows, sel.Row(sel.Data(fmt.Sprintf("🔗 %d: %s%s", idx, label, cwdStr), "bind_select", fmt.Sprintf("%d", idx))))
+			rows = append(rows, helpers.Row(helpers.Button(fmt.Sprintf("🔗 %d: %s%s", idx, label, cwdStr), "bind_select", fmt.Sprintf("%d", idx))))
 			idx++
 		}
 		if len(items) == 0 {
-			helpers.RetryEdit(bot, c.Message(), "❌ No named sessions to bind. Name a session first with /bot_name.", tele.ModeHTML)
+			helpers.RetryEdit(bot, c.msg, "❌ No named sessions to bind. Name a session first with /bot_name.", helpers.SendOpts{HTML: true})
 			return nil
 		}
-		sel.Inline(rows...)
+		sel = helpers.Keyboard(rows...)
 		appendBackButton(sel)
-		bs.BindMenuItems.Store(c.Message().ID, BindMenuContext{Items: items, ChatID: chat.ID, TopicID: topicID, Forum: forum, Title: chat.Title})
-		helpers.RetryEdit(bot, c.Message(), "Select a session to bind to this group:", sel, tele.ModeHTML)
+		bs.BindMenuItems.Store(stores.MessageKey(c.chatID, c.msg.ID), BindMenuContext{Items: items, ChatID: chat, TopicID: topicID, Forum: forum, Title: title})
+		helpers.RetryEdit(bot, c.msg, "Select a session to bind to this group:", helpers.SendOpts{HTML: true, Markup: sel})
 		return nil
 	})
 
 	// "vretry" callback: a per-engine retry button on the voice status message in its failed state.
 	// Payload is "<engine>|<replyToID>|<threadID>", captured at failure time so the original routing is
 	// restored. The handler edits that same status message in place through the retry.
-	bot.Handle(&tele.InlineButton{Unique: "vretry"}, func(c tele.Context) error {
+	h.add("vretry", func(c *incoming) error {
 		// A6: clear the client spinner BEFORE the (possibly minutes-long) transcription behind the
 		// handler-level FIFO queue (audio_status.go).
-		c.Respond()
-		parts := strings.SplitN(c.Data(), "|", 3)
-		if len(parts) != 3 {
-			_, err := helpers.RetryEdit(bot, c.Message(), "❌ Invalid retry data.", tele.ModeHTML)
+		c.answer("", false)
+		parts := strings.SplitN(c.data, "|", 4)
+		if len(parts) < 3 {
+			err := helpers.ClearKeyboard(bot, c.msg, "❌ Invalid retry data.")
 			return err
 		}
 		engine := parts[0]
 		replyToID, _ := strconv.Atoi(parts[1])
 		threadID, _ := strconv.Atoi(parts[2])
-		// V is the ORIGINAL audio message (with media, no nested ReplyTo — Telegram strips it).
-		V := c.Callback().Message.ReplyTo
-		if V == nil || (V.Voice == nil && V.Audio == nil && V.Document == nil) {
-			_, err := helpers.RetryEdit(bot, c.Message(), "❌ Original audio unavailable, please resend.", tele.ModeHTML)
-			return err
+		// Read the original voice from the status and retain its routing
+		// coordinates, even if the current binding has since changed.
+		v := c.reply
+		if v == nil || messageKind(v) == "photo" {
+			return helpers.ClearKeyboard(bot, c.msg, "❌ Original audio unavailable, please resend.")
 		}
-		var fileID, ext string
-		switch {
-		case V.Voice != nil:
-			fileID, ext = V.Voice.FileID, "ogg"
-		case V.Audio != nil:
-			fileID, ext = V.Audio.FileID, audioExt(V.Audio.FileName, V.Audio.MIME)
-		case V.Document != nil:
-			fileID, ext = V.Document.FileID, audioExt(V.Document.FileName, V.Document.MIME)
+		fileID, name, mime, err := mediaFile(v)
+		if err != nil {
+			return helpers.ClearKeyboard(bot, c.msg, "❌ Original audio unavailable, please resend.")
 		}
-		// Observability marker distinguishing this REAL vretry retry path (forced engine) from the
-		// /test/callback synthetic echo, which never reaches this handler.
+		ext := audioExt(name, mime)
+		if messageKind(v) == "voice" {
+			ext = "ogg"
+		}
+		original := &incoming{bot: bot, msg: v, chatID: c.chatID, senderID: c.senderID, topicID: threadID}
+		if len(parts) == 4 {
+			original.audioRoute = parts[3]
+		}
+		if replyToID > 0 {
+			original.reply, err = bot.ReadMessage(bot.Context, c.chatID, replyToID, 0)
+			if err != nil {
+				return helpers.ClearKeyboard(bot, c.msg, "❌ Original message unavailable.")
+			}
+		}
 		logger.Info(fmt.Sprintf("vretry: retrying with forced engine=%s", engine))
-		// A9: copy the struct (keeps V.ID, Chat, Sender, media) — do NOT build a fresh tele.Message, a
-		// zero ID would drop reply_to on a further failure and misrecord pending.
-		m := *V
-		if replyToID <= 0 {
-			m.ReplyTo = nil
-		} else {
-			m.ReplyTo = &tele.Message{ID: replyToID, Chat: m.Chat}
-		}
-		m.ThreadID = threadID
-		synth := bot.NewContext(tele.Update{Message: &m})
 		cfg, _ := config.LoadAppConfig()
-		return handleAudioTranscription(bs, synth, bot, fileID, ext, cfg.VoicePrefix, engine, c.Message())
+		return handleAudioTranscription(bs, original, bot, fileID, ext, cfg.VoicePrefix, engine, c.msg)
 	})
 
-	bot.Handle(&tele.Btn{Unique: "upgrade"}, func(c tele.Context) error {
-		tmuxTarget := c.Data()
+	h.add("upgrade", func(c *incoming) error {
+		tmuxTarget := c.data
 		logger.Info(fmt.Sprintf("Upgrade callback: target=%s", tmuxTarget))
 		if helpers.IsSessionRunning(bs.HookRunning, tmuxTarget) {
-			return c.Respond(&tele.CallbackResponse{Text: "⚠️ Session is busy. Wait for idle before upgrading."})
+			return c.answer("⚠️ Session is busy. Wait for idle before upgrading.", false)
 		}
-		helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("🔄 Upgrading CC...\n📟 %s", notify.FormatPaneID(tmuxTarget)), tele.ModeHTML)
+		helpers.RetryEdit(bot, c.msg, fmt.Sprintf("🔄 Upgrading CC...\n📟 %s", notify.FormatPaneID(tmuxTarget)), helpers.SendOpts{HTML: true})
 		go func() {
 			if err := doUpgradeSession(bs, tmuxTarget); err != nil {
 				logger.Error(fmt.Sprintf("doUpgradeSession failed: %v", err))
-				helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("❌ Upgrade failed: %s\n📟 %s", err.Error(), notify.FormatPaneID(tmuxTarget)), tele.ModeHTML)
+				helpers.RetryEdit(bot, c.msg, fmt.Sprintf("❌ Upgrade failed: %s\n📟 %s", err.Error(), notify.FormatPaneID(tmuxTarget)), helpers.SendOpts{HTML: true})
 				return
 			}
-			helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("✅ CC restarted\n📟 %s", notify.FormatPaneID(tmuxTarget)), tele.ModeHTML)
+			helpers.RetryEdit(bot, c.msg, fmt.Sprintf("✅ CC restarted\n📟 %s", notify.FormatPaneID(tmuxTarget)), helpers.SendOpts{HTML: true})
 		}()
-		return c.Respond()
+		return c.answer("", false)
 	})
-	registerRewindCallbacks(bs)
-	registerMediaCallbacks(bs)
-	registerBusyInterruptCallback(bs)
+	registerRewindCallbacks(bs, h)
+	registerMediaCallbacks(bs, h)
+	registerBusyInterruptCallback(bs, h)
+	return h
 }

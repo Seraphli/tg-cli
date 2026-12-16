@@ -10,7 +10,9 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
+	"github.com/gotd/td/tg"
 )
 
 // setupTestConfig isolates HOME (retainVoiceFile ignores any config-dir override — IRON RULE A5 — and
@@ -41,16 +43,12 @@ func writeTempFile(t *testing.T, content string) string {
 	return f.Name()
 }
 
-// newAudioCtx builds a synthetic tele.Context for a private-chat audio message replying to msg 777 on
-// thread 42 — the reply target/thread that sendTranscriptionFailure's vretry button must capture.
-func newAudioCtx(bot *tele.Bot) tele.Context {
-	msg := &tele.Message{
-		ID:       555,
-		Chat:     &tele.Chat{ID: 1, Type: tele.ChatPrivate},
-		ReplyTo:  &tele.Message{ID: 777, Chat: &tele.Chat{ID: 1}},
-		ThreadID: 42,
-	}
-	return bot.NewContext(tele.Update{Message: msg})
+func newAudioCtx(bot *telegram.Client) *incoming {
+	m := tgfake.Text(1, 555, 42, "")
+	m.ReplyTo = &tg.MessageReplyHeader{ForumTopic: true, ReplyToMsgID: 777, ReplyToTopID: 42}
+	c := messageContext(bot, m)
+	c.reply = telegram.MessageAt(1, 777)
+	return c
 }
 
 func TestHandleAudioTranscription_FailureCarriesRetryMarkup(t *testing.T) {
@@ -64,7 +62,9 @@ func TestHandleAudioTranscription_FailureCarriesRetryMarkup(t *testing.T) {
 		assertAudioQueueEmpty(t)
 		setupTestConfig(t, localCfg)
 		bot, tc := newTrackingBot(t)
-		downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return "", errors.New("boom download") }
+		downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+			return "", errors.New("boom download")
+		}
 		if err := handleAudioTranscription(&types.BotState{}, newAudioCtx(bot), bot, "file1", "ogg", "🗣️", "", nil); err != nil {
 			t.Fatalf("handleAudioTranscription: %v", err)
 		}
@@ -93,7 +93,9 @@ func TestHandleAudioTranscription_FailureCarriesRetryMarkup(t *testing.T) {
 		pinStatusClock(t)
 		setupTestConfig(t, localCfg)
 		bot, tc := newTrackingBot(t)
-		downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
+		downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+			return writeTempFile(t, "audio-bytes"), nil
+		}
 		transcribeFn = func(path string) (string, string, error) { return "", "whisper", errors.New("boom transcribe") }
 		if err := handleAudioTranscription(&types.BotState{}, newAudioCtx(bot), bot, "file1", "ogg", "🗣️", "", nil); err != nil {
 			t.Fatalf("handleAudioTranscription: %v", err)
@@ -126,7 +128,9 @@ func TestHandleAudioTranscription_FailureCarriesRetryMarkup(t *testing.T) {
 		pinStatusClock(t)
 		setupTestConfig(t, localCfg)
 		bot, tc := newTrackingBot(t)
-		downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
+		downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+			return writeTempFile(t, "audio-bytes"), nil
+		}
 		transcribeFn = func(path string) (string, string, error) { return "", "whisper", nil }
 		if err := handleAudioTranscription(&types.BotState{}, newAudioCtx(bot), bot, "file1", "ogg", "🗣️", "", nil); err != nil {
 			t.Fatalf("handleAudioTranscription: %v", err)
@@ -159,7 +163,9 @@ func TestHandleAudioTranscription_FailureCarriesRetryMarkup(t *testing.T) {
 		pinStatusClock(t)
 		setupTestConfig(t, config.AppConfig{VoiceEngine: "api", VoiceAPIBaseURL: "https://stt.example", WhisperPath: "/bin/whisper", ModelPath: "/models/w", SherpaOnnxPath: "/bin/sherpa", SenseVoiceModelPath: "/models/sv"})
 		bot, tc := newTrackingBot(t)
-		downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
+		downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+			return writeTempFile(t, "audio-bytes"), nil
+		}
 		transcribeFn = func(path string) (string, string, error) { return "", "api", errors.New("boom api") }
 		if err := handleAudioTranscription(&types.BotState{}, newAudioCtx(bot), bot, "file1", "ogg", "🗣️", "", nil); err != nil {
 			t.Fatalf("handleAudioTranscription: %v", err)
@@ -189,7 +195,9 @@ func TestHandleAudioTranscription_FailureCarriesRetryMarkup(t *testing.T) {
 		assertAudioQueueEmpty(t)
 		setupTestConfig(t, noLocalCfg)
 		bot, tc := newTrackingBot(t)
-		downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return "", errors.New("boom download") }
+		downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+			return "", errors.New("boom download")
+		}
 		if err := handleAudioTranscription(&types.BotState{}, newAudioCtx(bot), bot, "file1", "ogg", "🗣️", "", nil); err != nil {
 			t.Fatalf("handleAudioTranscription: %v", err)
 		}
@@ -210,8 +218,8 @@ func TestHandleAudioTranscription_FailureCarriesRetryMarkup(t *testing.T) {
 		if final["text"] != "❌ boom download (no transcription engine configured to retry with)" {
 			t.Errorf("final edit text = %q, want exactly %q", final["text"], "❌ boom download (no transcription engine configured to retry with)")
 		}
-		if final["reply_markup"] != "{}" {
-			t.Errorf("final edit reply_markup = %q, want exactly %q (no buttons, markup still explicit per SPEC section 2 — R3: Contains/!Contains could pass even if markup were omitted entirely, which SPEC forbids)", final["reply_markup"], "{}")
+		if final["reply_markup"] != "" {
+			t.Errorf("final edit reply_markup = %q, want %q (no buttons)", final["reply_markup"], "")
 		}
 	})
 }
@@ -229,13 +237,15 @@ func TestHandleAudioTranscription_SuccessHandsOff(t *testing.T) {
 	origDL, origTF, origPUI := downloadAudio, transcribeFn, processUserInputFn
 	t.Cleanup(func() { downloadAudio, transcribeFn, processUserInputFn = origDL, origTF, origPUI })
 
-	downloadAudio = func(b *tele.Bot, fileID, ext string) (string, error) { return writeTempFile(t, "audio-bytes"), nil }
+	downloadAudio = func(b *telegram.Client, _ *incoming, fileID, ext string) (string, error) {
+		return writeTempFile(t, "audio-bytes"), nil
+	}
 	transcribeFn = func(path string) (string, string, error) { return "hello world", "whisper", nil }
 
 	var gotText, gotPrefix string
 	var gotIsVoice bool
 	var called int
-	processUserInputFn = func(bs *types.BotState, c tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
+	processUserInputFn = func(bs *types.BotState, c *incoming, bot *telegram.Client, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
 		called++
 		gotText, gotIsVoice, gotPrefix = text, isVoice, voicePrefix
 		return nil
@@ -281,8 +291,8 @@ func TestHandleAudioTranscription_SuccessHandsOff(t *testing.T) {
 	if editParams["text"] != "🗣️ hello world" {
 		t.Errorf("2nd call (final edit) text = %q, want exactly %q", editParams["text"], "🗣️ hello world")
 	}
-	if editParams["reply_markup"] != "{}" {
-		t.Errorf("2nd call (final edit) reply_markup = %q, want exactly %q (no buttons)", editParams["reply_markup"], "{}")
+	if editParams["reply_markup"] != "" {
+		t.Errorf("2nd call (final edit) reply_markup = %q, want exactly %q (no buttons)", editParams["reply_markup"], "")
 	}
 
 	data, err := os.ReadFile(logPath)
@@ -296,7 +306,12 @@ func TestHandleAudioTranscription_SuccessHandsOff(t *testing.T) {
 	if !strings.Contains(log, "duration=") {
 		t.Errorf("missing the duration field in the success log, log=%q", log)
 	}
-	if !strings.Contains(log, "text=hello world") {
-		t.Errorf("missing the transcribed text in the success log, log=%q", log)
+	for _, line := range strings.Split(log, "\n") {
+		if strings.Contains(line, "[INFO]") && strings.Contains(line, "hello world") {
+			t.Fatal("transcript leaked into non-debug logs")
+		}
+	}
+	if !strings.Contains(log, `"text":"🗣️ hello world"`) {
+		t.Fatal("debug receipt lost the final transcript")
 	}
 }

@@ -39,7 +39,7 @@ pane_log "[capture_pane] AFTER test"
     local rc=$?
     $TMUX_TEST kill-session -t "=$session" 2>/dev/null || true
     if [ -n "$topic" ]; then
-      capture_telegram closeForumTopic "$(jq -n --argjson chat "$forum" --argjson topic "$topic" \
+      capture_telegram deleteForumTopic "$(jq -n --argjson chat "$forum" --argjson topic "$topic" \
         '{chat_id:$chat,message_thread_id:$topic}')" >/dev/null || true
     fi
     return "$rc"
@@ -59,7 +59,7 @@ pane_log "[capture_pane] AFTER test"
     local offset="$1" method="$2" message="$3"
     e2e_tg_receipts_since "$offset" | jq -ces --arg method "$method" --argjson msg "$message" \
       --argjson chat "$forum" --argjson topic "$topic" '
-        map(select(.method==$method and .http==200 and .ok==true and (.result | type)=="object")
+        map(select(.method==$method and .ok==true and (.result | type)=="object")
           | select(.result.chat.id==$chat and .result.message_thread_id==$topic)
           | select(($msg==0 or .result.message_id==$msg) and
             (.request.rich_message.html | strings | startswith("📺 Pane Capture<br>"))))
@@ -92,7 +92,7 @@ PY
       grep -Fq "$tail_marker" "$evidence/pane.txt"
   }
   capture_wait "deterministic terminal text" capture_pane_ready
-  topic="$(capture_telegram createForumTopic "$(jq -n --argjson chat "$forum" --arg name "Capture E2E $E2E_RUN_ID" \
+  topic="$(capture_telegram createForumTopic "$(jq -n --argjson chat "$forum" --arg name "$E2E_RUN_ID Capture" \
     '{chat_id:$chat,name:$name}')" | jq -er '.result.message_thread_id')"
   reply_text="📟 $target"
   anchor="$(capture_telegram sendMessage "$(jq -n --argjson chat "$forum" --argjson topic "$topic" --arg text "$reply_text" \
@@ -141,7 +141,7 @@ for number, page in enumerate(pages, 1):
     assert request.startswith("📺 Pane Capture<br>") and len(request.encode()) <= 32_000, page
     body.append(html.unescape(request.removeprefix("📺 Pane Capture<br>").replace("<br>", "\n")))
     result = receipt["result"]
-    text = "\n".join(block["text"] for block in result["rich_message"]["blocks"] if block["type"] == "paragraph")
+    text = "\n".join(block["text"] for block in result["rich_message"]["blocks"] if block["type"] == "*tg.PageBlockParagraph")
     assert text.startswith("📺 Pane Capture\n"), page
     delivered.extend(line for line in text.removeprefix("📺 Pane Capture\n").splitlines() if line)
     labels = [button["text"] for row in result["reply_markup"]["inline_keyboard"] for button in row]
@@ -156,8 +156,8 @@ PY
   done
 
   legacy_text='📺 Pane Capture — ordinary HTML conversion'
-  capture_telegram editMessageText "$(jq -n --argjson chat "$forum" --argjson msg "$msg" --arg text "$legacy_text" \
-    '{chat_id:$chat,message_id:$msg,parse_mode:"HTML",text:$text}')" > "$evidence/legacy-edit.json"
+  capture_telegram editMessageText "$(jq -n --argjson chat "$forum" --argjson msg "$msg" --arg text "$legacy_text" --argjson topic "$topic" \
+    '{chat_id:$chat,message_thread_id:$topic,message_id:$msg,parse_mode:"HTML",text:$text}')" > "$evidence/legacy-edit.json"
   jq -e --argjson msg "$msg" --argjson chat "$forum" --arg text "$legacy_text" \
     '.ok == true and .result.chat.id == $chat and .result.message_id == $msg and .result.text == $text' \
     "$evidence/legacy-edit.json" >/dev/null

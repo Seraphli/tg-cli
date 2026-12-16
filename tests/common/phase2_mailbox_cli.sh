@@ -299,7 +299,7 @@ def result_text(receipt):
             for child in node:
                 yield from paragraphs(child)
         if isinstance(node, dict):
-            if node.get("type") == "paragraph":
+            if node.get("type") == "*tg.PageBlockParagraph":
                 yield inline_text(node["text"])
             else:
                 for child in node.values():
@@ -314,7 +314,7 @@ def result_text(receipt):
 def accepted(filename):
     for line in (evidence / filename).read_text(encoding="utf-8").splitlines():
         receipt = json.loads(line)
-        if (receipt["http"] == 200 and receipt.get("ok") is True and isinstance(receipt.get("result"), dict)
+        if (receipt.get("ok") is True and isinstance(receipt.get("result"), dict)
                 and receipt["result"].get("chat", {}).get("id") == chat):
             yield receipt
 
@@ -323,7 +323,7 @@ sends = [
     receipt for receipt in accepted("send-receipts.jsonl")
     if receipt["method"] in {"sendRichMessage", "sendMessage"} and line_pattern.search(request_text(receipt))
 ]
-assert len(sends) > 1, "missing successful multi-page Bot API send receipts"
+assert len(sends) > 1, "missing successful multi-page Telegram RPC send receipts"
 assert f"🔖 {mailbox_id}" in request_text(sends[0]), "first send belongs to a different mailbox ID"
 ids = [receipt["result"]["message_id"] for receipt in sends]
 assert len(set(ids)) == len(ids), "multiple pages recorded the same Telegram message ID"
@@ -356,7 +356,7 @@ assert archive[0].split("<", 1)[0] in edited_text and "📭 Read — " in edited
 assert line_pattern.findall(edited_text) == line_pattern.findall(result_text(last)), "Telegram changed the edited page body"
 (evidence / "matched-receipts.json").write_text(json.dumps(sends + edits, ensure_ascii=False, indent=2), encoding="utf-8")
 PY
-  pass "Mailbox receipt: Bot API delivered all text and edited only the actual final page"
+  pass "Mailbox receipt: Telegram RPC delivered all text and edited only the actual final page"
 )
 
 pane_log "[mailbox_cli] AFTER test"

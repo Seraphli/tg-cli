@@ -19,8 +19,9 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 // The recording pane is a unit-test input sink, not a substitute for the separate real-CLI E2E.
@@ -32,15 +33,31 @@ func newBusyInterruptEnv(t *testing.T, pending bool) *mediaEnv {
 	e.bs.BusyStatus.Update(stores.BusyStatusEntry{ChatID: forumChat.ID, TopicID: 12, MsgID: 71, SessionID: "sess-troot"})
 	// Exercise ownership after a persisted-store reload as well as the in-memory update path.
 	e.bs.BusyStatus = stores.NewBusyStatusStore(dir)
-	e.bs.BusyStatus.Load()
+	e.bs.BusyStatus.Load(e.bs.Bot.BotID)
 	if pending {
 		e.bs.PendingWait.Register(&stores.PendingWaitEntry{UUID: "busy-permission", SessionID: "sess-troot", TmuxTarget: e.pane, ToolName: "Bash"})
 	}
 	return e
 }
 
-func busyButtonCallback(id string) *tele.Callback {
-	return &tele.Callback{ID: id, Sender: &tele.User{ID: 1}, Message: topicRootMsg(71, "⏳ [troot] Working… (1s)"), Data: "\fbusy_interrupt"}
+func busyButtonCallback(id string) *incoming {
+	m := topicRootMsg(71, "⏳ [troot] Working… (1s)")
+	q := tgfake.Query(m, "\fbusy_interrupt")
+	if id != "first" {
+		q.QueryID = 2
+	}
+	return &incoming{msg: m, query: q}
+}
+
+func (e *topicRootEnv) interrupt(cb *incoming) {
+	if cb.msg != nil {
+		cb.query.MsgID = cb.msg.ID
+		cb.query.Peer = cb.msg.PeerID
+		cb.msg.ReplyMarkup = helpers.Keyboard(helpers.Row(helpers.Button("Interrupt", "busy_interrupt")))
+	}
+	if err := e.callbacks.DispatchCallback(e.bot.Context, e.bot, cb.query, cb.msg); err != nil {
+		panic(err)
+	}
 }
 
 func assertBusyButtonResponse(t *testing.T, server *tgfake.Server, want string) {
@@ -48,7 +65,7 @@ func assertBusyButtonResponse(t *testing.T, server *tgfake.Server, want string) 
 	calls := server.Calls()
 	for i := len(calls) - 1; i >= 0; i-- {
 		if calls[i].Method == "answerCallbackQuery" {
-			if got := fmt.Sprint(calls[i].Params["text"]); !strings.Contains(got, want) {
+			if got := fmt.Sprint(calls[i].Params["text"]); !strings.Contains(strings.ToLower(got), strings.ToLower(want)) {
 				t.Fatalf("callback response = %q, want %q", got, want)
 			}
 			return
@@ -60,34 +77,34 @@ func assertBusyButtonResponse(t *testing.T, server *tgfake.Server, want string) 
 func TestBusyInterrupt_RejectsInvalidMessages(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		change func(*testing.T, *mediaEnv, *tele.Callback)
+		change func(*testing.T, *mediaEnv, *incoming)
 		want   string
 	}{
-		{"old message", func(_ *testing.T, _ *mediaEnv, cb *tele.Callback) { cb.Message.ID-- }, "expired"},
-		{"wrong chat", func(_ *testing.T, _ *mediaEnv, cb *tele.Callback) {
-			cb.Message.Chat = &tele.Chat{ID: plainChat.ID, Type: tele.ChatGroup}
+		{"old message", func(_ *testing.T, _ *mediaEnv, cb *incoming) { cb.msg.ID-- }, "expired"},
+		{"wrong chat", func(_ *testing.T, _ *mediaEnv, cb *incoming) {
+			cb.msg.PeerID = telegram.MessageAt(plainChat.ID, 71).PeerID
 		}, "expired"},
-		{"wrong topic", func(_ *testing.T, _ *mediaEnv, cb *tele.Callback) { cb.Message.ThreadID++ }, "expired"},
-		{"no message", func(_ *testing.T, _ *mediaEnv, cb *tele.Callback) { cb.Message = nil }, "expired"},
-		{"no chat", func(_ *testing.T, _ *mediaEnv, cb *tele.Callback) { cb.Message.Chat = nil }, "expired"},
-		{"no sender", func(_ *testing.T, _ *mediaEnv, cb *tele.Callback) { cb.Sender = nil }, "expired"},
-		{"zero message", func(_ *testing.T, _ *mediaEnv, cb *tele.Callback) { cb.Message.ID = 0 }, "expired"},
-		{"deleted entry", func(_ *testing.T, e *mediaEnv, _ *tele.Callback) { e.bs.BusyStatus.Delete(forumChat.ID, 12) }, "expired"},
-		{"empty owner", func(_ *testing.T, e *mediaEnv, _ *tele.Callback) {
+		{"wrong topic", func(_ *testing.T, _ *mediaEnv, cb *incoming) { cb.msg.ReplyTo.(*tg.MessageReplyHeader).ReplyToMsgID++ }, "expired"},
+		{"no message", func(_ *testing.T, _ *mediaEnv, cb *incoming) { cb.msg = nil }, "expired"},
+		{"no chat", func(_ *testing.T, _ *mediaEnv, cb *incoming) { cb.msg.PeerID = nil }, "expired"},
+		{"no sender", func(_ *testing.T, _ *mediaEnv, cb *incoming) { cb.query.UserID = 0 }, "expired"},
+		{"zero message", func(_ *testing.T, _ *mediaEnv, cb *incoming) { cb.msg.ID = 0 }, "expired"},
+		{"deleted entry", func(_ *testing.T, e *mediaEnv, _ *incoming) { e.bs.BusyStatus.Delete(forumChat.ID, 12) }, "expired"},
+		{"empty owner", func(_ *testing.T, e *mediaEnv, _ *incoming) {
 			entry, _ := e.bs.BusyStatus.Get(forumChat.ID, 12)
 			entry.SessionID = ""
 			e.bs.BusyStatus.Update(entry)
 		}, "expired"},
-		{"removed session", func(_ *testing.T, e *mediaEnv, _ *tele.Callback) { e.bs.SessionState.Remove("sess-troot") }, "expired"},
-		{"replacement session", func(_ *testing.T, e *mediaEnv, _ *tele.Callback) {
+		{"removed session", func(_ *testing.T, e *mediaEnv, _ *incoming) { e.bs.SessionState.Remove("sess-troot") }, "expired"},
+		{"replacement session", func(_ *testing.T, e *mediaEnv, _ *incoming) {
 			e.bs.SessionState.Add("replacement-session", e.pane, "/work", "")
 		}, "expired"},
-		{"rebound route", func(t *testing.T, _ *mediaEnv, _ *tele.Callback) {
+		{"rebound route", func(t *testing.T, _ *mediaEnv, _ *incoming) {
 			if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{"troot": {ChatID: forumChat.ID, TopicID: 13}}}); err != nil {
 				t.Fatal(err)
 			}
 		}, "expired"},
-		{"shared route", func(t *testing.T, e *mediaEnv, _ *tele.Callback) {
+		{"shared route", func(t *testing.T, e *mediaEnv, _ *incoming) {
 			e.bs.SessionState.Add("peer-session", "%99@/tmp/tg-cli-test-none", "/work", "")
 			e.bs.SessionState.SetName("peer-session", "peer")
 			if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{
@@ -96,12 +113,12 @@ func TestBusyInterrupt_RejectsInvalidMessages(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "expired"},
-		{"unpaired", func(t *testing.T, _ *mediaEnv, _ *tele.Callback) {
+		{"unpaired", func(t *testing.T, _ *mediaEnv, _ *incoming) {
 			if err := config.SaveCredentials(config.Credentials{}); err != nil {
 				t.Fatal(err)
 			}
 		}, "Not paired"},
-		{"refresh in flight", func(t *testing.T, e *mediaEnv, _ *tele.Callback) {
+		{"refresh in flight", func(t *testing.T, e *mediaEnv, _ *incoming) {
 			key := fmt.Sprintf("%d:12", forumChat.ID)
 			if !e.bs.BusyStatus.TryBeginAction(key) {
 				t.Fatal("could not claim refresh action")
@@ -113,7 +130,7 @@ func TestBusyInterrupt_RejectsInvalidMessages(t *testing.T) {
 			e := newBusyInterruptEnv(t, true)
 			cb := busyButtonCallback(tc.name)
 			tc.change(t, e, cb)
-			e.bot.ProcessUpdate(tele.Update{Callback: cb})
+			e.interrupt(cb)
 			assertBusyButtonResponse(t, e.s, tc.want)
 			e.expectPasted(t, "")
 			if pending, _ := e.bs.PendingWait.Get("busy-permission"); pending.Resolved {
@@ -129,7 +146,7 @@ func TestBusyInterrupt_CancelsPermissionAndConsumesButton(t *testing.T) {
 	if err := config.SaveCredentials(config.Credentials{PairingAllow: config.PairingAllow{IDs: []string{"1"}}}); err != nil {
 		t.Fatal(err)
 	}
-	e.bot.ProcessUpdate(tele.Update{Callback: busyButtonCallback("first")})
+	e.interrupt(busyButtonCallback("first"))
 	assertBusyButtonResponse(t, e.s, "Escape sent")
 	e.expectPasted(t, "^[")
 	entry, _ := e.bs.BusyStatus.Get(forumChat.ID, 12)
@@ -141,7 +158,7 @@ func TestBusyInterrupt_CancelsPermissionAndConsumesButton(t *testing.T) {
 	}
 	// Make the session busy again before replaying the old callback: it must not send another Escape.
 	e.bs.PendingWait.Register(&stores.PendingWaitEntry{UUID: "next-permission", SessionID: "sess-troot", TmuxTarget: e.pane, ToolName: "Bash"})
-	e.bot.ProcessUpdate(tele.Update{Callback: busyButtonCallback("repeat")})
+	e.interrupt(busyButtonCallback("repeat"))
 	assertBusyButtonResponse(t, e.s, "expired")
 	e.expectPasted(t, "^[")
 	if pending, _ := e.bs.PendingWait.Get("next-permission"); pending.Resolved {
@@ -151,7 +168,7 @@ func TestBusyInterrupt_CancelsPermissionAndConsumesButton(t *testing.T) {
 
 func TestBusyInterrupt_IdleConsumesWithoutEscape(t *testing.T) {
 	e := newBusyInterruptEnv(t, false)
-	e.bot.ProcessUpdate(tele.Update{Callback: busyButtonCallback("idle")})
+	e.interrupt(busyButtonCallback("idle"))
 	assertBusyButtonResponse(t, e.s, "Agent is idle, nothing sent")
 	e.expectPasted(t, "")
 	if entry, _ := e.bs.BusyStatus.Get(forumChat.ID, 12); entry.SessionID != "" {
@@ -162,14 +179,14 @@ func TestBusyInterrupt_IdleConsumesWithoutEscape(t *testing.T) {
 func TestBusyInterrupt_ErrorLeavesButtonRetryable(t *testing.T) {
 	e := newBusyInterruptEnv(t, true)
 	e.bs.SessionState.Add("sess-troot", "%1@/tmp/tg-cli-missing-test-socket", "/work", "")
-	e.bot.ProcessUpdate(tele.Update{Callback: busyButtonCallback("error")})
+	e.interrupt(busyButtonCallback("error"))
 	assertBusyButtonResponse(t, e.s, "Escape failed")
 	if entry, _ := e.bs.BusyStatus.Get(forumChat.ID, 12); entry.SessionID != "sess-troot" {
 		t.Fatalf("failed interrupt consumed owner: %+v", entry)
 	}
 	e.expectPasted(t, "")
 	e.bs.SessionState.Add("sess-troot", e.pane, "/work", "")
-	e.bot.ProcessUpdate(tele.Update{Callback: busyButtonCallback("retry")})
+	e.interrupt(busyButtonCallback("retry"))
 	assertBusyButtonResponse(t, e.s, "Escape sent")
 	e.expectPasted(t, "^[")
 }
@@ -178,15 +195,15 @@ func TestBusyInterrupt_ConcurrentClickSharesActionLock(t *testing.T) {
 	e := newBusyInterruptEnv(t, true)
 	responding, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	e.s.On("answerCallbackQuery", func(p map[string]interface{}) tgfake.Reply {
-		if p["callback_query_id"] == "first" {
+		if p["callback_query_id"] == "1" {
 			close(responding)
 			<-release
 		}
-		return tgfake.Reply{Result: true}
+		return tgfake.Reply{Result: &tg.BoolTrue{}}
 	})
 	defer func() { close(release); <-done }()
 	go func() {
-		e.bot.ProcessUpdate(tele.Update{Callback: busyButtonCallback("first")})
+		e.interrupt(busyButtonCallback("first"))
 		close(done)
 	}()
 	select {
@@ -194,7 +211,7 @@ func TestBusyInterrupt_ConcurrentClickSharesActionLock(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("first click did not reach its response")
 	}
-	e.bot.ProcessUpdate(tele.Update{Callback: busyButtonCallback("second")})
+	e.interrupt(busyButtonCallback("second"))
 	assertBusyButtonResponse(t, e.s, "Status is updating")
 	e.expectPasted(t, "^[")
 }
@@ -216,9 +233,9 @@ func exerciseAGYBusyButton(t *testing.T, e *topicRootEnv, sessionID, text string
 		{"duplicate", 72, "expired", ""},
 	} {
 		cb := busyButtonCallback(click.id)
-		cb.Message = topicRootMsg(click.messageID, text)
+		cb.msg = topicRootMsg(click.messageID, text)
 		before := e.s.Count("answerCallbackQuery")
-		e.bot.ProcessUpdate(tele.Update{Callback: cb})
+		e.interrupt(cb)
 		if got := e.s.Count("answerCallbackQuery"); got != before+1 {
 			t.Fatalf("%s answered %d times, want one response", click.id, got-before)
 		}
@@ -288,7 +305,7 @@ func clickBusyButtonWhilePaneLocked(t *testing.T, e *topicRootEnv, target inject
 	_ = injector.WithInjectLock(target, func() error {
 		go func() {
 			defer close(done)
-			e.bot.ProcessUpdate(tele.Update{Callback: busyButtonCallback("waiting-click")})
+			e.interrupt(busyButtonCallback("waiting-click"))
 		}()
 		// Wait until the real handler has passed its first check and reached the pane mutex.
 		stacks := make([]byte, 1<<20)
@@ -428,7 +445,7 @@ func TestBusyInterrupt_RejectsAnotherSessionsAGYApproval(t *testing.T) {
 	e.bs.PendingWait.Register(&stores.PendingWaitEntry{
 		UUID: "different-approval", Backend: "agy", SessionID: "other-session", TmuxTarget: e.pane,
 	})
-	e.bot.ProcessUpdate(tele.Update{Callback: busyButtonCallback("different-owner")})
+	e.interrupt(busyButtonCallback("different-owner"))
 	assertExpiredBusyButton(t, e, "sess-troot")
 	pending, ok := e.bs.PendingWait.GetSnapshot("different-approval")
 	if !ok || pending.Resolved {

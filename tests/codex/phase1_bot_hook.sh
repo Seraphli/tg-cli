@@ -38,7 +38,7 @@ codex_context_reply() {
   deadline=$((SECONDS + 35))
   until codex_context_native_usage "$reply" > "$native" 2>/dev/null &&
     e2e_tg_receipts_since "$mark" | jq -es --arg reply "$reply" --argjson topic "$CONTEXT_TOPIC" '
-      any(.[]; .http == 200 and .ok and .result.message_thread_id == $topic and
+      any(.[]; .ok and .result.message_thread_id == $topic and
         (.request.rich_message.html // "" | contains($reply)))' >/dev/null; do
     (( SECONDS < deadline )) || fail "Codex reply $reply is missing native usage or a Telegram receipt"
     sleep 1

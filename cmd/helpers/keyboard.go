@@ -9,62 +9,73 @@ import (
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
+func Button(text, unique string, data ...string) tg.KeyboardInlineButton {
+	payload := "\f" + unique
+	if len(data) > 0 && data[0] != "" {
+		payload += "|" + data[0]
+	}
+	return tg.KeyboardInlineButton{Text: text, Type: &tg.InlineButtonTypeCallback{Data: []byte(payload)}}
+}
+
+func Row(buttons ...tg.KeyboardInlineButton) tg.KeyboardInlineButtonRow {
+	return tg.KeyboardInlineButtonRow{Buttons: buttons}
+}
+func Keyboard(rows ...tg.KeyboardInlineButtonRow) *tg.ReplyInlineMarkup {
+	if len(rows) == 0 {
+		return nil
+	}
+	return &tg.ReplyInlineMarkup{Rows: rows}
+}
+
 // BuildPageKeyboard returns a ReplyMarkup with ◀️ N/M ▶️ inline buttons.
-// Callback data format: p\x00<pageNum> (where pageNum is the 1-based page number as string).
-func BuildPageKeyboard(currentPage, totalPages int) *tele.ReplyMarkup {
+// Callback data format: \fp|<pageNum> (where pageNum is the 1-based page number as string).
+func BuildPageKeyboard(currentPage, totalPages int) *tg.ReplyInlineMarkup {
 	return BuildPageKeyboardWithExtra(currentPage, totalPages, nil)
 }
 
 // BuildPageKeyboardWithExtra returns page navigation buttons plus optional extra rows
 // (e.g. permission Allow/Deny buttons).
-func BuildPageKeyboardWithExtra(currentPage, totalPages int, extraRows []tele.Row) *tele.ReplyMarkup {
-	markup := &tele.ReplyMarkup{}
-	var allRows []tele.Row
+func BuildPageKeyboardWithExtra(currentPage, totalPages int, extraRows []tg.KeyboardInlineButtonRow) *tg.ReplyInlineMarkup {
+	var allRows []tg.KeyboardInlineButtonRow
 	allRows = append(allRows, extraRows...)
 	// Page navigation row
-	var pageRow tele.Row
+	var pageRow []tg.KeyboardInlineButton
 	if currentPage > 1 {
-		pageRow = append(pageRow, markup.Data("◀️", "p", fmt.Sprintf("%d", currentPage-1)))
+		pageRow = append(pageRow, Button("◀️", "p", fmt.Sprintf("%d", currentPage-1)))
 	}
-	pageRow = append(pageRow, markup.Data(fmt.Sprintf("%d/%d", currentPage, totalPages), "p", fmt.Sprintf("%d", currentPage)))
+	pageRow = append(pageRow, Button(fmt.Sprintf("%d/%d", currentPage, totalPages), "p", fmt.Sprintf("%d", currentPage)))
 	if currentPage < totalPages {
-		pageRow = append(pageRow, markup.Data("▶️", "p", fmt.Sprintf("%d", currentPage+1)))
+		pageRow = append(pageRow, Button("▶️", "p", fmt.Sprintf("%d", currentPage+1)))
 	}
-	allRows = append(allRows, pageRow)
-	markup.Inline(allRows...)
-	return markup
+	allRows = append(allRows, Row(pageRow...))
+	return Keyboard(allRows...)
 }
 
 // RebuildAskMarkup builds the active keyboard for both full and numbered question cards.
-func RebuildAskMarkup(questions []stores.QuestionMeta, body string) *tele.ReplyMarkup {
-	markup := &tele.ReplyMarkup{}
-	rows := askOptionRows(markup, questions, body)
+func RebuildAskMarkup(questions []stores.QuestionMeta, body string) *tg.ReplyInlineMarkup {
+	rows := askOptionRows(questions, body)
 	if len(questions) > 1 || len(questions) == 1 && questions[0].MultiSelect {
-		rows = append(rows, markup.Row(markup.Data("📤 Submit", "tool", "AskUserQuestion|submit")))
+		rows = append(rows, Row(Button("📤 Submit", "tool", "AskUserQuestion|submit")))
 	}
-	rows = append(rows, markup.Row(markup.Data("💬 Chat about this", "tool", "AskUserQuestion|chat")))
-	rows = append(rows, markup.Row(markup.Data("❌ Cancel", "tool", "AskUserQuestion|cancel")))
-	markup.Inline(rows...)
-	return markup
+	rows = append(rows, Row(Button("💬 Chat about this", "tool", "AskUserQuestion|chat")))
+	rows = append(rows, Row(Button("❌ Cancel", "tool", "AskUserQuestion|cancel")))
+	return Keyboard(rows...)
 }
 
 // BuildFrozenMarkup shows a terminal status or retains the options and their selected state.
-func BuildFrozenMarkup(questions []stores.QuestionMeta, footer, body string) *tele.ReplyMarkup {
-	markup := &tele.ReplyMarkup{}
+func BuildFrozenMarkup(questions []stores.QuestionMeta, footer, body string) *tg.ReplyInlineMarkup {
 	if footer != "" {
-		markup.Inline(markup.Row(markup.Data(footer, "tool", "noop")))
-	} else {
-		markup.Inline(askOptionRows(markup, questions, body)...)
+		return Keyboard(Row(Button(footer, "tool", "noop")))
 	}
-	return markup
+	return Keyboard(askOptionRows(questions, body)...)
 }
 
-func askOptionRows(markup *tele.ReplyMarkup, questions []stores.QuestionMeta, body string) []tele.Row {
+func askOptionRows(questions []stores.QuestionMeta, body string) []tg.KeyboardInlineButtonRow {
 	numbered := strings.HasPrefix(body, notify.QuestionChoicesTitle+"\n")
-	var rows []tele.Row
+	var rows []tg.KeyboardInlineButtonRow
 	for qIdx, q := range questions {
 		pair := len(questions) == 1 && !q.MultiSelect
 		for optIdx, label := range q.OptionLabels {
@@ -77,11 +88,11 @@ func askOptionRows(markup *tele.ReplyMarkup, questions []stores.QuestionMeta, bo
 			if q.MultiSelect && q.SelectedOptions[optIdx] || !q.MultiSelect && q.SelectedOption == optIdx {
 				display = "✅ " + display
 			}
-			button := markup.Data(display, "tool", fmt.Sprintf("AskUserQuestion|%d:%d", qIdx, optIdx))
+			button := Button(display, "tool", fmt.Sprintf("AskUserQuestion|%d:%d", qIdx, optIdx))
 			if pair && optIdx%2 == 1 {
-				rows[len(rows)-1] = append(rows[len(rows)-1], button)
+				rows[len(rows)-1].Buttons = append(rows[len(rows)-1].Buttons, button)
 			} else {
-				rows = append(rows, markup.Row(button))
+				rows = append(rows, Row(button))
 			}
 		}
 	}
@@ -89,16 +100,13 @@ func askOptionRows(markup *tele.ReplyMarkup, questions []stores.QuestionMeta, bo
 }
 
 // BuildFrozenPermMarkup creates frozen markup for PermissionRequest showing the selected decision.
-func BuildFrozenPermMarkup(selectedDecision string, suggestionLabel string) *tele.ReplyMarkup {
-	markup := &tele.ReplyMarkup{}
-	markup.Inline(frozenPermRows(selectedDecision, suggestionLabel)...)
-	return markup
+func BuildFrozenPermMarkup(selectedDecision string, suggestionLabel string) *tg.ReplyInlineMarkup {
+	return Keyboard(frozenPermRows(selectedDecision, suggestionLabel)...)
 }
 
-func frozenPermRows(selectedDecision string, suggestionLabel string) []tele.Row {
-	markup := &tele.ReplyMarkup{}
+func frozenPermRows(selectedDecision string, suggestionLabel string) []tg.KeyboardInlineButtonRow {
 	if strings.Contains(selectedDecision, "Cancel") {
-		return []tele.Row{markup.Row(markup.Data("❌ Cancelled", "perm", "noop"))}
+		return []tg.KeyboardInlineButtonRow{Row(Button("❌ Cancelled", "perm", "noop"))}
 	}
 
 	allowLabel := "Allow"
@@ -109,9 +117,9 @@ func frozenPermRows(selectedDecision string, suggestionLabel string) []tele.Row 
 		denyLabel = "✅ Deny"
 	}
 
-	rows := []tele.Row{markup.Row(
-		markup.Data(allowLabel, "perm", "allow"),
-		markup.Data(denyLabel, "perm", "deny"),
+	rows := []tg.KeyboardInlineButtonRow{Row(
+		Button(allowLabel, "perm", "allow"),
+		Button(denyLabel, "perm", "deny"),
 	)}
 
 	if suggestionLabel != "" {
@@ -119,7 +127,7 @@ func frozenPermRows(selectedDecision string, suggestionLabel string) []tele.Row 
 		if selectedDecision == "sAll" || strings.HasPrefix(selectedDecision, "s") {
 			label = "✅ " + suggestionLabel
 		}
-		rows = append(rows, markup.Row(markup.Data(label, "perm", "sAll")))
+		rows = append(rows, Row(Button(label, "perm", "sAll")))
 	}
 
 	return rows
@@ -145,15 +153,13 @@ func BuildAnswers(questions []stores.QuestionMeta) map[string]string {
 }
 
 // BuildResumeKeyboard builds an inline keyboard with one button per session.
-func BuildResumeKeyboard(sessions []SessionListEntry) *tele.ReplyMarkup {
-	markup := &tele.ReplyMarkup{}
-	var rows []tele.Row
+func BuildResumeKeyboard(sessions []SessionListEntry) *tg.ReplyInlineMarkup {
+	var rows []tg.KeyboardInlineButtonRow
 	for i, s := range sessions {
 		label := fmt.Sprintf("%d • %s", i+1, RelativeTime(s.Modified))
-		rows = append(rows, markup.Row(markup.Data(label, "resume", s.SessionID)))
+		rows = append(rows, Row(Button(label, "resume", s.SessionID)))
 	}
-	markup.Inline(rows...)
-	return markup
+	return Keyboard(rows...)
 }
 
 // RelativeTime formats a time as a human-readable relative string.

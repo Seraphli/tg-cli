@@ -1,9 +1,9 @@
 package handlers
 
 import (
-	"errors"
 	"fmt"
-	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -12,7 +12,9 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/fileid"
+	"github.com/gotd/td/tg"
 )
 
 // albumWait is how long an album waits for its next item before it counts as complete; downloadBackoff are the waits
@@ -24,7 +26,7 @@ var (
 
 // mediaItem is one picture or document message: the file to download and the context its message arrived in.
 type mediaItem struct {
-	ctx      tele.Context
+	ctx      *incoming
 	fileID   string
 	fileName string // the name the file is saved under in uploadsDir
 	label    string // how the failure lines name a document (its file name); empty for a photo
@@ -34,7 +36,7 @@ type mediaItem struct {
 type failedFile struct {
 	item    mediaItem
 	label   string
-	reason  string // the cause only: the request URL of a telebot error holds the bot token
+	reason  string // safe failure category
 	network bool   // a network error, which the retry button covers (an error Telegram returns on purpose is final)
 	sent    bool   // a retry got it through
 }
@@ -43,27 +45,27 @@ type failedFile struct {
 // limited to 64 bytes, and file ids are longer): the first item's message routes the injection like the original did.
 type retryEntry struct {
 	mu    sync.Mutex // held while a tap is served: a second tap meanwhile is dropped
-	first *tele.Message
+	first *incoming
 	files []failedFile
 }
 
 var (
 	albumMu      sync.Mutex
-	albumItems   = map[string][]mediaItem{} // the items of the albums still collecting, by "<chat id>|<AlbumID>"
+	albumItems   = map[string][]mediaItem{} // the items of the albums still collecting, by "<chat id>|<GroupedID>"
 	retryEntries sync.Map                   // "<chat id>|<reply message id>" -> *retryEntry
 )
 
 func retryKey(chatID int64, msgID int) string { return fmt.Sprintf("%d|%d", chatID, msgID) }
 
-// collectMedia takes one picture or document message. Without an AlbumID it is processed at once, as a group of one.
+// collectMedia takes one picture or document message. Without an GroupedID it is processed at once, as a group of one.
 // An item of an album is kept and the album is processed albumWait after its LAST item (every item starts a timer, only
 // the timer of the newest item finds the count unchanged); no handler goroutine waits.
 func collectMedia(bs *types.BotState, it mediaItem) error {
-	albumID := it.ctx.Message().AlbumID
-	if albumID == "" {
+	albumID := it.ctx.msg.GroupedID
+	if albumID == 0 {
 		return processMedia(bs, []mediaItem{it})
 	}
-	key := fmt.Sprintf("%d|%s", it.ctx.Chat().ID, albumID)
+	key := fmt.Sprintf("%d|%d", it.ctx.chatID, albumID)
 	albumMu.Lock()
 	defer albumMu.Unlock()
 	albumItems[key] = append(albumItems[key], it)
@@ -78,14 +80,14 @@ func collectMedia(bs *types.BotState, it mediaItem) error {
 		delete(albumItems, key)
 		albumMu.Unlock()
 		if err := processMedia(bs, items); err != nil {
-			logger.Error(fmt.Sprintf("Album %s: %s", key, downloadReason(err)))
+			logger.Error(fmt.Sprintf("Album %s: %s", key, telegram.ErrorCategory(err)))
 		}
 	})
 	return nil
 }
 
 // downloadAll downloads the files of items in parallel, each with the retries of downloadWithRetry; the results follow items.
-func downloadAll(bot *tele.Bot, items []mediaItem) ([]string, []error) {
+func downloadAll(bot *telegram.Client, items []mediaItem) ([]string, []error) {
 	paths := make([]string, len(items))
 	errs := make([]error, len(items))
 	var wg sync.WaitGroup
@@ -93,50 +95,51 @@ func downloadAll(bot *tele.Bot, items []mediaItem) ([]string, []error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			paths[i], errs[i] = downloadWithRetry(bot, it.fileID, it.fileName)
+			paths[i] = filepath.Join(uploadsDir, it.fileName)
+			errs[i] = downloadWithRetry(bot, it.ctx, it.fileID, paths[i])
 		}()
 	}
 	wg.Wait()
 	return paths, errs
 }
 
-// downloadWithRetry downloads a Telegram file; a network error is tried again after each wait of downloadBackoff (1, 2 and 4 s), an
-// error Telegram returns on purpose (helpers.IsNonRetryable: a 4xx other than 429) is returned at once.
-func downloadWithRetry(bot *tele.Bot, fileID, fileName string) (string, error) {
-	path, err := downloadTGFile(bot, fileID, fileName)
-	for _, wait := range downloadBackoff {
-		if err == nil || helpers.IsNonRetryable(err) {
-			break
-		}
-		time.Sleep(wait)
-		path, err = downloadTGFile(bot, fileID, fileName)
+func downloadWithRetry(bot *telegram.Client, src *incoming, encoded, path string) error {
+	id, err := fileid.DecodeFileID(encoded)
+	if err != nil {
+		return telegram.ErrRejected
 	}
-	return path, err
+	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		err = bot.DownloadTo(bot.Context, id, src.chatID, src.msg.ID, path)
+		if err == nil || helpers.IsNonRetryable(err) || attempt >= len(downloadBackoff) {
+			return err
+		}
+		wait := downloadBackoff[attempt]
+		if flood, ok := helpers.FloodWait(err); ok {
+			wait = max(wait, flood)
+		}
+		if err = telegram.WaitUntil(bot.Context, time.Now().Add(wait)); err != nil {
+			return err
+		}
+	}
 }
 
-// downloadReason is the cause of a failed Telegram request (a download, or a reply or send of the media intake) without the
-// request URL: the url.Error of a transport failure holds the URL and so the bot token, its inner error ('EOF') does not;
-// any other error (a Telegram answer) has no URL.
-func downloadReason(err error) string {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err.Error()
-	}
-	return err.Error()
-}
+func downloadReason(err error) string { return telegram.ErrorKind(err) }
 
 // processMedia downloads the files of one message (one item, or the items of a complete album) and injects them as ONE
 // message: the paths in message id order, then the captions in message id order joined by "\n", then one line per file that
 // failed. Routing, reply target and reaction are those of the item with the lowest message id (processUserInput on its
 // context). Nothing is injected when no file came through and there is no caption. A failure is answered in Telegram.
 func processMedia(bs *types.BotState, items []mediaItem) error {
-	sort.Slice(items, func(i, j int) bool { return items[i].ctx.Message().ID < items[j].ctx.Message().ID })
+	sort.Slice(items, func(i, j int) bool { return items[i].ctx.msg.ID < items[j].ctx.msg.ID })
 	downloaded, errs := downloadAll(bs.Bot, items)
 	var paths, captions, lines []string
 	var failed []failedFile
 	for i, it := range items {
-		if caption := it.ctx.Message().Caption; caption != "" {
-			captions = append(captions, caption)
+		if caption := it.ctx.msg.Message; caption != "" {
+			captions = append(captions, restoreSpoilers(caption, it.ctx.msg.Entities))
 		}
 		if errs[i] == nil {
 			paths = append(paths, downloaded[i])
@@ -149,7 +152,7 @@ func processMedia(bs *types.BotState, items []mediaItem) error {
 				f.label = fmt.Sprintf("photo %d of %d", i+1, len(items))
 			}
 		}
-		logger.Error(fmt.Sprintf("Download failed: msg_id=%d %s: %s", it.ctx.Message().ID, f.label, f.reason))
+		logger.Error(fmt.Sprintf("Download failed: msg_id=%d category=%s", it.ctx.msg.ID, telegram.ErrorCategory(errs[i])))
 		failed = append(failed, f)
 		lines = append(lines, fmt.Sprintf("[download failed] %s: %s", f.label, f.reason))
 	}
@@ -189,7 +192,7 @@ func retryHint(files []failedFile) string {
 // replyDownloadFailed answers the first item of a message with failed downloads: one line per file with its cause, what
 // became of the rest of the message, and the retry button when a network failure is among them. injected tells whether a
 // path or a caption went into the session.
-func replyDownloadFailed(bot *tele.Bot, first mediaItem, failed []failedFile, injected bool) {
+func replyDownloadFailed(bot *telegram.Client, first mediaItem, failed []failedFile, injected bool) {
 	lines := make([]string, len(failed))
 	for i, f := range failed {
 		lines[i] = "• " + f.label + ": " + f.reason
@@ -199,21 +202,19 @@ func replyDownloadFailed(bot *tele.Bot, first mediaItem, failed []failedFile, in
 		rest = "The rest of the message went in."
 	}
 	text := "❌ Download failed:\n" + strings.Join(lines, "\n") + "\n" + rest
-	var opts []interface{}
+	opts := helpers.SendOpts{TopicID: first.ctx.topicID, ReplyID: first.ctx.msg.ID}
 	hint := retryHint(failed)
 	if hint != "" {
 		text += " " + hint
-		menu := &tele.ReplyMarkup{}
-		menu.Inline(menu.Row(menu.Data("🔁 Retry download", "dlretry")))
-		opts = append(opts, menu)
+		opts.Markup = helpers.Keyboard(helpers.Row(helpers.Button("🔁 Retry download", "dlretry")))
 	}
-	sent, err := bot.Reply(first.ctx.Message(), text, opts...)
+	sent, err := helpers.RetrySend(bot, first.ctx.chatID, text, opts)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Download failed reply: %s", downloadReason(err)))
+		logger.Error(fmt.Sprintf("Download failed reply: %s", telegram.ErrorCategory(err)))
 		return
 	}
 	if hint != "" {
-		retryEntries.Store(retryKey(first.ctx.Chat().ID, sent.ID), &retryEntry{first: first.ctx.Message(), files: failed})
+		retryEntries.Store(retryKey(first.ctx.chatID, sent), &retryEntry{first: first.ctx, files: failed})
 	}
 }
 
@@ -221,14 +222,14 @@ func replyDownloadFailed(bot *tele.Bot, first mediaItem, failed []failedFile, in
 // file of that reply again, injects those that came through as ONE message (routed like the original: processUserInput on a
 // copy of the first item's message) with a line that says they failed before, and edits the reply. The entry lives in
 // memory: after a restart the button says that it expired.
-func registerMediaCallbacks(bs *types.BotState) {
+func registerMediaCallbacks(bs *types.BotState, h handlerTable) {
 	bot := bs.Bot
-	bot.Handle(&tele.InlineButton{Unique: "dlretry"}, func(c tele.Context) error {
-		c.Respond()
-		msg := c.Callback().Message
-		v, ok := retryEntries.Load(retryKey(msg.Chat.ID, msg.ID))
+	h.add("dlretry", func(c *incoming) error {
+		c.answer("", false)
+		msg := c.msg
+		v, ok := retryEntries.Load(retryKey(c.chatID, msg.ID))
 		if !ok {
-			_, err := helpers.RetryEdit(bot, msg, msg.Text+"\n⚠️ This retry button expired when the bot restarted. Please send the file again.", &tele.ReplyMarkup{})
+			err := helpers.ClearKeyboard(bot, msg, msg.Message+"\n⚠️ This retry button expired when the bot restarted. Please send the file again.")
 			return err
 		}
 		e := v.(*retryEntry)
@@ -258,8 +259,7 @@ func registerMediaCallbacks(bs *types.BotState) {
 		}
 		var err error
 		if len(paths) > 0 {
-			m := *e.first
-			err = processUserInput(bs, bot.NewContext(tele.Update{Message: &m}), bot, "[failed to download earlier, retried now] "+strings.Join(labels, ", "), false, "", paths...)
+			err = processUserInput(bs, e.first, bot, "[failed to download earlier, retried now] "+strings.Join(labels, ", "), false, "", paths...)
 		}
 		header, lines := "✅ Download retry:", make([]string, len(e.files))
 		for i, f := range e.files {
@@ -270,12 +270,18 @@ func registerMediaCallbacks(bs *types.BotState) {
 				header = "⚠️ Download retry:"
 			}
 		}
-		text, markup := header+"\n"+strings.Join(lines, "\n"), &tele.ReplyMarkup{}
+		text := header + "\n" + strings.Join(lines, "\n")
+		var markup *tg.ReplyInlineMarkup
 		if hint := retryHint(e.files); hint != "" {
 			text += "\n" + hint
-			markup.Inline(markup.Row(markup.Data("🔁 Retry download", "dlretry")))
+			markup = helpers.Keyboard(helpers.Row(helpers.Button("🔁 Retry download", "dlretry")))
 		}
-		helpers.RetryEdit(bot, msg, text, markup)
+		if editErr := helpers.RetryEdit(bot, msg, text, helpers.SendOpts{Markup: markup, Clear: markup == nil}); editErr != nil {
+			return editErr
+		}
+		if markup == nil {
+			retryEntries.Delete(retryKey(c.chatID, msg.ID))
+		}
 		return err
 	})
 }

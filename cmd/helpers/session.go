@@ -14,11 +14,12 @@ import (
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/pairing"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 // ResolveChat finds the TG chat and topic for a tmux target.
-func ResolveChat(sessionState *stores.SessionStateStore, tmuxTarget string) (*tele.Chat, string, int) {
+func ResolveChat(sessionState *stores.SessionStateStore, tmuxTarget string) (int64, int) {
 	sid, info := sessionState.LookupTarget(tmuxTarget)
 	return ResolveSessionChat(sessionState, sid, info)
 }
@@ -26,27 +27,27 @@ func ResolveChat(sessionState *stores.SessionStateStore, tmuxTarget string) (*te
 // ResolveSessionChat finds the TG chat and topic for a session that has already been looked up.
 // Priority: name route > session ID route > default chat. The "Route resolved" line is written when the session has
 // no such line stored yet or its route differs from the stored one; an unchanged route writes nothing.
-func ResolveSessionChat(sessionState *stores.SessionStateStore, sid string, info *stores.SessionInfo) (*tele.Chat, string, int) {
+func ResolveSessionChat(sessionState *stores.SessionStateStore, sid string, info *stores.SessionInfo) (int64, int) {
 	routes, err := config.LoadRoutes()
 	if err == nil && info != nil {
 		if info.Name != "" {
 			if route, ok := routes.NameRouteMap[info.Name]; ok {
 				logRouteOnce(sessionState, sid, fmt.Sprintf("Route resolved: name=%s → chat=%d topic=%d (name route)", info.Name, route.ChatID, route.TopicID))
-				return &tele.Chat{ID: route.ChatID}, strconv.FormatInt(route.ChatID, 10), route.TopicID
+				return route.ChatID, route.TopicID
 			}
 		}
 		if route, ok := routes.NameRouteMap[sid]; ok {
 			logRouteOnce(sessionState, sid, fmt.Sprintf("Route resolved: sessionID=%s → chat=%d topic=%d (session route)", sid[:min(8, len(sid))], route.ChatID, route.TopicID))
-			return &tele.Chat{ID: route.ChatID}, strconv.FormatInt(route.ChatID, 10), route.TopicID
+			return route.ChatID, route.TopicID
 		}
 		sessionState.NoteRouteLine(sid, "")
 	}
 	chatIDStr := pairing.GetDefaultChatID()
 	if chatIDStr == "" {
-		return nil, "", 0
+		return 0, 0
 	}
 	chatIDInt, _ := strconv.ParseInt(chatIDStr, 10, 64)
-	return &tele.Chat{ID: chatIDInt}, chatIDStr, 0
+	return chatIDInt, 0
 }
 
 // logRouteOnce writes line unless it is the line last written for the session.
@@ -96,7 +97,7 @@ func CleanupPendingState(bs *types.BotState, msgID int, uuid, reason string) {
 			logger.Info(fmt.Sprintf("Stale pending cleanup: msg_id=%d uuid=%s reason=%s", msgID, uuid, reason))
 			return
 		}
-		var frozenMarkup *tele.ReplyMarkup
+		var frozenMarkup *tg.ReplyInlineMarkup
 		var msgText string
 		if snap.ToolName == "AskUserQuestion" {
 			frozenMarkup = BuildFrozenMarkup(snap.Questions, "❌ Cancelled", snap.MsgText)
@@ -110,11 +111,11 @@ func CleanupPendingState(bs *types.BotState, msgID int, uuid, reason string) {
 				capturedMarkup := frozenMarkup
 				capturedRich := snap.Rich
 				pendingMsgStore.EditOrDefer(uuid, func(eID int, eChatID int64, editMsgText string, topicID int) {
-					editMsg := &tele.Message{ID: eID, Chat: &tele.Chat{ID: eChatID}}
+					editMsg := telegram.MessageAt(eChatID, eID)
 					if snap.ToolName == "AskUserQuestion" {
 						editMsgText = ""
 					}
-					_, err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
+					err := RetryFreezeEditAuto(bot, editMsg, capturedRich, editMsgText, capturedMarkup)
 					if err != nil {
 						logger.Error(fmt.Sprintf("CleanupPendingState: EDIT failed msg_id=%d err=%v", eID, err))
 					} else {
@@ -122,7 +123,7 @@ func CleanupPendingState(bs *types.BotState, msgID int, uuid, reason string) {
 					}
 				})
 			} else {
-				editMsg := &tele.Message{ID: snap.MsgID, Chat: &tele.Chat{ID: snap.ChatID}}
+				editMsg := telegram.MessageAt(snap.ChatID, snap.MsgID)
 				RetryFreezeEditAuto(bot, editMsg, snap.Rich, msgText, frozenMarkup)
 			}
 		}
@@ -260,7 +261,7 @@ func CancelPermBySnapshot(bs *types.BotState, extractTarget func(string) string,
 // CancelAskBySnapshot cancels an AskUserQuestion using a snapshot (session-exit path).
 // Sends ESC to the tmux pane, resolves the entry, and defers an EDIT to freeze TG buttons.
 // Mirrors CancelPermBySnapshot but for AskUserQuestion entries.
-func CancelAskBySnapshot(bot *tele.Bot, pendingWait *stores.PendingWaitStore, pendingMsgStore *stores.PendingMsgStore, extractTarget func(string) string, snap stores.EntrySnapshot) {
+func CancelAskBySnapshot(bot *telegram.Client, pendingWait *stores.PendingWaitStore, pendingMsgStore *stores.PendingMsgStore, extractTarget func(string) string, snap stores.EntrySnapshot) {
 	// Parse snap.TmuxTarget → send ESC
 	target := extractTarget(snap.TmuxTarget)
 	if target != "" {
@@ -281,9 +282,9 @@ func CancelAskBySnapshot(bot *tele.Bot, pendingWait *stores.PendingWaitStore, pe
 	frozenMarkup := BuildFrozenMarkup(snap.Questions, "❌ Cancelled", snap.MsgText)
 	capturedMarkup := frozenMarkup
 	// EditOrDefer EDIT — editFunc uses PendingMsgStore-provided msgID/chatID
-	pendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, _ string, _ int) {
-		editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-		_, err := RetryEdit(bot, editMsg, capturedMarkup)
+	pendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, body string, _ int) {
+		editMsg := telegram.MessageAt(chatID, msgID)
+		err := RetryFreezeEdit(bot, editMsg, "", capturedMarkup)
 		if err != nil {
 			logger.Error(fmt.Sprintf("CancelAskBySnapshot: EDIT failed uuid=%s err=%v", snap.UUID, err))
 		} else {
@@ -380,13 +381,13 @@ func IsRouteToolNotifyOff(ss *stores.SessionStateStore, tmuxTarget string) bool 
 }
 
 // GetPrivateChat returns the default private chat.
-func GetPrivateChat() (*tele.Chat, string, int) {
+func GetPrivateChat() (int64, int) {
 	chatIDStr := pairing.GetDefaultChatID()
 	if chatIDStr == "" {
-		return nil, "", 0
+		return 0, 0
 	}
 	chatIDInt, _ := strconv.ParseInt(chatIDStr, 10, 64)
-	return &tele.Chat{ID: chatIDInt}, chatIDStr, 0
+	return chatIDInt, 0
 }
 
 // DoDecidePerm resolves a PermissionRequest: ResolveIfUnresolved + EditOrDefer.

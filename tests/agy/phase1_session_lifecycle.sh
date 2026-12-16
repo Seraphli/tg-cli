@@ -120,10 +120,10 @@ PY
   agy_tg 'editMessageText.*Task Completed' > "$AGY_EVIDENCE/context-page-2.json"
   jq -e --argjson sent "$first_page" --arg label "2/$page_count" --arg marker "$marker" '
     def blocks: .result.rich_message.blocks;
-    def details: blocks | map(select(.type == "details"));
+    def details: blocks | map(select(.type == "*tg.PageBlockDetails"));
     def body: [blocks[2:][] | .. | objects | .text? | strings] | join("\n");
     ($sent | body) as $first_body | body as $next_body |
-    .http == 200 and .ok and .result.message_id == $sent.result.message_id and .result.chat.id == $sent.result.chat.id
+    .ok and .result.message_id == $sent.result.message_id and .result.chat.id == $sent.result.chat.id
     and any(.result.reply_markup.inline_keyboard[][]?; .text == $label)
     and (details | length) == 1 and details == ($sent | details)
     and ($first_body | contains($marker)) and ($next_body | contains($marker) | not)
@@ -229,15 +229,15 @@ for number, line in enumerate(work.joinpath("bot.log").read_bytes().decode().spl
     if "] [DEBUG] TG API: " not in line:
         continue
     row = json.loads(line.split("] [DEBUG] TG API: ", 1)[1])
-    request, result = row.get("request") or {}, row.get("result")
+    request, result = row.get("request") or {}, row.get("readback", row.get("result"))
     assert "Injection failed" not in json.dumps(request, ensure_ascii=False), "Injection failed during recovery"
-    if row.get("http") != 200 or row.get("ok") is not True:
+    if row.get("control") or row.get("ok") is not True:
         continue
-    if row["method"] == "setMessageReaction" and result is True:
+    if row["method"] == "setMessageReaction" and result["type"] in ("Updates", "UpdatesCombined", "UpdateShort"):
         if str(request.get("chat_id")) == chat and request.get("message_id") == message:
             reactions.append((number, request["reaction"]))
     if row["method"] in ("sendRichMessage", "sendMessage") and isinstance(result, dict):
-        content = (request.get("rich_message") or {}).get("html") or request.get("text") or ""
+        content = result["text"]
         if "Task Completed" not in content:
             continue
         assert not any(old in content for old in old_markers), "A previous lifecycle completion was resent"
@@ -304,7 +304,7 @@ TMUX_PANE="$AGY_PANE" TMUX="$self_socket,0,0" ./tg-cli --config-dir "$TEST_CONFI
 agy_tg_window > "$AGY_EVIDENCE/file-send-telegram.jsonl"
 jq -es --arg caption "$caption" --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" '
   [.[] | select(.method == "sendDocument" and .result.caption? == $caption)]
-  | length == 1 and (.[0] | .http == 200 and .ok == true
+  | length == 1 and (.[0] | .ok == true
     and .result.chat.id == $chat and .result.message_thread_id == $topic)
 ' "$AGY_EVIDENCE/file-send-telegram.jsonl" >/dev/null ||
   fail "TC1: AGY send-file did not produce exactly one upload in its bound chat and topic"

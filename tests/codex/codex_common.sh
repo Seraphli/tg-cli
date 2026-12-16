@@ -48,6 +48,33 @@ build_codex_launch() {
   printf 'CODEX_HOME=%s %s' "$(printf %q "$CODEX_HOME")" "$q"
 }
 
+# The Working phase binds its forum topic only after the warmup. No notification
+# can be delivered before that bind, so require this pane's native reply.
+codex_working_warmup() {
+  local offset="$1" session stop deadline=$((SECONDS + 35))
+  while (( SECONDS < deadline )); do
+    if session="$(curl -fsS --max-time 2 "http://127.0.0.1:$TEST_PORT/session/list" |
+      jq -er --arg pane "$E2E_PANE" '
+        [.sessions[] | select(.target == $pane) | .id] |
+        select(length == 1) | .[0] | strings | select(length > 0)')"; then
+      stop="$(awk -v offset="$offset" 'NR > offset && sub(/^.*\[INFO\] Raw hook payload \[Stop\]: /, "")' "$LOG_FILE" |
+        jq -sc --arg pane "$E2E_PANE" --arg id "$session" '
+          first(.[] | select(.backend == "codex" and .hook_event_name == "Stop"
+            and .session_id == $id and .tmux_target == $pane)) // empty')"
+      if [ -n "$stop" ]; then
+        jq -e '(.error // "") == "" and (.error_message // "") == ""
+          and (.last_assistant_message | strings | test("^\\s*hello\\s*$"))' <<< "$stop" >/dev/null ||
+          fail "Codex warmup failed or did not reply with hello"
+        echo "Codex warmup: native Stop confirmed hello for the registered pane"
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  pane_log "[start_codex] missing native warmup Stop"
+  fail "Codex warmup: no matching native Stop within 35s"
+}
+
 start_codex() {
   local session_name="${1:-$E2E_SESSION}"
   local install_trap="${2:-true}"
@@ -182,29 +209,33 @@ start_codex() {
   local log_before_warmup
   log_before_warmup=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
   inject_prompt "Reply with exactly one word: hello"
-  elapsed=0
-  while [ $elapsed -lt 90 ]; do
-    if tail -n +"$((log_before_warmup + 1))" "$LOG_FILE" | grep "Session tracked" > /dev/null 2>&1; then
-      echo "Codex warmup: session registered"
-      break
+  if [ -n "${WORKING_TESTS_DIR:-}" ]; then
+    codex_working_warmup "$log_before_warmup"
+  else
+    elapsed=0
+    while [ $elapsed -lt 90 ]; do
+      if tail -n +"$((log_before_warmup + 1))" "$LOG_FILE" | grep "Session tracked" > /dev/null 2>&1; then
+        echo "Codex warmup: session registered"
+        break
+      fi
+      sleep 2
+      elapsed=$((elapsed + 2))
+    done
+    if [ $elapsed -ge 90 ]; then
+      echo "WARN: Codex warmup session registration not detected within 90s"
     fi
-    sleep 2
-    elapsed=$((elapsed + 2))
-  done
-  if [ $elapsed -ge 90 ]; then
-    echo "WARN: Codex warmup session registration not detected within 90s"
-  fi
-  elapsed=0
-  while [ $elapsed -lt 180 ]; do
-    if tail -n +"$((log_before_warmup + 1))" "$LOG_FILE" | grep "Notification sent.*Stop" > /dev/null 2>&1; then
-      echo "Codex warmup: Stop received, warmup complete"
-      break
+    elapsed=0
+    while [ $elapsed -lt 180 ]; do
+      if tail -n +"$((log_before_warmup + 1))" "$LOG_FILE" | grep "Notification sent.*Stop" > /dev/null 2>&1; then
+        echo "Codex warmup: Stop received, warmup complete"
+        break
+      fi
+      sleep 3
+      elapsed=$((elapsed + 3))
+    done
+    if [ $elapsed -ge 180 ]; then
+      echo "WARN: Codex warmup Stop not received within 180s (continuing anyway)"
     fi
-    sleep 3
-    elapsed=$((elapsed + 3))
-  done
-  if [ $elapsed -ge 180 ]; then
-    echo "WARN: Codex warmup Stop not received within 180s (continuing anyway)"
   fi
   sleep 3
   pane_log "[start_codex] after warmup"

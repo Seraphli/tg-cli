@@ -16,14 +16,15 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 // Callbacks holds cmd-level functions injected into hooks to avoid circular imports.
 type Callbacks struct {
-	ResolveChat              func(bs *types.BotState, tmuxTarget string) (*tele.Chat, string, int)
+	ResolveChat              func(bs *types.BotState, tmuxTarget string) (int64, int)
 	ProcessTranscriptUpdates func(bs *types.BotState, sessionID, transcriptPath string, isQuestion ...bool) string
-	SendEventNotification    func(bs *types.BotState, chat *tele.Chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) *tele.Message
+	SendEventNotification    func(bs *types.BotState, chat int64, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int, owners ...telegram.Owner) (int, error)
 	TypingLog                func(format string, args ...interface{})
 	// RouteInjectQueue is the event-driven inject-queue trigger (R2/R5): on an MD-final it claims the target
 	// exactly-once, waits up to 5s for the next hook event (PreToolUse/Stop delivered via InjectRoute.SignalEvent),
@@ -132,37 +133,26 @@ func preparePendingMessage(bs *types.BotState, cb Callbacks, entry *stores.Pendi
 	if info != nil {
 		agentName = info.Name
 	}
-	chat, chatID, topicID := cb.ResolveChat(bs, p.TmuxTarget)
-	if chat == nil {
+	chat, topicID := cb.ResolveChat(bs, p.TmuxTarget)
+	if chat == 0 {
 		return nil, fmt.Errorf("no chat for target %s", p.TmuxTarget)
 	}
 	capturedChat := chat
-	capturedChatID := chatID
 	capturedTopicID := topicID
 	capturedEntry := entry
 
 	sendFn := func() error {
-		result := executeSendPendingMessage(bs, cb, capturedEntry, capturedChat, capturedChatID, capturedTopicID, cwdForRoute, agentName, &p)
+		result := executeSendPendingMessage(bs, cb, capturedEntry, capturedChat, capturedTopicID, cwdForRoute, agentName, &p)
 		if result.MainErr != nil {
+			var pending *telegram.PendingError
+			if errors.As(result.MainErr, &pending) {
+				return nil
+			}
 			// Send failed — mark closed so deferred EDITs are discarded
 			bs.PendingMsgStore.Delete(capturedEntry.UUID)
 			return result.MainErr
 		}
-		// Publish callback coordinates after the send has recorded the rich text and pages.
-		bs.PendingWait.BackfillMsgID(capturedEntry.UUID, result.MsgID, result.ChatID, result.TopicID, result.MsgText)
-		bs.PendingMsgStore.SetAndDrain(capturedEntry.UUID, result.MsgID, result.ChatID, result.MsgText, result.TopicID)
-		// Send "update" frame to the ndjson stream (includes Rich so reconnect can restore it)
-		type updateMsg struct {
-			Type    string `json:"type"`
-			MsgID   int    `json:"msg_id"`
-			ChatID  int64  `json:"chat_id"`
-			TopicID int    `json:"topic_id"`
-			MsgText string `json:"msg_text,omitempty"`
-			Rich    bool   `json:"rich,omitempty"`
-		}
-		if err := sendFrame(updateMsg{Type: "update", MsgID: result.MsgID, ChatID: result.ChatID, TopicID: result.TopicID, MsgText: result.MsgText, Rich: result.Rich}); err != nil {
-			logger.Debug(fmt.Sprintf("preparePendingMessage: sendFrame update failed uuid=%s err=%v", capturedEntry.UUID, err))
-		}
+		publishCard(bs, entry.UUID, result, sendFrame)
 		return nil
 	}
 	return sendFn, nil
@@ -170,8 +160,8 @@ func preparePendingMessage(bs *types.BotState, cb Callbacks, entry *stores.Pendi
 
 // executeSendPendingMessage performs the actual TG network I/O for sending the pending message.
 // Called from inside the send closure dispatched via SessionEvents.TryDispatchAsync.
-func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.PendingWaitEntry, chat *tele.Chat, chatID string, topicID int, cwdForRoute, agentName string, p *helpers.HookPayload) stores.SendResult {
-	chatIDInt, _ := strconv.ParseInt(chatID, 10, 64)
+func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.PendingWaitEntry, chat int64, topicID int, cwdForRoute, agentName string, p *helpers.HookPayload) stores.SendResult {
+
 	if p.AgentID == "" {
 		if p.Backend == "codex" {
 			if updateBody := cb.ProcessTranscriptUpdates(bs, p.SessionID, p.TranscriptPath, true); updateBody != "" {
@@ -182,13 +172,12 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 				// edited in first; the ordered map-delete follows on the Message FIFO.
 				resetCompactAndScheduleDelete(bs, p.SessionID)
 				updChat := chat
-				updChatID := chatID
 				updBody := updateBody
 				bs.MessageQueue.DispatchAsync(p.SessionID, "msg:codex-update", func() error {
-					cb.SendEventNotification(bs, updChat, updChatID, p.SessionID, "PreToolUse", p.Project, cwdForRoute, p.TmuxTarget, updBody, "", agentName, topicID)
+					cb.SendEventNotification(bs, updChat, p.SessionID, "PreToolUse", p.Project, cwdForRoute, p.TmuxTarget, updBody, "", agentName, topicID)
 					return nil
 				})
-				logger.Info(fmt.Sprintf("PreToolUse Update sent for pending request %s (chat=%d)", entry.UUID, chatIDInt))
+				logger.Info(fmt.Sprintf("PreToolUse Update sent for pending request %s (chat=%d)", entry.UUID, chat))
 			}
 		} else {
 			cb.StreamFlushAwaitNewText(bs, p.SessionID)
@@ -259,14 +248,11 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 				content := helpers.BuildAtForwardContent(strings.Join(historyLines, "\n"), strings.Join(triggerLines, "\n"))
 				instructions := fmt.Sprintf("`%s` is asking a question. The message below has a READ-ONLY PRIOR CONTEXT block (lines prefixed `HISTORY> `, reference only) and a LIVE TRIGGER block (lines prefixed `TRIGGER> `) with the question.", agentName)
 				msg := helpers.BuildAtMsg(agentName, peerName, instructions, content)
-				peerChat, _, peerTopicID := cb.ResolveChat(bs, peerInfo.TmuxTarget)
-				if peerChat != nil {
-					var fwdOpts []interface{}
-					if peerTopicID > 0 {
-						fwdOpts = append(fwdOpts, &tele.SendOptions{ThreadID: peerTopicID})
-					}
+				peerChat, peerTopicID := cb.ResolveChat(bs, peerInfo.TmuxTarget)
+				if peerChat != 0 {
+					fwdOpts := helpers.SendOpts{TopicID: peerTopicID}
 					targetHeader := helpers.BuildAtHeader(agentName, peerName) + "\n---\n" + instructions + "\n---\n"
-					helpers.SendPagedForward(bs.Bot, peerChat, targetHeader, content, bs.Pages, "", fwdOpts...)
+					helpers.SendPagedForward(bs.Bot, peerChat, targetHeader, content, bs.Pages, "", fwdOpts)
 				}
 				go func(target, txt string) {
 					injectP := helpers.SafeInjectTextParams{
@@ -281,7 +267,7 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 						HookSessionLocks: &bs.HookSessionLocks,
 						SessionEvents:    bs.SessionEvents,
 						PendingMsgStore:  bs.PendingMsgStore,
-						ResolveChat: func(t string) (*tele.Chat, string, int) {
+						ResolveChat: func(t string) (int64, int) {
 							return cb.ResolveChat(bs, t)
 						},
 						FormatPaneID: notify.FormatPaneID,
@@ -335,10 +321,14 @@ func pendingCardFormat(rich bool) string {
 }
 
 // sendAskQuestion runs on the Message FIFO and returns the sole actionable message.
-func sendAskQuestion(bs *types.BotState, uuid string, chat *tele.Chat, topicID int, data notify.QuestionData) stores.SendResult {
+func sendAskQuestion(bs *types.BotState, uuid string, chat int64, topicID int, data notify.QuestionData) stores.SendResult {
 	cfg, _ := config.LoadAppConfig()
+	snap, _ := bs.PendingWait.GetSnapshot(uuid)
+	owner := telegram.Owner{Kind: "approval", UUID: uuid, SessionID: snap.SessionID, ToolID: snap.ToolUseID, ToolName: snap.ToolName}
+	var randomID int64
+	prepared := func(id int64) error { randomID = id; return nil }
 	text := notify.BuildQuestionText(data)
-	var sent *tele.Message
+	var sent int
 	var delivery helpers.RichDelivery
 	var err error
 	format := helpers.PageRich
@@ -346,14 +336,12 @@ func sendAskQuestion(bs *types.BotState, uuid string, chat *tele.Chat, topicID i
 	sendCard := func() {
 		markup := helpers.RebuildAskMarkup(questions, text)
 		if format == helpers.PageLegacy {
-			sent, err = helpers.RetrySend(bs.Bot, chat, text, &tele.SendOptions{
-				ThreadID: topicID, ParseMode: tele.ModeHTML, ReplyMarkup: markup,
-			})
+			sent, err = helpers.RetrySend(bs.Bot, chat, text, helpers.SendOpts{Owner: owner, Prepared: prepared, TopicID: topicID, HTML: true, Markup: markup})
 			delivery.Legacy = true
 			return
 		}
 		sent, err = helpers.RetrySendRich(bs.Bot, chat, text, helpers.RichSendOpts{
-			TopicID: topicID, Markup: markup, LegacyHTML: text, Delivery: &delivery,
+			Owner: owner, Prepared: prepared, TopicID: topicID, Markup: markup, LegacyHTML: text, Delivery: &delivery,
 		})
 	}
 	if err = helpers.CheckRichPageHTML(text, cfg.RichMaxRunes); err == nil {
@@ -377,7 +365,7 @@ func sendAskQuestion(bs *types.BotState, uuid string, chat *tele.Chat, topicID i
 			}
 		}
 		raw := notify.BuildQuestionDescriptionText(data)
-		format, err = sendQuestionDescriptions(bs.Bot, chat, topicID, raw, format, cfg.RichMaxRunes)
+		format, err = sendQuestionDescriptions(bs.Bot, chat, topicID, raw, format, cfg.RichMaxRunes, owner)
 		if err != nil {
 			return stores.SendResult{MainErr: fmt.Errorf("send AskUserQuestion description: %w", err)}
 		}
@@ -386,15 +374,15 @@ func sendAskQuestion(bs *types.BotState, uuid string, chat *tele.Chat, topicID i
 	if err != nil {
 		return stores.SendResult{MainErr: fmt.Errorf("send AskUserQuestion: %w", err)}
 	}
-	if sent == nil || sent.ID == 0 {
+	if sent == 0 {
 		return stores.SendResult{MainErr: errors.New("send AskUserQuestion returned no message ID")}
 	}
 	rich := !delivery.Legacy
-	bs.PendingWait.SetRich(uuid, rich)
-	return stores.SendResult{MsgID: sent.ID, ChatID: helpers.MessageChatID(sent, chat), TopicID: topicID, MsgText: text, Rich: rich}
+	return stores.SendResult{RandomID: randomID, MsgID: sent, ChatID: chat, TopicID: topicID, MsgText: text, Rich: rich}
 }
 
-func sendQuestionDescriptions(bot *tele.Bot, chat *tele.Chat, topicID int, source string, format helpers.PageFormat, richMax int) (helpers.PageFormat, error) {
+func sendQuestionDescriptions(bot *telegram.Client, chat int64, topicID int, source string, format helpers.PageFormat, richMax int, owner telegram.Owner) (helpers.PageFormat, error) {
+	owner.Kind = "description"
 	offset, delivered := 0, 0
 	for offset < len(source) {
 		pages, err := helpers.BuildSourcePagesFrom(source, offset, helpers.PageHTML, format, richMax, func(page helpers.SourcePage, number, _ int) string {
@@ -404,25 +392,34 @@ func sendQuestionDescriptions(bot *tele.Bot, chat *tele.Chat, topicID int, sourc
 			return format, err
 		}
 		for _, page := range pages {
-			var sent *tele.Message
+			var sent int
+			var id int64
+			prepared := func(n int64) error { id = n; return nil }
 			var delivery helpers.RichDelivery
 			if format == helpers.PageRich {
 				sent, err = helpers.RetrySendRich(bot, chat, page.HTML, helpers.RichSendOpts{
-					TopicID: topicID, LegacyHTML: page.HTML, Delivery: &delivery,
+					Owner: owner, Prepared: prepared, TopicID: topicID, LegacyHTML: page.HTML, Delivery: &delivery,
 				})
 				if errors.Is(err, helpers.ErrLegacyPageLimit) {
 					format = helpers.PageLegacy
 					break
 				}
 			} else {
-				sent, err = helpers.RetrySend(bot, chat, page.HTML, &tele.SendOptions{ThreadID: topicID, ParseMode: tele.ModeHTML})
+				sent, err = helpers.RetrySend(bot, chat, page.HTML, helpers.SendOpts{Owner: owner, Prepared: prepared, TopicID: topicID, HTML: true})
+			}
+			var pending *telegram.PendingError
+			if errors.As(err, &pending) {
+				delivered++
+				offset = page.End
+				continue
 			}
 			if err != nil {
 				return format, err
 			}
-			if sent == nil || sent.ID == 0 {
+			if sent == 0 {
 				return format, errors.New("description send returned no message ID")
 			}
+			_ = helpers.FinishPrepared(bot, id, sent)
 			delivered++
 			offset = page.End
 			if delivery.Legacy {
@@ -436,13 +433,13 @@ func sendQuestionDescriptions(bot *tele.Bot, chat *tele.Chat, topicID int, sourc
 
 // sendPermissionCard runs on the Message FIFO. Callers publish the pending message
 // coordinates only after the rich format and pagination have been recorded.
-func sendPermissionCard(bs *types.BotState, sessionID, uuid string, chat *tele.Chat, topicID int, data notify.PermissionData, suggestionLabel string) stores.SendResult {
-	markup := &tele.ReplyMarkup{}
-	rows := []tele.Row{markup.Row(markup.Data("Allow", "perm", "allow"), markup.Data("Deny", "perm", "deny"))}
+func sendPermissionCard(bs *types.BotState, sessionID, uuid string, chat int64, topicID int, data notify.PermissionData, suggestionLabel string) stores.SendResult {
+
+	rows := []tg.KeyboardInlineButtonRow{helpers.Row(helpers.Button("Allow", "perm", "allow"), helpers.Button("Deny", "perm", "deny"))}
 	if suggestionLabel != "" {
-		rows = append(rows, markup.Row(markup.Data(suggestionLabel, "perm", "sAll")))
+		rows = append(rows, helpers.Row(helpers.Button(suggestionLabel, "perm", "sAll")))
 	}
-	rows = append(rows, markup.Row(markup.Data("❌ Cancel", "perm", "cancel")))
+	rows = append(rows, helpers.Row(helpers.Button("❌ Cancel", "perm", "cancel")))
 
 	cfg, _ := config.LoadAppConfig()
 	entry := &stores.PageEntry{
@@ -453,10 +450,18 @@ func sendPermissionCard(bs *types.BotState, sessionID, uuid string, chat *tele.C
 	if err := helpers.BuildPermissionPages(entry, helpers.PageRich, min(helpers.EffectiveRichRunes(cfg.RichMaxRunes), 30000)); err != nil {
 		return stores.SendResult{MainErr: fmt.Errorf("paginate PermissionRequest: %w", err)}
 	}
+	snap, _ := bs.PendingWait.GetSnapshot(uuid)
+	owner := telegram.Owner{Kind: "approval", SessionID: sessionID, UUID: uuid, ToolID: snap.ToolUseID, ToolName: snap.ToolName, NativeApproval: snap.Backend == "agy"}
+	if len(entry.Chunks) > 1 {
+		owner.PermissionSource = entry.Source.Raw
+		owner.RichLimit = min(helpers.EffectiveRichRunes(cfg.RichMaxRunes), 30000)
+	}
+	var randomID int64
+	prepared := func(id int64) error { randomID = id; return nil }
 	text, markup := helpers.PermissionPageView(entry)
 	var delivery helpers.RichDelivery
 	sent, err := helpers.RetrySendRich(bs.Bot, chat, text, helpers.RichSendOpts{
-		TopicID:             topicID,
+		Owner: owner, Prepared: prepared, TopicID: topicID,
 		Markup:              markup,
 		SkipEntityDetection: true,
 		LegacyHTML:          text,
@@ -466,27 +471,27 @@ func sendPermissionCard(bs *types.BotState, sessionID, uuid string, chat *tele.C
 		if err := helpers.BuildPermissionPages(entry, helpers.PageLegacy, 0); err != nil {
 			return stores.SendResult{MainErr: fmt.Errorf("paginate PermissionRequest: %w", err)}
 		}
+		if len(entry.Chunks) > 1 {
+			owner.PermissionSource = entry.Source.Raw
+		}
 		text, markup = helpers.PermissionPageView(entry)
-		sent, err = helpers.RetrySend(bs.Bot, chat, text, &tele.SendOptions{
-			ThreadID: topicID, ParseMode: tele.ModeHTML, ReplyMarkup: markup,
-		})
+		sent, err = helpers.RetrySend(bs.Bot, chat, text, helpers.SendOpts{Owner: owner, Prepared: prepared, TopicID: topicID, HTML: true, Markup: markup})
 		delivery.Legacy = true
 	}
 	if err != nil {
 		return stores.SendResult{MainErr: fmt.Errorf("send PermissionRequest: %w", err)}
 	}
-	if sent == nil || sent.ID == 0 {
+	if sent == 0 {
 		return stores.SendResult{MainErr: errors.New("send PermissionRequest returned no message ID")}
 	}
-	chatID := helpers.MessageChatID(sent, chat)
+	chatID := chat
 	entry.Rich = !delivery.Legacy
-	bs.PendingWait.SetRich(uuid, entry.Rich)
 	if len(entry.Chunks) > 1 {
-		bs.Pages.Store(chatID, sent.ID, sessionID, entry)
+		bs.Pages.Store(chatID, sent, sessionID, entry)
 	}
-	logger.Info(fmt.Sprintf("Permission request sent: tool=%s project=%s tmux=%s (msg_id=%d pages=%d) uuid=%s fmt=%s", data.ToolName, data.Project, data.TmuxTarget, sent.ID, len(entry.Chunks), uuid, pendingCardFormat(entry.Rich)))
+	logger.Info(fmt.Sprintf("Permission request sent: tool=%s project=%s tmux=%s (msg_id=%d pages=%d) uuid=%s fmt=%s", data.ToolName, data.Project, data.TmuxTarget, sent, len(entry.Chunks), uuid, pendingCardFormat(entry.Rich)))
 	logger.Info(fmt.Sprintf("TG permission message sent full_text:\n%s", text))
-	return stores.SendResult{MsgID: sent.ID, ChatID: chatID, TopicID: topicID, MsgText: text, Rich: entry.Rich}
+	return stores.SendResult{RandomID: randomID, MsgID: sent, ChatID: chatID, TopicID: topicID, MsgText: text, Rich: entry.Rich}
 }
 
 // pendingConnectHandler handles POST /pending/connect — streaming long-connection for blocking events.
@@ -563,8 +568,36 @@ func pendingConnectHandler(bs *types.BotState, cb Callbacks) http.HandlerFunc {
 		// Alias for backward compat within this function
 		send := sendFrame
 
-		bs.PendingWait.BumpGeneration(uuid)
 		existing, exists := bs.PendingWait.Get(uuid)
+		if exists && (existing.SessionID != p.SessionID || existing.ToolUseID != p.ToolUseID || existing.ToolName != p.ToolName) {
+			http.Error(w, "pending owner mismatch", 409)
+			return
+		}
+		if !exists && bs.PendingMsgStore.HasDeferred(uuid) {
+			_ = send(stores.WaitEvent{Type: "cancel"})
+			return
+		}
+		bs.PendingWait.BumpGeneration(uuid)
+		reattach := false
+		if !exists && msgIDQ == 0 && bs.Bot != nil {
+			rows, err := bs.Bot.PendingSends(r.Context())
+			if err != nil {
+				http.Error(w, "pending lookup failed", 500)
+				return
+			}
+			for _, row := range rows {
+				o := row.Owner
+				if o.Kind != "approval" || o.UUID != uuid {
+					continue
+				}
+				if o.SessionID != p.SessionID || o.ToolID != p.ToolUseID || o.ToolName != p.ToolName || o.NativeApproval {
+					http.Error(w, "pending owner mismatch", 409)
+					return
+				}
+				reattach = true
+				break
+			}
+		}
 		isReconnect := exists || msgIDQ != 0
 
 		var entry *stores.PendingWaitEntry
@@ -572,9 +605,9 @@ func pendingConnectHandler(bs *types.BotState, cb Callbacks) http.HandlerFunc {
 			// Reconnect with live store entry — use snapshot to read MsgID safely
 			snap, snapOk := bs.PendingWait.GetSnapshot(uuid)
 			if snapOk && snap.MsgID == 0 {
-				if realMsgID, realChatID, realMsgText, _, ok := bs.PendingMsgStore.Get(uuid); ok && realMsgID != 0 {
+				if realMsgID, realChatID, realMsgText, realTopic, ok := bs.PendingMsgStore.Get(uuid); ok && realMsgID != 0 {
 					// Backfill under lock so all readers see the updated value
-					bs.PendingWait.BackfillMsgID(uuid, realMsgID, realChatID, topicIDQ, realMsgText)
+					bs.PendingWait.BackfillMsgID(uuid, realMsgID, realChatID, realTopic, realMsgText)
 					snap, _ = bs.PendingWait.GetSnapshot(uuid)
 				}
 			}
@@ -617,20 +650,22 @@ func pendingConnectHandler(bs *types.BotState, cb Callbacks) http.HandlerFunc {
 			}
 			parseEntryFields(entry, &p)
 			bs.PendingWait.Register(entry)
-			sendFn, prepErr := preparePendingMessage(bs, cb, entry, sendFrame)
-			if prepErr != nil {
-				logger.Error(fmt.Sprintf("pendingConnect: preparePendingMessage failed uuid=%s err=%v", uuid, prepErr))
-				bs.PendingWait.Remove(uuid)
-				http.Error(w, "failed to prepare TG message", 500)
-				return
+			if !reattach {
+				sendFn, prepErr := preparePendingMessage(bs, cb, entry, nil)
+				if prepErr != nil {
+					logger.Error(fmt.Sprintf("pendingConnect: preparePendingMessage failed uuid=%s err=%v", uuid, prepErr))
+					bs.PendingWait.Remove(uuid)
+					http.Error(w, "failed to prepare TG message", 500)
+					return
+				}
+				// Route SEND through per-session FIFO queue to preserve per-session ordering.
+				// Fall back to inline execution if the channel is full (ordering degraded in rare saturation).
+				if !bs.SessionEvents.TryDispatchAsync(p.SessionID, "send:pending", sendFn) {
+					logger.Info(fmt.Sprintf("pendingConnect: SessionEvents full, running send inline uuid=%s", uuid))
+					go sendFn()
+				}
+				logger.Info(fmt.Sprintf("hook connected: uuid=%s tool=%s (SEND dispatched)", uuid, p.ToolName))
 			}
-			// Route SEND through per-session FIFO queue to preserve per-session ordering.
-			// Fall back to inline execution if the channel is full (ordering degraded in rare saturation).
-			if !bs.SessionEvents.TryDispatchAsync(p.SessionID, "send:pending", sendFn) {
-				logger.Info(fmt.Sprintf("pendingConnect: SessionEvents full, running send inline uuid=%s", uuid))
-				go sendFn()
-			}
-			logger.Info(fmt.Sprintf("hook connected: uuid=%s tool=%s (SEND dispatched)", uuid, p.ToolName))
 		}
 
 		// Deliver any terminal that arrived while no handler was live
@@ -662,9 +697,10 @@ func pendingConnectHandler(bs *types.BotState, cb Callbacks) http.HandlerFunc {
 			regRich = snap.Rich
 		}
 		if regMsgID == 0 {
-			if qMsgID, qChatID, _, _, ok := bs.PendingMsgStore.Get(uuid); ok && qMsgID != 0 {
+			if qMsgID, qChatID, _, qTopicID, ok := bs.PendingMsgStore.Get(uuid); ok && qMsgID != 0 {
 				regMsgID = qMsgID
 				regChatID = qChatID
+				regTopicID = qTopicID
 			}
 		}
 		if err := send(registeredMsg{Type: "registered", MsgID: regMsgID, ChatID: regChatID, TopicID: regTopicID, Rich: regRich}); err != nil {
@@ -673,11 +709,14 @@ func pendingConnectHandler(bs *types.BotState, cb Callbacks) http.HandlerFunc {
 		}
 
 		// Set live and wait for answer or disconnect via BeginLive
-		_, liveCh, liveGen, liveFound := bs.PendingWait.BeginLive(uuid)
+		liveSnap, liveCh, liveGen, liveFound := bs.PendingWait.BeginLive(uuid, sendFrame)
 		if !liveFound {
 			// Entry was swept or cancelled before we got here
 			logger.Info(fmt.Sprintf("pendingConnect: entry gone before BeginLive uuid=%s", uuid))
 			return
+		}
+		if regMsgID == 0 && liveSnap.MsgID != 0 && !liveSnap.Resolved {
+			writeCardUpdate(sendFrame, stores.SendResult{MsgID: liveSnap.MsgID, ChatID: liveSnap.ChatID, TopicID: liveSnap.TopicID, Rich: liveSnap.Rich, MsgText: liveSnap.MsgText})
 		}
 		select {
 		case ev := <-liveCh:
@@ -721,4 +760,82 @@ func pendingConnectHandler(bs *types.BotState, cb Callbacks) http.HandlerFunc {
 func ScanPendingDir(bs *types.BotState, cb Callbacks, scanLaunchDir func(*types.BotState)) {
 	// Scan launch state files for /bot_new crash recovery
 	scanLaunchDir(bs)
+}
+
+func writeCardUpdate(write func(any) error, r stores.SendResult) {
+	if write != nil {
+		_ = write(map[string]any{"type": "update", "msg_id": r.MsgID, "chat_id": r.ChatID, "topic_id": r.TopicID, "msg_text": r.MsgText, "rich": r.Rich})
+	}
+}
+
+func publishCard(bs *types.BotState, uuid string, r stores.SendResult, write func(any) error) {
+	bs.PendingWait.SetRich(uuid, r.Rich)
+	live := bs.PendingWait.BackfillMsgID(uuid, r.MsgID, r.ChatID, r.TopicID, r.MsgText)
+	if edit := bs.PendingMsgStore.SetAndTakeEdit(uuid, r.MsgID, r.ChatID, r.MsgText, r.TopicID); edit != nil {
+		if snap, ok := bs.PendingWait.GetSnapshot(uuid); ok && snap.Backend == "agy" {
+			bs.Bot.SendAsync(edit)
+		} else {
+			edit()
+		}
+	}
+	if write == nil {
+		write = live
+	}
+	writeCardUpdate(write, r)
+	if r.RandomID != 0 {
+		_ = helpers.FinishPrepared(bs.Bot, r.RandomID, r.MsgID)
+	}
+}
+
+// CompletePending applies an exact receipt only to its original business owner.
+func CompletePending(bs *types.BotState, p telegram.PendingSend) error {
+	o := p.Owner
+	if o.Kind != "approval" {
+		return bs.MessageQueue.Dispatch(o.SessionID, "msg:confirm", func() error {
+			bs.MsgIDMap.Confirm(o.InternalID, p.RandomID, o.SessionID, o.ToolID, p.MsgID, p.Payload.Rich)
+			return nil
+		})
+	}
+	snap, ok := bs.PendingWait.GetSnapshot(o.UUID)
+	if !ok && !bs.PendingMsgStore.HasDeferred(o.UUID) {
+		if o.NativeApproval {
+			return bs.Bot.Delete(bs.Bot.Context, p.ChatID, p.MsgID)
+		}
+		return errors.New("waiting for hook reconnect")
+	}
+	if ok && (snap.SessionID != o.SessionID || snap.ToolUseID != o.ToolID || snap.ToolName != o.ToolName || snap.MsgID != 0 && snap.MsgID != p.MsgID) {
+		return errors.New("approval owner mismatch")
+	}
+	if snap.MsgID == p.MsgID && (snap.ChatID != p.ChatID || snap.TopicID != p.TopicID) {
+		return errors.New("approval coordinate mismatch")
+	}
+	if snap.MsgID == p.MsgID {
+		return nil
+	}
+	text := p.Payload.Text
+	if p.Payload.Rich {
+		text = p.Payload.LegacyHTML
+	}
+	if o.PermissionSource != "" {
+		entry := &stores.PageEntry{Event: "PermissionRequest", TopicID: p.TopicID, CurrentPage: 1, Rich: p.Payload.Rich, Source: &stores.PageSource{Raw: o.PermissionSource}}
+		if kb := p.Payload.Markup; kb != nil {
+			for _, row := range kb.Rows {
+				if len(row.Buttons) > 0 {
+					if cb, ok := row.Buttons[0].Type.(*tg.InlineButtonTypeCallback); ok && strings.HasPrefix(string(cb.Data), "\fperm|") {
+						entry.PermRows = append(entry.PermRows, row)
+					}
+				}
+			}
+		}
+		format := helpers.PageRich
+		if !p.Payload.Rich {
+			format = helpers.PageLegacy
+		}
+		if err := helpers.BuildPermissionPages(entry, format, o.RichLimit); err != nil {
+			return err
+		}
+		bs.Pages.Store(p.ChatID, p.MsgID, o.SessionID, entry)
+	}
+	publishCard(bs, o.UUID, stores.SendResult{MsgID: p.MsgID, ChatID: p.ChatID, TopicID: p.TopicID, MsgText: text, Rich: p.Payload.Rich}, nil)
+	return nil
 }

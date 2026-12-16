@@ -160,13 +160,30 @@ func (a *Archive) CompleteSend(id, chatID, tgMsgID int64, rich bool, content, cc
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE messages SET chat_id=?, tg_msg_id=?, cc_message_id=? WHERE id=?`, chatID, tgMsgID, ccMessageID, id); err != nil {
-		tx.Rollback()
+	defer tx.Rollback()
+	if tgMsgID <= 0 {
+		return fmt.Errorf("archive: invalid message ID %d", tgMsgID)
+	}
+	result, err := tx.Exec(`UPDATE messages SET chat_id=?, tg_msg_id=?, cc_message_id=? WHERE id=? AND tg_msg_id=0`, chatID, tgMsgID, ccMessageID, id)
+	if err != nil {
 		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var chat, msg int64
+		if err := tx.QueryRow(`SELECT chat_id, tg_msg_id FROM messages WHERE id=?`, id).Scan(&chat, &msg); err != nil {
+			return err
+		}
+		if chat != chatID || msg != tgMsgID {
+			return fmt.Errorf("archive: conflicting coordinates for reservation %d", id)
+		}
+		return nil
 	}
 	if _, err := tx.Exec(`INSERT INTO operations(msg_id, op, ts, rich, text_len, content) VALUES(?, 'send', ?, ?, ?, ?)`,
 		id, nowMillis(), boolToInt(rich), runeLen(content), content); err != nil {
-		tx.Rollback()
 		return err
 	}
 	return tx.Commit()

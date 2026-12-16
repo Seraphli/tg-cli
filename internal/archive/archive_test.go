@@ -121,6 +121,16 @@ func TestCompleteSendMigratesChat(t *testing.T) {
 	if err := a.CompleteSend(id, -200, 900, false, "body", ""); err != nil { // final chat id differs
 		t.Fatalf("CompleteSend: %v", err)
 	}
+	if err := a.CompleteSend(id, -200, 900, false, "body", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CompleteSend(id, -100, 900, false, "body", ""); err == nil {
+		t.Fatal("accepted conflicting late receipt")
+	}
+	var sends int
+	if err := a.db.QueryRow(`SELECT count(*) FROM operations WHERE msg_id=? AND op='send'`, id).Scan(&sends); err != nil || sends != 1 {
+		t.Fatalf("send count=%d, err=%v", sends, err)
+	}
 	var chatID int64
 	if err := a.db.QueryRow(`SELECT chat_id FROM messages WHERE id=?`, id).Scan(&chatID); err != nil {
 		t.Fatalf("query: %v", err)

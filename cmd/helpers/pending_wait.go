@@ -8,7 +8,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 // CanonicalToolInput returns a stable sorted-key JSON string for correlation.
@@ -68,12 +68,12 @@ func FreezeWaitEntryOnDesktop(bs *types.BotState, snap stores.EntrySnapshot, lab
 	capturedLabel := label
 	capturedMarkup := frozenMarkup
 	capturedSession := snap.SessionID
-	pendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, _ string, _ int) {
+	pendingMsgStore.EditOrDefer(snap.UUID, func(msgID int, chatID int64, body string, _ int) {
 		// I/O-only callback: capture the resolved coords and enqueue msg:freeze-edit onto the Message FIFO
 		// (INV2). Fire-and-forget — no returned msg_id is reused, so DispatchAsync in Hook-FIFO order.
 		messageQueue.DispatchAsync(capturedSession, "msg:freeze-edit", func() error {
-			editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-			_, err := RetryEdit(bot, editMsg, capturedMarkup)
+			editMsg := telegram.MessageAt(chatID, msgID)
+			err := RetryFreezeEdit(bot, editMsg, "", capturedMarkup)
 			if err != nil {
 				logger.Error(fmt.Sprintf("FreezeWaitEntry: EDIT failed msg_id=%d label=%s err=%v", msgID, capturedLabel, err))
 			} else {
@@ -119,8 +119,8 @@ func FreezePermissionEdit(bs *types.BotState, snap stores.EntrySnapshot, label s
 					bs.Pages.UpdatePermissionPage(chatID, msgID, entry, entry.CurrentPage, rows)
 				}
 			} else {
-				msg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-				_, err = RetryFreezeEditAuto(bs.Bot, msg, rich, body, BuildFrozenPermMarkup(label, suggestionLabel))
+				msg := telegram.MessageAt(chatID, msgID)
+				err = RetryFreezeEditAuto(bs.Bot, msg, rich, body, BuildFrozenPermMarkup(label, suggestionLabel))
 			}
 			if err != nil {
 				logger.Error(fmt.Sprintf("FreezeWaitEntry: EDIT failed msg_id=%d label=%s err=%v", msgID, label, err))

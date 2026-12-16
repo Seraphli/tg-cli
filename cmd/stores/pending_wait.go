@@ -50,6 +50,7 @@ type PendingWaitEntry struct {
 	Ch                 chan WaitEvent  // buffered cap 1; the live connect handler reads it
 	Terminal           *WaitEvent      // set if a terminal arrives with no live reader (delivered on next connect)
 	Generation         int             // bumped on each (re)connect
+	writeUpdate        func(any) error
 	LiveGen            int             // generation of the currently-live handler (0 = none)
 	Live               bool            // a connect handler is actively reading Ch right now
 	Resolved           bool            // a terminal was produced; freeze done; awaiting delivery+removal
@@ -284,6 +285,7 @@ func (s *PendingWaitStore) ClearLive(uuid string, gen int) {
 		return
 	}
 	if e.LiveGen == gen {
+		e.writeUpdate = nil
 		e.Live = false
 	}
 }
@@ -344,17 +346,21 @@ func (s *PendingWaitStore) ResolveIfUnresolved(uuid string, ev WaitEvent) (won b
 }
 
 // BackfillMsgID sets the MsgID, ChatID, TopicID, MsgText, and Rich on an existing entry.
-func (s *PendingWaitStore) BackfillMsgID(uuid string, msgID int, chatID int64, topicID int, msgText string) {
+func (s *PendingWaitStore) BackfillMsgID(uuid string, msgID int, chatID int64, topicID int, msgText string) func(any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.entries[uuid]
 	if !ok {
-		return
+		return nil
 	}
 	e.MsgID = msgID
 	e.ChatID = chatID
 	e.TopicID = topicID
 	e.MsgText = msgText
+	if e.Live && e.Generation == e.LiveGen && !e.Resolved {
+		return e.writeUpdate
+	}
+	return nil
 }
 
 // SetRich marks the entry as having been sent in rich format (persisted across bot restarts).
@@ -496,7 +502,7 @@ func (s *PendingWaitStore) FindBySessionSnapshots(sessionID string) []EntrySnaps
 
 // BeginLive marks the entry as live and returns a snapshot, a receive-only channel, and the generation.
 // The caller reads from the channel for live events. Returns (snap, ch, gen, found).
-func (s *PendingWaitStore) BeginLive(uuid string) (snap EntrySnapshot, ch <-chan WaitEvent, gen int, found bool) {
+func (s *PendingWaitStore) BeginLive(uuid string, writer ...func(any) error) (snap EntrySnapshot, ch <-chan WaitEvent, gen int, found bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.entries[uuid]
@@ -504,8 +510,18 @@ func (s *PendingWaitStore) BeginLive(uuid string) (snap EntrySnapshot, ch <-chan
 		return EntrySnapshot{}, nil, 0, false
 	}
 	e.Generation++
+	if e.Terminal != nil {
+		select {
+		case e.Ch <- *e.Terminal:
+			e.Terminal = nil
+		default:
+		}
+	}
 	e.Live = true
 	e.LiveGen = e.Generation
+	if len(writer) > 0 {
+		e.writeUpdate = writer[0]
+	}
 	return snapshotOf(e), e.Ch, e.Generation, true
 }
 

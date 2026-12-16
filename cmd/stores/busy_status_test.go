@@ -11,7 +11,7 @@ func TestBusyStatusStore_Reserve(t *testing.T) {
 	s := NewBusyStatusStore(dir)
 
 	// First Reserve creates a placeholder with MsgID==0.
-	e, created := s.Reserve(100, 0)
+	e, created, _ := s.Reserve(100, 0)
 	if !created {
 		t.Fatal("first Reserve should create")
 	}
@@ -23,7 +23,7 @@ func TestBusyStatusStore_Reserve(t *testing.T) {
 	}
 
 	// Second Reserve returns the existing entry.
-	_, created2 := s.Reserve(100, 0)
+	_, created2, _ := s.Reserve(100, 0)
 	if created2 {
 		t.Fatal("second Reserve should NOT create (entry exists)")
 	}
@@ -103,7 +103,7 @@ func TestBusyStatusStore_PersistenceReload(t *testing.T) {
 
 	// Create a new store pointing at the same dir and load.
 	s2 := NewBusyStatusStore(dir)
-	s2.Load()
+	s2.Load(1)
 
 	e2, ok := s2.Get(7, 3)
 	if !ok {
@@ -172,7 +172,7 @@ func TestBusyStatusStore_LoadMissingFile(t *testing.T) {
 	dir := t.TempDir()
 	s := NewBusyStatusStore(dir)
 	// Load on a missing file must not panic or error.
-	s.Load()
+	s.Load(1)
 	os.Remove(dir + "/busy_status.json") // ensure file doesn't exist
-	s.Load()
+	s.Load(1)
 }

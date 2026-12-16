@@ -2,17 +2,18 @@ package stores
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
-
-	"github.com/Seraphli/tg-cli/internal/logger"
 )
 
 // BusyStatusEntry tracks the in-Telegram status message for a (chatID, topicID) route.
 type BusyStatusEntry struct {
+	BotID       int64     `json:"bot_id"`
+	RandomID    int64     `json:"random_id,omitempty"`
 	ChatID      int64     `json:"chat_id"`
 	TopicID     int       `json:"topic_id"`
 	MsgID       int       `json:"msg_id"`
@@ -27,6 +28,7 @@ type BusyStatusEntry struct {
 // BusyStatusStore persists and manages busy-status messages per (chatID, topicID) route.
 // acting serializes outgoing API calls per key so a slow 1s tick never races the next.
 type BusyStatusStore struct {
+	botID     int64
 	mu        sync.Mutex
 	entries   map[string]*BusyStatusEntry
 	acting    map[string]bool
@@ -49,20 +51,18 @@ func busyKey(chatID int64, topicID int) string {
 // Reserve atomically checks-and-creates a placeholder entry (MsgID==0, all timestamps zero) for the
 // key. Returns (copy, true) when created, (copy, false) when an entry already exists.
 // Persists on create.
-func (s *BusyStatusStore) Reserve(chatID int64, topicID int) (BusyStatusEntry, bool) {
+func (s *BusyStatusStore) Reserve(chatID int64, topicID int) (BusyStatusEntry, bool, error) {
 	key := busyKey(chatID, topicID)
 	s.mu.Lock()
 	if existing, ok := s.entries[key]; ok {
 		cp := *existing
 		s.mu.Unlock()
-		return cp, false
+		return cp, false, nil
 	}
-	e := &BusyStatusEntry{ChatID: chatID, TopicID: topicID}
-	s.entries[key] = e
-	s.saveLocked()
-	cp := *e
-	s.mu.Unlock()
-	return cp, true
+	defer s.mu.Unlock()
+	e := BusyStatusEntry{BotID: s.botID, ChatID: chatID, TopicID: topicID}
+	err := s.setLocked(key, &e)
+	return e, err == nil, err
 }
 
 // Get returns a defensive copy of the entry for (chatID, topicID), or zero value + false if absent.
@@ -78,28 +78,38 @@ func (s *BusyStatusStore) Get(chatID int64, topicID int) (BusyStatusEntry, bool)
 }
 
 // Update overwrites the stored entry for e.ChatID/e.TopicID with a copy of e and persists.
-func (s *BusyStatusStore) Update(e BusyStatusEntry) {
-	key := busyKey(e.ChatID, e.TopicID)
+func (s *BusyStatusStore) Update(e BusyStatusEntry) error {
 	s.mu.Lock()
-	cp := e
-	s.entries[key] = &cp
-	s.saveLocked()
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if e.BotID != 0 && e.BotID != s.botID {
+		return errors.New("busy identity mismatch")
+	}
+	e.BotID = s.botID
+	return s.setLocked(busyKey(e.ChatID, e.TopicID), &e)
 }
 
-// Delete removes the entry for (chatID, topicID) and persists.
-func (s *BusyStatusStore) Delete(chatID int64, topicID int) {
-	key := busyKey(chatID, topicID)
+func (s *BusyStatusStore) setLocked(key string, e *BusyStatusEntry) error {
+	old := s.entries[key]
+	if e == nil {
+		delete(s.entries, key)
+	} else {
+		s.entries[key] = e
+	}
+	if err := s.saveLocked(); err != nil {
+		if old == nil {
+			delete(s.entries, key)
+		} else {
+			s.entries[key] = old
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *BusyStatusStore) Delete(chatID int64, topicID int) error {
 	s.mu.Lock()
-	_, had := s.entries[key]
-	delete(s.entries, key)
-	if had {
-		s.saveLocked()
-	}
-	s.mu.Unlock()
-	if had {
-		logger.Info(fmt.Sprintf("BusyStatus.Delete: chat=%d topic=%d", chatID, topicID))
-	}
+	defer s.mu.Unlock()
+	return s.setLocked(busyKey(chatID, topicID), nil)
 }
 
 // GetAll returns defensive copies of all current entries.
@@ -108,17 +118,25 @@ func (s *BusyStatusStore) GetAll() []BusyStatusEntry {
 	defer s.mu.Unlock()
 	result := make([]BusyStatusEntry, 0, len(s.entries))
 	for _, e := range s.entries {
-		result = append(result, *e)
+		if e.BotID == s.botID {
+			result = append(result, *e)
+		}
 	}
 	return result
 }
 
 // Clear removes all entries from the store and persists.
-func (s *BusyStatusStore) Clear() {
+func (s *BusyStatusStore) Clear() error {
 	s.mu.Lock()
-	s.entries = make(map[string]*BusyStatusEntry)
-	s.saveLocked()
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	for k, e := range s.entries {
+		if e.BotID == s.botID {
+			if err := s.setLocked(k, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // TryBeginAction atomically claims the per-key action slot. Returns false if a claim already
@@ -141,24 +159,65 @@ func (s *BusyStatusStore) EndAction(key string) {
 	delete(s.acting, key)
 }
 
-func (s *BusyStatusStore) saveLocked() {
-	data, _ := json.MarshalIndent(s.entries, "", "  ")
-	path := filepath.Join(s.configDir, "busy_status.json")
-	os.WriteFile(path, data, 0644)
+func (s *BusyStatusStore) saveLocked() error {
+	data, err := json.MarshalIndent(s.entries, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(s.configDir, ".busy-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), filepath.Join(s.configDir, "busy_status.json"))
 }
 
-// Load reads the persisted entries from disk into the store.
-func (s *BusyStatusStore) Load() {
-	path := filepath.Join(s.configDir, "busy_status.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return
+func (s *BusyStatusStore) Load(botID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if botID <= 0 {
+		return errors.New("invalid busy identity")
+	}
+	data, err := os.ReadFile(filepath.Join(s.configDir, "busy_status.json"))
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	var loaded map[string]*BusyStatusEntry
-	if json.Unmarshal(data, &loaded) == nil && loaded != nil {
-		s.mu.Lock()
-		s.entries = loaded
-		s.mu.Unlock()
-		logger.Info(fmt.Sprintf("BusyStatus loaded: %d entries", len(loaded)))
+	if err == nil {
+		if err = json.Unmarshal(data, &loaded); err != nil {
+			return err
+		}
 	}
+	current := make(map[string]*BusyStatusEntry)
+	for _, e := range loaded {
+		if e == nil {
+			return errors.New("invalid busy entry")
+		}
+		if e.BotID == 0 {
+			e.BotID = botID
+		}
+		key := busyKey(e.ChatID, e.TopicID)
+		if e.BotID != botID {
+			key = fmt.Sprintf("%d:%s", e.BotID, key)
+		}
+		if current[key] != nil {
+			return errors.New("duplicate busy entry")
+		}
+		current[key] = e
+	}
+	s.botID, s.entries = botID, current
+	if len(current) > 0 {
+		return s.saveLocked()
+	}
+	return nil
 }

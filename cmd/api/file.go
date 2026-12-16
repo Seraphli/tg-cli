@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,7 +13,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/logger"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 func registerFile(mux *http.ServeMux, bs *types.BotState) {
@@ -47,7 +48,7 @@ func registerFile(mux *http.ServeMux, bs *types.BotState) {
 		if info.Size() > 50*1024*1024 {
 			logger.Info(fmt.Sprintf("[File] rejected: %s — too large (%d bytes, max 50MB)", req.FilePath, info.Size()))
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": fmt.Sprintf("file too large: %d bytes (max 50MB for Telegram Bot API)", info.Size())})
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": fmt.Sprintf("file too large: %d bytes (max 50MB for Telegram)", info.Size())})
 			return
 		}
 		var sid string
@@ -71,57 +72,54 @@ func registerFile(mux *http.ServeMux, bs *types.BotState) {
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": routeError})
 			return
 		}
-		chat, _, topicID := helpers.ResolveSessionChat(bs.SessionState, sid, session)
-		ext := strings.ToLower(filepath.Ext(req.FilePath))
-		imageExts := map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true}
-		var sendable interface{}
-		if imageExts[ext] {
-			sendable = &tele.Photo{
-				File:    tele.FromDisk(req.FilePath),
-				Caption: req.Caption,
-			}
-		} else {
-			sendable = &tele.Document{
-				File:     tele.FromDisk(req.FilePath),
-				FileName: filepath.Base(req.FilePath),
-				Caption:  req.Caption,
-			}
-		}
-		if chat == nil {
+		chatID, topicID := helpers.ResolveSessionChat(bs.SessionState, sid, session)
+		if chatID == 0 {
 			logger.Info(fmt.Sprintf("[File] rejected: %s — no target chat resolved", req.FilePath))
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "no target chat resolved"})
 			return
 		}
-		var sendOpts []interface{}
-		if topicID > 0 {
-			sendOpts = append(sendOpts, &tele.SendOptions{ThreadID: topicID})
-		}
+		w.Header().Set("Content-Type", "application/json")
 		fileName := filepath.Base(req.FilePath)
-		fileSize := info.Size()
+		src, err := os.Open(req.FilePath)
+		if err != nil {
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "cannot open file"})
+			return
+		}
+		opened, e := src.Stat()
+		if e != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+			src.Close()
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "file changed"})
+			return
+		}
+		ext := strings.ToLower(filepath.Ext(fileName))
+		photo := ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" || ext == ".webp"
+		id, err := bot.Prepare(r.Context(), telegram.PendingSend{ChatID: chatID, TopicID: topicID, MediaLimit: 50 << 20, Payload: telegram.Payload{FileName: fileName, Photo: photo, Text: req.Caption}}, src)
+		src.Close()
+		if err != nil {
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "cannot stage file"})
+			return
+		}
 		if req.Async {
-			go func() {
-				msg, err := helpers.RetrySend(bot, chat, sendable, sendOpts...)
-				if err != nil {
-					logger.Error(fmt.Sprintf("[File] send failed: %s (%d bytes) to chat %d: %v", fileName, fileSize, chat.ID, err))
-					helpers.RetrySend(bot, chat, fmt.Sprintf("❌ send-file failed: %s — %v", fileName, err), sendOpts...)
-					return
+			bot.SendAsync(func() {
+				_, err := helpers.SendPrepared(bot, id, nil)
+				var pending *telegram.PendingError
+				if err != nil && !errors.As(err, &pending) {
+					logger.Error(fmt.Sprintf("Telegram file send failed chat=%d", chatID))
+					helpers.RetrySend(bot, chatID, fmt.Sprintf("❌ send-file failed: %s", fileName), helpers.SendOpts{TopicID: topicID})
 				}
-				logger.Info(fmt.Sprintf("[File] File sent: %s to chat %d (msg_id=%d)", fileName, chat.ID, msg.ID))
-			}()
-			w.Header().Set("Content-Type", "application/json")
+			})
 			json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": fmt.Sprintf("queued: %s", fileName)})
 			return
 		}
-		msg, err := helpers.RetrySend(bot, chat, sendable, sendOpts...)
-		if err != nil {
-			logger.Error(fmt.Sprintf("[File] send failed: %s (%d bytes) to chat %d: %v", fileName, fileSize, chat.ID, err))
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": fmt.Sprintf("telegram send failed: %v", err)})
+		if _, err := helpers.SendPrepared(bot, id, nil); err != nil {
+			reason := "telegram send failed"
+			if errors.As(err, new(*telegram.PendingError)) {
+				reason = "telegram delivery pending"
+			}
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": reason})
 			return
 		}
-		logger.Info(fmt.Sprintf("[File] File sent: %s to chat %d (msg_id=%d)", fileName, chat.ID, msg.ID))
-		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": fmt.Sprintf("File sent: %s", fileName)})
 	})
 }

@@ -14,8 +14,8 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/notify"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 type agyEventNotice struct {
@@ -48,16 +48,16 @@ func newAGYEventTest(t *testing.T) *agyEventTest {
 	h := &agyEventTest{bs: bs, server: server, payload: p}
 	h.cb = Callbacks{
 		TypingLog: func(string, ...interface{}) {},
-		SendEventNotification: func(_ *types.BotState, _ *tele.Chat, _, _, event, _, _, _, body, _, _ string, _ int) *tele.Message {
+		SendEventNotification: func(_ *types.BotState, _ int64, _, event, _, _, _, body, _, _ string, _ int, _ ...telegram.Owner) (int, error) {
 			h.notices = append(h.notices, agyEventNotice{event, body})
-			return &tele.Message{ID: len(h.notices)}
+			return len(h.notices), nil
 		},
 	}
 	return h
 }
 
 func (h *agyEventTest) event(event string) bool {
-	return handleAGYEvent(h.bs, h.cb, &h.payload, event, &tele.Chat{ID: -1001}, "-1001", "", "agy-test", 17)
+	return handleAGYEvent(h.bs, h.cb, &h.payload, event, int64(-1001), "", "agy-test", 17)
 }
 
 func (h *agyEventTest) append(t *testing.T, records string) {
@@ -534,15 +534,15 @@ func TestAGYEventToolResultThroughSystemNotice(t *testing.T) {
 			h.readTurn(t)
 			h.event("PreInvocation")
 
-			chat := &tele.Chat{ID: -1001}
+			chat := int64(-1001)
 			const body = "<details><summary>Read</summary>input.txt</details>"
 			internalID := h.bs.MsgIDMap.Allocate()
-			var message *tele.Message
+			var message int
 			err := h.bs.MessageQueue.Dispatch(h.payload.SessionID, "test:tool-use", func() error {
 				var err error
 				message, err = helpers.RetrySendRich(h.bs.Bot, chat, body, helpers.RichSendOpts{TopicID: 17})
 				if err == nil {
-					h.bs.MsgIDMap.Set(internalID, message.ID, h.payload.SessionID)
+					h.bs.MsgIDMap.Set(internalID, message, h.payload.SessionID)
 				}
 				return err
 			})
@@ -550,7 +550,7 @@ func TestAGYEventToolResultThroughSystemNotice(t *testing.T) {
 				t.Fatal(err)
 			}
 			h.bs.ToolUseMsgs.Store("read", &stores.ToolUseMsgEntry{
-				InternalID: internalID, ChatID: chat.ID, TopicID: 17, Body: body, Rich: true, SessionID: h.payload.SessionID,
+				InternalID: internalID, ChatID: chat, TopicID: 17, Body: body, Rich: true, SessionID: h.payload.SessionID,
 			})
 
 			if timing == "before-post-tool-use" {
@@ -588,8 +588,8 @@ func TestAGYEventToolResultThroughSystemNotice(t *testing.T) {
 				}
 				rich, _ := call.Params["rich_message"].(map[string]interface{})
 				html, _ := rich["html"].(string)
-				if fmt.Sprint(call.Params["message_id"]) != fmt.Sprint(message.ID) ||
-					fmt.Sprint(call.Params["chat_id"]) != chat.Recipient() || strings.Count(html, "native tool result") != 1 {
+				if fmt.Sprint(call.Params["message_id"]) != fmt.Sprint(message) ||
+					fmt.Sprint(call.Params["chat_id"]) != fmt.Sprint(chat) || strings.Count(html, "native tool result") != 1 {
 					t.Errorf("edit did not target the original tool message with one native result: %+v", call)
 				}
 			}

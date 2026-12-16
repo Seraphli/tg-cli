@@ -17,7 +17,7 @@ if ! [[ "$E2E_FORUM_CHAT_ID" =~ ^-[0-9]+$ ]]; then
   fail "E2E_FORUM_CHAT_ID is not a group chat id (-100...): $E2E_FORUM_CHAT_ID"
 fi
 FORUM="$E2E_FORUM_CHAT_ID"
-AGENT_NAME="e2e-forum"
+AGENT_NAME="$E2E_RUN_ID-e2e-forum"
 TOPICS=()
 ROUTE_TOPIC=0
 
@@ -55,8 +55,7 @@ bind_via_cli() {
 }
 
 # EXIT trap, runs also when an assertion failed: unbind, delete every topic this phase saw, then the
-# harness cleanup (stop_claude or session kill). The bot token is read into a variable and handed to curl
-# on stdin (curl config), never in argv and never echoed.
+# harness cleanup (stop_claude or session kill).
 _forum_cleanup() {
   local rc=$?
   set +e +u
@@ -65,14 +64,11 @@ _forum_cleanup() {
   curl -s -X POST -H "Content-Type: application/json" \
     -d "$(jq -n --arg n "$AGENT_NAME" '{name: $n}')" \
     "http://127.0.0.1:$TEST_PORT/route/unbind" > /dev/null 2>&1
-  local token t
-  token=$(jq -r '.botToken // empty' "$CREDENTIALS" 2>/dev/null)
+  local t
   for t in "${TOPICS[@]}"; do
-    printf 'url = "https://api.telegram.org/bot%s/deleteForumTopic"\n' "$token" \
-      | curl -s -K - -d chat_id="$FORUM" -d message_thread_id="$t" \
-      | jq -r --arg t "$t" '"  [cleanup] deleteForumTopic thread=" + $t + " ok=" + (.ok | tostring) + " " + (.description // "")'
+    e2e_telegram deleteForumTopic -H 'Content-Type: application/json' -d \
+      "$(jq -n --argjson chat "$FORUM" --argjson topic "$t" '{chat_id:$chat,message_thread_id:$topic}')" || rc=1
   done
-  token=""
   (exit "$rc")
   _cc_phase_cleanup
 }

@@ -20,7 +20,6 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 const questionChatID, questionTopicID = -101, 22
@@ -49,8 +48,8 @@ func newQuestionDeliveryTest(t *testing.T, maxRunes int, text, label string) (*t
 		PendingWait: stores.NewPendingWaitStore(), PendingMsgStore: stores.NewPendingMsgStore(),
 		CompactTools: stores.NewCompactToolStore(),
 	}
-	cb := Callbacks{ResolveChat: func(*types.BotState, string) (*tele.Chat, string, int) {
-		return &tele.Chat{ID: questionChatID}, strconv.Itoa(questionChatID), questionTopicID
+	cb := Callbacks{ResolveChat: func(*types.BotState, string) (int64, int) {
+		return questionChatID, questionTopicID
 	}}
 	q := notify.QuestionEntry{
 		Header: "Test question", Question: text, MultiSelect: true,
@@ -117,15 +116,15 @@ func TestPendingQuestionDelivery(t *testing.T) {
 				sends++
 				richCalls++
 				if richCalls == tc.reject {
-					return tgfake.Reply{Err: "Bad Request: can't parse rich message"}
+					return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 				}
 				successful = append(successful, sends-1)
-				return tgfake.Reply{Result: map[string]interface{}{"message_id": sends, "chat": map[string]int{"id": questionChatID}}}
+				return tgfake.Sent(int(sends))
 			})
 			server.On("sendMessage", func(map[string]interface{}) tgfake.Reply {
 				sends++
 				successful = append(successful, sends-1)
-				return tgfake.Reply{Result: map[string]interface{}{"message_id": sends, "chat": map[string]int{"id": questionChatID}}}
+				return tgfake.Sent(int(sends))
 			})
 			var frame questionFrame
 			send, err := preparePendingMessage(bs, cb, entry, captureQuestionFrame(t, &frame))
@@ -162,7 +161,7 @@ func TestPendingQuestionDelivery(t *testing.T) {
 				if utf8.RuneCountInString(pageText) > limit || len(pageText) > 32000 || strings.Count(pageText, "<br>") > 500 {
 					t.Fatalf("message %d exceeded the transport budget", index+1)
 				}
-				if call.Method == "sendMessage" && (call.Params["parse_mode"] != "HTML" || strings.Contains(pageText, "<br>")) {
+				if call.Method == "sendMessage" && (call.Params["rich_message"] != nil || strings.Contains(pageText, "<br>")) {
 					t.Fatalf("message %d did not use plain HTML", index+1)
 				}
 				if index == len(calls)-1 {
@@ -172,7 +171,9 @@ func TestPendingQuestionDelivery(t *testing.T) {
 					t.Fatalf("description message %d was actionable", index+1)
 				}
 				literalDelivered = literalDelivered || strings.Contains(pageText, literal)
-				pageText = strings.ReplaceAll(pageText, "<br>", "\n")
+				if call.Method == "sendRichMessage" {
+					pageText = tgfake.Plain(strings.ReplaceAll(pageText, "<br>", "\n"))
+				}
 				footer := fmt.Sprintf("\n\n📄 %d", page+1)
 				if !strings.HasSuffix(pageText, footer) {
 					t.Fatalf("description page %d lost its sequence", page+1)
@@ -188,7 +189,7 @@ func TestPendingQuestionDelivery(t *testing.T) {
 				}
 				return
 			}
-			if len(successful) < 3 || complete.String() != notify.BuildQuestionDescriptionText(data) {
+			if len(successful) < 3 || complete.String() != tgfake.Plain(notify.BuildQuestionDescriptionText(data)) {
 				t.Fatal("the complete numbered description was not delivered in order")
 			}
 			if !literalDelivered {
@@ -211,12 +212,12 @@ func TestPendingQuestionFailedDeliveryPublishesNoActionCard(t *testing.T) {
 			server.On("sendRichMessage", func(params map[string]interface{}) tgfake.Reply {
 				sends++
 				if !failAction && sends == 2 || failAction && params["reply_markup"] != nil {
-					return tgfake.Reply{Err: "Bad Request: message is invalid"}
+					return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 				}
-				return tgfake.Reply{Result: map[string]int{"message_id": sends}}
+				return tgfake.Sent(int(sends))
 			})
 			server.On("sendMessage", func(map[string]interface{}) tgfake.Reply {
-				return tgfake.Reply{Err: "Bad Request: message is invalid"}
+				return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 			})
 			var frame questionFrame
 			send, err := preparePendingMessage(bs, cb, entry, captureQuestionFrame(t, &frame))
@@ -252,13 +253,13 @@ func testPendingQuestionReconnect(t *testing.T, rich bool) {
 	sends := 0
 	sendReply := func(map[string]interface{}) tgfake.Reply {
 		sends++
-		return tgfake.Reply{Result: map[string]int{"message_id": sends}}
+		return tgfake.Sent(int(sends))
 	}
 	if rich {
 		server.On("sendRichMessage", sendReply)
 	} else {
 		server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-			return tgfake.Reply{Err: "Bad Request: can't parse rich message"}
+			return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 		})
 		server.On("sendMessage", sendReply)
 	}

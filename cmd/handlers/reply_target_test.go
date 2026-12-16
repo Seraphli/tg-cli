@@ -9,13 +9,13 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 // TestExtractReplyTarget_TextPath: a notification's text carries a 📟 line, so the target is parsed from it
 // (legacy notifications as delivered by Telegram, rich ones through RichReplyPoller).
 func TestExtractReplyTarget_TextPath(t *testing.T) {
-	replyTo := &tele.Message{ID: 100, Text: "🔴 Idle\n📟 %5\n📊 Context"}
+	replyTo := &tg.Message{ID: 100, Message: "🔴 Idle\n📟 %5\n📊 Context"}
 	target, err := extractReplyTarget(replyTo)
 	if err != nil {
 		t.Fatalf("expected target from text, got err: %v", err)
@@ -27,7 +27,7 @@ func TestExtractReplyTarget_TextPath(t *testing.T) {
 
 // TestExtractReplyTarget_EmptyText: a reply to a message without text (no 📟 line) has no target.
 func TestExtractReplyTarget_EmptyText(t *testing.T) {
-	if _, err := extractReplyTarget(&tele.Message{ID: 300}); err == nil {
+	if _, err := extractReplyTarget(&tg.Message{ID: 300}); err == nil {
 		t.Fatal("expected error when the text is empty")
 	}
 }

@@ -1,27 +1,46 @@
 package stores
 
 import (
-	"encoding/json"
-	"strings"
+	"context"
 	"testing"
+
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
 )
 
-// Fix 20: RecordPending sets the ✍ receipt-ack reaction (add on receive); ClearReactions removes it
-// (clear once CC starts processing). The set payload carries the ✍ emoji; the clear payload carries
-// an empty (non-nil) reaction list which Telegram reads as "remove all reactions".
-func TestBuildReactionPayloadSetAndClear(t *testing.T) {
-	setB, _ := json.Marshal(buildReactionPayload(42, 100, "✍"))
-	if !strings.Contains(string(setB), `"emoji":"✍"`) {
-		t.Errorf("set payload must carry the ✍ emoji, got: %s", setB)
-	}
-	if !strings.Contains(string(setB), `"type":"emoji"`) {
-		t.Errorf("set payload must carry type=emoji, got: %s", setB)
-	}
+type reactionRPC struct {
+	requests []*tg.MessagesSendReactionRequest
+}
 
-	clearB, _ := json.Marshal(buildReactionPayload(42, 100))
-	// Must serialize the reaction list as [] (remove-all), NEVER null (nil-slice bug would break the API).
-	if !strings.Contains(string(clearB), `"reaction":[]`) {
-		t.Errorf("clear payload must serialize reaction as [] (not null), got: %s", clearB)
+func (r *reactionRPC) Invoke(_ context.Context, req bin.Encoder, res bin.Decoder) error {
+	r.requests = append(r.requests, req.(*tg.MessagesSendReactionRequest))
+	res.(*tg.UpdatesBox).Updates = &tg.Updates{}
+	return nil
+}
+
+func TestBuildReactionPayloadSetAndClear(t *testing.T) {
+	rpc := &reactionRPC{}
+	b := &telegram.Client{Client: tg.NewClient(rpc), Context: t.Context()}
+	rt := NewReactionTrackerStore()
+	rt.RecordPending(b, "pane", -42, 100)
+	old := rt.TakeReactions("pane")
+	rt.RecordPending(b, "pane", -42, 101)
+	rt.ApplyClear(b, old)
+	if len(rpc.requests) != 3 {
+		t.Fatalf("unexpected receipt count %d", len(rpc.requests))
+	}
+	for i, r := range rpc.requests {
+		list, set := r.GetReaction()
+		if !set || r.Peer.(*tg.InputPeerChat).ChatID != 42 || r.MsgID != []int{100, 101, 100}[i] {
+			t.Fatal("wrong message or omitted reaction field")
+		}
+		if i < 2 && (len(list) != 1 || list[0].(*tg.ReactionEmoji).Emoticon != "✍") || i == 2 && len(list) != 0 {
+			t.Fatal("receipt sequence changed")
+		}
+	}
+	if next := rt.TakeReactions("pane"); len(next) != 1 || next[0].MsgID != 101 {
+		t.Fatal("later receipt cleared with the old batch")
 	}
 }
 

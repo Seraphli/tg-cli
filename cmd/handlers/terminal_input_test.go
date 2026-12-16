@@ -15,7 +15,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 func terminalInputPane(t *testing.T, command string) (injector.TmuxTarget, string) {
@@ -163,7 +163,7 @@ func TestInjectTerminalTextReceipt(t *testing.T) {
 
 			var reactions [][]interface{}
 			for _, call := range s.Calls()[1:] {
-				if call.Method != "setMessageReaction" || call.Params["chat_id"] != float64(receipt.ChatID) || call.Params["message_id"] != float64(receipt.MsgID) {
+				if call.Method != "setMessageReaction" || call.Params["chat_id"] != int64(receipt.ChatID) || call.Params["message_id"] != int(receipt.MsgID) {
 					t.Fatalf("unexpected Telegram action: %+v", call)
 				}
 				reaction, ok := call.Params["reaction"].([]interface{})
@@ -207,14 +207,12 @@ func TestPlainTerminalAttachmentReplyKeepsLegacyInjection(t *testing.T) {
 			}
 
 			const previousID, messageID = 701, 702
-			chat := &tele.Chat{ID: -10042, Type: tele.ChatSuperGroup}
-			bs.ReactionTracker.RecordPending(bot, tmuxTarget, chat.ID, previousID)
+			chat := int64(-10042)
+			bs.ReactionTracker.RecordPending(bot, tmuxTarget, chat, previousID)
 			notice := "Previous result\n📟 " + tmuxTarget
-			msg := &tele.Message{
-				ID: messageID, Chat: chat, Sender: &tele.User{ID: 1},
-				ReplyTo: &tele.Message{ID: 40, Chat: chat, Text: notice},
-			}
-			ctx := bot.NewContext(tele.Update{Message: msg})
+			msg := tgfake.Text(chat, messageID, 0, "")
+			ctx := messageContext(bot, msg)
+			ctx.reply = tgfake.Text(chat, 40, 0, notice)
 			const caption = "attachment caption"
 			const voicePrefix, transcript = "Voice:", "spoken reply"
 			payload := voicePrefix + " " + transcript
@@ -223,15 +221,14 @@ func TestPlainTerminalAttachmentReplyKeepsLegacyInjection(t *testing.T) {
 				uploadsDir = t.TempDir()
 				t.Cleanup(func() { uploadsDir = originalUploadsDir })
 				s.On("getFile", func(map[string]interface{}) tgfake.Reply {
-					return tgfake.Reply{Err: "Bad Request: file unavailable"}
+					return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 				})
-				msg.Caption = caption
+				msg.Message = caption
+				msg.Media = &tg.MessageMediaDocument{Document: &tg.Document{ID: 5, DCID: 2}}
 				if kind == "photo" {
-					msg.Photo = &tele.Photo{File: tele.File{FileID: kind}}
-				} else {
-					msg.Document = &tele.Document{File: tele.File{FileID: kind}, FileName: kind}
+					msg.Media = &tg.MessageMediaPhoto{Photo: &tg.Photo{ID: 5, DCID: 2, Sizes: []tg.PhotoSizeClass{&tg.PhotoSize{Type: "x", W: 32, H: 32}}}}
 				}
-				payload = caption + "\n[download failed] " + kind + ": telegram: Bad Request: file unavailable (400)"
+				payload = caption + "\n[download failed] " + kind + ": rpc"
 			}
 			wantPrompt := "> Previous result\n> 📟 " + tmuxTarget + "\n\n" + payload
 			wantKeys := "\x15" + wantPrompt + "\r"
@@ -242,7 +239,8 @@ func TestPlainTerminalAttachmentReplyKeepsLegacyInjection(t *testing.T) {
 					done <- processUserInput(bs, ctx, bot, transcript, true, voicePrefix)
 					return
 				}
-				done <- processMedia(bs, []mediaItem{{ctx: ctx, fileID: kind, fileName: kind, label: kind}})
+				id, _, _, _ := mediaFile(msg)
+				done <- processMedia(bs, []mediaItem{{ctx: ctx, fileID: id, fileName: kind, label: kind}})
 			}()
 			deadline := time.Now().Add(5 * time.Second)
 			for {
@@ -268,7 +266,7 @@ func TestPlainTerminalAttachmentReplyKeepsLegacyInjection(t *testing.T) {
 			}
 
 			var downloadRequests int
-			var acknowledgements, cleared []float64
+			var acknowledgements, cleared []int
 			var replies []string
 			for _, call := range s.Calls() {
 				switch call.Method {
@@ -277,10 +275,10 @@ func TestPlainTerminalAttachmentReplyKeepsLegacyInjection(t *testing.T) {
 				case "sendMessage":
 					replies = append(replies, callText(call))
 				case "setMessageReaction":
-					if call.Params["chat_id"] != float64(chat.ID) {
+					if call.Params["chat_id"] != int64(chat) {
 						t.Fatalf("reaction requested for another chat: %+v", call)
 					}
-					id := call.Params["message_id"].(float64)
+					id := call.Params["message_id"].(int)
 					switch reaction := call.Params["reaction"]; {
 					case reflect.DeepEqual(reaction, []interface{}{map[string]interface{}{"type": "emoji", "emoji": "✍"}}):
 						acknowledgements = append(acknowledgements, id)
@@ -291,7 +289,7 @@ func TestPlainTerminalAttachmentReplyKeepsLegacyInjection(t *testing.T) {
 					}
 				}
 			}
-			wantIDs := []float64{previousID, messageID}
+			wantIDs := []int{previousID, messageID}
 			if !reflect.DeepEqual(acknowledgements, wantIDs) || !reflect.DeepEqual(cleared, wantIDs) {
 				t.Errorf("legacy receipts acknowledged %v and cleared %v, want %v for both", acknowledgements, cleared, wantIDs)
 			}

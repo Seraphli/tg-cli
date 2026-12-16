@@ -18,7 +18,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/pairing"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 func registerSession(mux *http.ServeMux, bs *types.BotState) {
@@ -128,9 +128,9 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			frozenMarkup := helpers.BuildFrozenMarkup(snap.Questions, capturedLabel, snap.MsgText)
 			if frozenMarkup != nil {
 				capturedMarkup := frozenMarkup
-				bs.PendingMsgStore.EditOrDefer(uuid, func(msgID int, chatID int64, _ string, _ int) {
-					editMsg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-					_, err := helpers.RetryEdit(bot, editMsg, capturedMarkup)
+				bs.PendingMsgStore.EditOrDefer(uuid, func(msgID int, chatID int64, body string, _ int) {
+					editMsg := telegram.MessageAt(chatID, msgID)
+					err := helpers.RetryFreezeEditAuto(bot, editMsg, snap.Rich, body, capturedMarkup)
 					if err != nil {
 						logger.Error(fmt.Sprintf("/pending/cancel EDIT failed msg_id=%d uuid=%s err=%v", msgID, uuid, err))
 					} else {
@@ -259,8 +259,8 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 		// Send TG notification to the target session's chat. The neutral SessionSend header is built by
 		// BuildNotificationText; the raw req.Text is paginated via SplitRichLegacyBodyPages (paired
 		// rich/legacy BODY chunks). The rich payload gets the <hr/> boundary (InsertRichHr); legacy does not.
-		chat, _, topicID := helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
-		if chat != nil {
+		chat, topicID := helpers.ResolveChat(bs.SessionState, info.TmuxTarget)
+		if chat != 0 {
 			cfg, _ := config.LoadAppConfig()
 			richMax := cfg.RichMaxRunes
 			if richMax <= 0 {
@@ -302,8 +302,8 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 					opts.Markup = helpers.BuildPageKeyboard(1, len(chunks))
 				}
 				sent, serr := helpers.RetrySendRich(bot, chat, richText, opts)
-				if serr == nil && len(chunks) > 1 && sent != nil && sent.ID != 0 {
-					bs.Pages.Store(helpers.MessageChatID(sent, chat), sent.ID, "", &stores.PageEntry{
+				if serr == nil && len(chunks) > 1 && sent != 0 {
+					bs.Pages.Store(chat, sent, "", &stores.PageEntry{
 						Chunks:         chunks,
 						LegacyChunks:   legacyChunks,
 						Event:          "SessionSend",
@@ -474,7 +474,7 @@ func buildSafeInjectParams(bs *types.BotState) helpers.SafeInjectTextParams {
 		HookSessionLocks: &bs.HookSessionLocks,
 		SessionEvents:    bs.SessionEvents,
 		PendingMsgStore:  bs.PendingMsgStore,
-		ResolveChat: func(t string) (*tele.Chat, string, int) {
+		ResolveChat: func(t string) (int64, int) {
 			return helpers.ResolveChat(bs.SessionState, t)
 		},
 		FormatPaneID: notify.FormatPaneID,

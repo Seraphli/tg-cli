@@ -56,7 +56,7 @@ jq -se --arg caption "$photo_caption" '
 photo_receipts="$AGY_EVIDENCE/tc4-single-photo-telegram.jsonl"
 agy_tg_window > "$photo_receipts"
 jq -es --argjson chat "$AGY_CHAT" --argjson msg "$photo_message" '
-  any(.[]; .method == "setMessageReaction" and .http == 200 and .ok == true and .result == true
+  any(.[]; .method == "setMessageReaction" and .ok == true and (.result.type | test("^Updates(Combined)?$|^UpdateShort$"))
     and .request.chat_id == $chat and .request.message_id == $msg
     and .request.reaction == [{"type":"emoji","emoji":"✍"}])
 ' "$photo_receipts" >/dev/null ||
@@ -97,7 +97,7 @@ assert len(reactions) == 2, "Expected one add request and one clear request"
 (added, add), (cleared, clear) = reactions
 assert add["request"]["reaction"] == [{"type": "emoji", "emoji": "✍"}]
 assert clear["request"]["reaction"] == []
-assert all(r["http"] == 200 and r["ok"] is True and r["result"] is True for r in (add, clear))
+assert all(r["ok"] is True and r["result"]["type"] in ("Updates", "UpdatesCombined", "UpdateShort") for r in (add, clear))
 assert any(added < started < cleared for started in starts), "Reaction cleared before native input"
 assert len(confirmations) == 1 and cleared < confirmations[0], "Missing successful injection confirmation"
 PY
@@ -106,7 +106,7 @@ pass "TC4: single photo confirmed and its Telegram receipt reaction cleared"
 
 agy_media_clear_received() {
   agy_tg_window | jq -es --argjson chat "$AGY_CHAT" --argjson msg "$1" '
-    any(.[]; .method == "setMessageReaction" and .http == 200 and .ok == true and .result == true
+    any(.[]; .method == "setMessageReaction" and .ok == true and (.result.type | test("^Updates(Combined)?$|^UpdateShort$"))
       and .request.chat_id == $chat and .request.message_id == $msg and .request.reaction == [])
   ' >/dev/null
 }
@@ -158,7 +158,7 @@ for message, marker in markers.items():
     (added, add), (cleared, clear) = reactions[message]
     assert add["request"]["reaction"] == [{"type": "emoji", "emoji": "✍"}], message
     assert clear["request"]["reaction"] == [], message
-    assert all(row["http"] == 200 and row["ok"] is True and row["result"] is True for row in (add, clear)), message
+    assert all(row["ok"] is True and row["result"]["type"] in ("Updates", "UpdatesCombined", "UpdateShort") for row in (add, clear)), message
     assert starts[message] and added < starts[message][0] < cleared, (message, added, starts[message], cleared)
 if label == "tc4-photo-pair":
     first, second = markers
@@ -245,7 +245,7 @@ prefix = "Antigravity Telegram format testing line "
 expected = [f"{prefix}{number}" for number in range(1, 91)]
 assert replies, "Missing native formatted reply"
 native_lines = [line for line in replies[-1].splitlines() if line.startswith(prefix)]
-paragraphs = [block["text"] for block in blocks if block["type"] == "paragraph"]
+paragraphs = [block["text"] for block in blocks if block["type"] == "*tg.PageBlockParagraph"]
 telegram_lines = [
     line
     for paragraph in paragraphs
@@ -255,8 +255,8 @@ telegram_lines = [
 assert native_lines == expected, "The native reply must contain numbered lines 1 through 90"
 assert telegram_lines == native_lines, "The Telegram pages must contain the same complete lines in order"
 assert any("中文" in paragraph for paragraph in paragraphs), "Missing Chinese paragraph text"
-assert any(block["type"] == "table" for block in blocks), "Missing rich table"
-assert any(block["type"] == "pre" and "AGY_CODE" in block["text"] for block in blocks), "Missing rich code block"
+assert any(block["type"] == "*tg.PageBlockTable" for block in blocks), "Missing rich table"
+assert any(block["type"] == "*tg.PageBlockPreformatted" and "AGY_CODE" in block["text"] for block in blocks), "Missing rich code block"
 PY
 
 printf '%s\n' 'AGY_HISTORY_FILE_8DC9' > "$work/history.txt"
@@ -265,7 +265,7 @@ agy_turn "$read_prompt" AGY_HISTORY_FILE_8DC9
 read_notification="$(agy_tg 'Task Completed.*AGY_HISTORY_FILE_8DC9')"
 read_reply_target="$(jq -ce '
   .result
-  | (.text // ([.rich_message.blocks[]? | select(.type=="details") | .blocks[]?.text
+  | (.text // ([.rich_message.blocks[]? | select(.type=="*tg.PageBlockDetails") | .blocks[]?.text
     | select(type=="string")] | join("\n"))) as $text
   | ($text | split("\n") | map(select(startswith("📟 "))) | .[0]) as $pane
   | select($pane != null)
@@ -369,8 +369,8 @@ pass "TC3: real topic replies, long Markdown pagination and shared history query
 agy_mark
 espeak -s 135 -w "$work/speech.wav" 'Good morning from the telegram test. Reply with the word pineapple.'
 ffmpeg -loglevel error -i "$work/speech.wav" -c:a libopus "$work/speech.ogg"
-voice="$(agy_upload "$work/speech.ogg" sendVoice voice | jq -er '.result.voice.file_id')"
-agy_update "" "$(jq -nc --arg id "$voice" '{voice:{file_id:$id}}')"
+voice="$(agy_upload "$work/speech.ogg" sendVoice voice)"
+agy_update "" "$(jq -ce '.result | {msg_id:.message_id,voice:{file_id:.voice.file_id}}' <<< "$voice")"
 agy_expect_tg 'Task Completed.*[Pp]ineapple'
 agy_idle
 agy_expect_tg 'editMessageText.*🗣️.*[Pp]ineapple'

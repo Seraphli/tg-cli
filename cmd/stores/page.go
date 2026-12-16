@@ -4,7 +4,7 @@ import (
 	"sync"
 
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 // CustomCmd represents a user-defined custom command.
@@ -61,9 +61,9 @@ type PageEntry struct {
 	Project           string
 	CWD               string
 	TmuxTarget        string
-	PermRows          []tele.Row // extra keyboard rows, including permission controls
-	RawMode           bool       // true = plain text, no HTML parse mode
-	Rich              bool       // true = message was sent as rich (Bot API 10.1), false = legacy HTML
+	PermRows          []tg.KeyboardInlineButtonRow // extra keyboard rows, including permission controls
+	RawMode           bool                         // true = plain text, no HTML parse mode
+	Rich              bool                         // true = message was sent as rich (Bot API 10.1), false = legacy HTML
 	ChatID            int64
 	TopicID           int
 	SessionID         string
@@ -113,6 +113,9 @@ type pageKey struct {
 	chatID int64
 	msgID  int
 }
+
+// MessageKey scopes an inline menu to its Telegram chat.
+func MessageKey(chatID int64, msgID int) pageKey { return pageKey{chatID: chatID, msgID: msgID} }
 
 // PageCacheStore stores paginated message entries indexed by Telegram chat and message ID.
 type PageCacheStore struct {
@@ -190,7 +193,7 @@ func (pc *PageCacheStore) Replace(chatID int64, msgID int, previous, next *PageE
 }
 
 // UpdatePermissionPage publishes a copy when the approval page still occupies the cache slot.
-func (pc *PageCacheStore) UpdatePermissionPage(chatID int64, msgID int, previous *PageEntry, page int, rows []tele.Row) bool {
+func (pc *PageCacheStore) UpdatePermissionPage(chatID int64, msgID int, previous *PageEntry, page int, rows []tg.KeyboardInlineButtonRow) bool {
 	if previous == nil {
 		return false
 	}

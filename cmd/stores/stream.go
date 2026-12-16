@@ -64,6 +64,7 @@ type StreamEntry struct {
 // Start and End are byte offsets in the source. Template is the pre-transport
 // HTML in the delivered format.
 type StreamPage struct {
+	RandomID   int64
 	ChatID     int64
 	MessageID  int
 	Start, End int
@@ -133,6 +134,7 @@ type SessionStream struct {
 	// content-dedup of a late MessageDisplay after Stop: post-Stop MD text that lies inside this was
 	// already delivered by the Stop send (incl. the round-7 SealedMismatch direct-send), so it is not sent again.
 	LastStopBody string
+	DirectStopID int64 // Unresolved direct notification for hooks without a turn ID.
 	// NewTextSinceTool is set when any assistant text arrives since the last tool (a new bubble AND a
 	// continuation delta — both set sites). The PreToolUse FIFO handler consumes it (TakeNewTextSinceTool) to
 	// gate ONLY the pre-tool wait-skip (f25: it no longer drives the compact-tool cycle reset — that now keys on
@@ -492,6 +494,7 @@ func (s *StreamStore) Rotate(sessionID, promptID string) {
 	ss.Msgs, ss.Order = kept, order
 	ss.Stopped = false
 	ss.StopRequested = false
+	ss.DirectStopID = 0
 	ss.LastStopBody = ""          // new user turn — drop the previous turn's authoritative Stop body
 	ss.NewTextSinceTool = false   // new user turn — drop any stale "new text since last tool" signal
 	ss.SendBelowSinceTool = false // f25: new user turn — drop any stale placement (send-below) signal

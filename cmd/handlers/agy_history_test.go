@@ -8,11 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 func TestAGYHistoryToggleUsesCallbackMessageChat(t *testing.T) {
@@ -46,17 +47,16 @@ func TestAGYHistoryToggleUsesCallbackMessageChat(t *testing.T) {
 		if err := bs.SessionState.RegisterAGY(chat.session, chat.target, dir, path); err != nil {
 			t.Fatal(err)
 		}
-		markup := &tele.ReplyMarkup{}
 		bs.Pages.Store(chat.id, msgID, chat.session, &stores.PageEntry{
-			Event: agyHistoryEvent, PermRows: []tele.Row{markup.Row(markup.Data("Show tools", agyHistoryButton, chat.session, "on"))},
+			Event: agyHistoryEvent, PermRows: []tg.KeyboardInlineButtonRow{helpers.Row(helpers.Button("Show tools", agyHistoryButton, chat.session+"|on"))},
 		})
 	}
-	press(bs.Bot, &tele.Chat{ID: chats[0].id}, msgID, 0, agyHistoryButton, chats[1].session+"|on")
+	press(bs, int64(chats[0].id), msgID, 0, agyHistoryButton, chats[1].session+"|on")
 	if server.Count("editMessageText") != 0 {
 		t.Fatal("history toggle accepted another chat's callback data")
 	}
 	for i, chat := range chats {
-		press(bs.Bot, &tele.Chat{ID: chat.id}, msgID, 0, agyHistoryButton, chat.session+"|on")
+		press(bs, int64(chat.id), msgID, 0, agyHistoryButton, chat.session+"|on")
 		call := lastCall(t, server, "editMessageText")
 		if server.Count("editMessageText") != i+1 ||
 			fmt.Sprint(call.Params["chat_id"]) != fmt.Sprint(chat.id) ||
@@ -65,16 +65,13 @@ func TestAGYHistoryToggleUsesCallbackMessageChat(t *testing.T) {
 			t.Fatalf("toggle did not edit chat %d with its own history: %+v", chat.id, call)
 		}
 		page, ok := bs.Pages.Get(chat.id, msgID)
-		if !ok || page.PermRows[0][0].Text != "Hide tools" {
+		if !ok || page.PermRows[0].Buttons[0].Text != "Hide tools" {
 			t.Fatalf("toggle did not update chat %d's history control: %+v", chat.id, page)
 		}
 	}
-	for _, msg := range []*tele.Message{nil, {ID: msgID}} {
-		bs.Bot.ProcessUpdate(tele.Update{Callback: &tele.Callback{
-			ID: "inaccessible", Sender: &tele.User{ID: 1},
-			Data: "\f" + agyHistoryButton + "|" + chats[0].session + "|off", Message: msg,
-		}})
-		if got := callText(lastCall(t, server, "answerCallbackQuery")); got != "Not paired" {
+	for _, msg := range []*tg.Message{nil, {ID: msgID}} {
+		click(bs, msg, "\f"+agyHistoryButton+"|"+chats[0].session+"|off")
+		if got := callText(lastCall(t, server, "answerCallbackQuery")); got != "Expired" {
 			t.Errorf("inaccessible history callback response = %q", got)
 		}
 	}

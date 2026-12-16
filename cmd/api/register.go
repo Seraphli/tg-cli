@@ -21,5 +21,4 @@ func Register(mux *http.ServeMux, bs *types.BotState) {
 	registerTmux(mux, bs)
 	registerFile(mux, bs)
 	registerAt(mux, bs)
-	RegisterTestEndpoints(mux, bs)
 }

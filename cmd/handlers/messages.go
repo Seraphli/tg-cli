@@ -1,6 +1,9 @@
 package handlers
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
@@ -19,17 +23,15 @@ import (
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/pairing"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/voice"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/fileid"
+	"github.com/gotd/td/tg"
 )
 
-// isTopicRootReply reports whether msg was typed in a forum topic rather than sent as a real reply:
-// Telegram sets reply_to_message of such a message to the topic's creation message, whose id is the
-// topic's thread id. Its callers treat such a message as a message without a reply. TopicMessage is
-// required because message_thread_id also names a reply thread in a supergroup without topics, where
-// a reply to a notification keeps its reply path.
-func isTopicRootReply(msg *tele.Message) bool {
-	return msg.TopicMessage && msg.ThreadID != 0 && msg.ReplyTo != nil && msg.ReplyTo.ID == msg.ThreadID
+func isTopicRootReply(msg *tg.Message) bool {
+	r, ok := msg.ReplyTo.(*tg.MessageReplyHeader)
+	return ok && r.ForumTopic && r.ReplyToMsgID > 0 && r.ReplyToMsgID == topicOf(msg)
 }
 
 // resolveGroupTarget finds the unique bound tmux target for a group/topic chat.
@@ -122,18 +124,12 @@ func resolveGroupTarget(bs *types.BotState, chatID int64, topicID int) (string, 
 
 // downloadAudio, transcribeFn and transcribeWithEngineFn are package-level vars so handler tests can
 // inject mocks (A3).
-var downloadAudio = func(bot *tele.Bot, fileID, ext string) (string, error) {
-	file, err := bot.FileByID(fileID)
-	if err != nil {
-		logger.Error(fmt.Sprintf("Audio file lookup failed: %v", err))
-		return "", fmt.Errorf("failed to get audio file: %w", err)
+var downloadAudio = func(bot *telegram.Client, src *incoming, fileID, ext string) (string, error) {
+	path := filepath.Join(os.TempDir(), fmt.Sprintf("tg-cli-voice-%d.%s", time.Now().UnixNano(), filepath.Base(ext)))
+	if err := downloadWithRetry(bot, src, fileID, path); err != nil {
+		return "", fmt.Errorf("audio download failed: %s", telegram.ErrorKind(err))
 	}
-	tmpFile := filepath.Join(os.TempDir(), "tg-cli-voice-"+fileID+"."+ext)
-	if err := bot.Download(&file, tmpFile); err != nil {
-		logger.Error(fmt.Sprintf("Audio download failed: %v", err))
-		return "", fmt.Errorf("failed to download audio: %w", err)
-	}
-	return tmpFile, nil
+	return path, nil
 }
 
 var transcribeFn = voice.Transcribe
@@ -173,21 +169,29 @@ func configuredRetryEngines(cfg config.AppConfig) []string {
 	return engines
 }
 
+// Bind unquoted voice retries to the originating session and pane within the callback byte limit.
+func audioRouteKey(session, target string) string {
+	sum := sha256.Sum256([]byte(session + "\x00" + target))
+	return base64.RawURLEncoding.EncodeToString(sum[:12])
+}
+
 // buildRetryButtons builds one "🔁 Retry with <engine>" inline button per configured engine (each on its
 // own row), the payload capturing the original routing (reply target msg ID + thread ID) at failure time.
 // Returns nil when engines is empty.
-func buildRetryButtons(engines []string, replyToID, threadID int) *tele.ReplyMarkup {
+func buildRetryButtons(engines []string, replyToID, threadID int, route ...string) *tg.ReplyInlineMarkup {
 	if len(engines) == 0 {
 		return nil
 	}
-	menu := &tele.ReplyMarkup{}
-	rows := make([]tele.Row, 0, len(engines))
+	rows := make([]tg.KeyboardInlineButtonRow, 0, len(engines))
 	for _, engine := range engines {
-		btn := menu.Data("🔁 Retry with "+engineLabel(engine), "vretry", engine+"|"+strconv.Itoa(replyToID)+"|"+strconv.Itoa(threadID))
-		rows = append(rows, menu.Row(btn))
+		data := engine + "|" + strconv.Itoa(replyToID) + "|" + strconv.Itoa(threadID)
+		if len(route) > 0 && route[0] != "" {
+			data += "|" + route[0]
+		}
+		btn := helpers.Button("🔁 Retry with "+engineLabel(engine), "vretry", data)
+		rows = append(rows, helpers.Row(btn))
 	}
-	menu.Inline(rows...)
-	return menu
+	return helpers.Keyboard(rows...)
 }
 
 // audioStatusStateTag derives the state tag for a "Voice status" log line from a text that
@@ -211,7 +215,7 @@ func updateAudioStatus(status *audioStatus, ticket int64, verb, engine string) {
 	if !ok {
 		return
 	}
-	if status.update(text, &tele.ReplyMarkup{}) {
+	if status.update(text, nil) {
 		logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=%s", status.msgID(), audioStatusStateTag(text, verb)))
 	}
 }
@@ -223,19 +227,19 @@ func updateAudioStatus(status *audioStatus, ticket int64, verb, engine string) {
 // ReplyTo/ThreadID were set from the original failure's captured payload, so a repeated failure keeps
 // carrying the SAME recovery target forward, exactly as today). A topic-root ReplyTo (isTopicRootReply)
 // is no reply: replyToID stays 0, so the retry takes the no-reply path too.
-func failAudioStatus(status *audioStatus, c tele.Context, cfg config.AppConfig, err error) {
+func failAudioStatus(status *audioStatus, c *incoming, cfg config.AppConfig, err error) {
 	engines := configuredRetryEngines(cfg)
 	if len(engines) == 0 {
-		if status.update(fmt.Sprintf("❌ %v (no transcription engine configured to retry with)", err), &tele.ReplyMarkup{}) {
+		if status.update(fmt.Sprintf("❌ %v (no transcription engine configured to retry with)", err), nil) {
 			logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=failed", status.msgID()))
 		}
 		return
 	}
 	replyToID := 0
-	if c.Message().ReplyTo != nil && !isTopicRootReply(c.Message()) {
-		replyToID = c.Message().ReplyTo.ID
+	if c.reply != nil && !isTopicRootReply(c.msg) {
+		replyToID = c.reply.ID
 	}
-	markup := buildRetryButtons(engines, replyToID, c.Message().ThreadID)
+	markup := buildRetryButtons(engines, replyToID, c.topicID, c.audioRoute)
 	if status.update(fmt.Sprintf("❌ %v", err), markup) {
 		logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=failed", status.msgID()))
 	}
@@ -250,8 +254,15 @@ func failAudioStatus(status *audioStatus, c tele.Context, cfg config.AppConfig, 
 // fresh failure+buttons — no other message is ever sent for this transcription. Returns nil on a
 // transcription failure (the error edit has already been applied to the status message instead); on
 // success, returns whatever processUserInputFn returns (a delivery error from routing/injection, if any).
-func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot, fileID, ext, voicePrefix, forcedEngine string, existing *tele.Message) error {
+func handleAudioTranscription(bs *types.BotState, c *incoming, bot *telegram.Client, fileID, ext, voicePrefix, forcedEngine string, existing *tg.Message) error {
 	cfg, _ := config.LoadAppConfig()
+	if existing == nil && c.reply == nil && c.chatID < 0 && bs.SessionState != nil {
+		if target, _, e := resolveGroupTarget(bs, c.chatID, c.topicID); e == nil {
+			if sid, ok := bs.SessionState.FindByTarget(target); ok {
+				c.audioRoute = audioRouteKey(sid, target)
+			}
+		}
+	}
 	verb := "Transcribing"
 	if existing != nil {
 		verb = "Retrying"
@@ -292,7 +303,7 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 				updateAudioStatus(status, ticket, verb, displayEngine)
 			case transcript, ok := <-statusResult:
 				stop()
-				if ok && status.update(transcript, &tele.ReplyMarkup{}) {
+				if ok && status.update(transcript, nil) {
 					logger.Info(fmt.Sprintf("Voice status: msg_id=%d state=done", status.msgID()))
 				}
 				return
@@ -300,7 +311,7 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 		}
 	}()
 
-	path, err := downloadAudio(bot, fileID, ext)
+	path, err := downloadAudio(bot, c, fileID, ext)
 	if err != nil {
 		close(statusResult)
 		wg.Wait()
@@ -329,7 +340,7 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 	}
 
 	if err != nil {
-		logger.Error(fmt.Sprintf("Audio transcription failed: %v", err))
+		logger.Error("Audio transcription failed")
 		failAudioStatus(status, c, cfg, err)
 		return nil
 	}
@@ -338,69 +349,78 @@ func handleAudioTranscription(bs *types.BotState, c tele.Context, bot *tele.Bot,
 		failAudioStatus(status, c, cfg, fmt.Errorf("transcription produced empty text"))
 		return nil
 	}
-	logger.Info(fmt.Sprintf("Voice transcribed: engine=%s duration=%s text=%s", resultEngine, duration.Round(time.Millisecond), text))
+	logger.Info(fmt.Sprintf("Voice transcribed: engine=%s duration=%s", resultEngine, duration.Round(time.Millisecond)))
 	statusResult <- voicePrefix + " " + text
 	routeErr := processUserInputFn(bs, c, bot, text, true, voicePrefix)
 	wg.Wait()
 	return routeErr
 }
 
-// isAudioDocument reports whether doc is an audio file, by MIME prefix or filename extension. Used to
-// route OnDocument audio files (group chats only) through transcription instead of plain file-inject.
-func isAudioDocument(doc *tele.Document) bool {
-	if doc == nil {
-		return false
+// mediaFile returns the original Telegram file reference. Inline stripped
+// previews have no downloadable location, so exclude them from selection.
+func mediaFile(m *tg.Message) (id, name, mime string, err error) {
+	ref, err := telegram.MediaID(m)
+	if err != nil {
+		return "", "", "", err
 	}
-	if strings.HasPrefix(doc.MIME, "audio/") {
+	id, err = fileid.EncodeFileID(ref)
+	if media, ok := m.Media.(*tg.MessageMediaDocument); ok {
+		d := media.Document.(*tg.Document)
+		for _, attr := range d.Attributes {
+			if a, ok := attr.(*tg.DocumentAttributeFilename); ok {
+				name = filepath.Base(a.FileName)
+			}
+		}
+		if name == "" || name == "." || name == ".." || name == "/" {
+			name = fmt.Sprintf("document_%d", d.ID)
+		}
+		return id, name, d.MimeType, err
+	}
+	return id, fmt.Sprintf("photo_%d.jpg", time.Now().UnixNano()), "image/jpeg", err
+}
+
+func isAudioDocument(name, mime string) bool {
+	if strings.HasPrefix(mime, "audio/") {
 		return true
 	}
-	switch strings.ToLower(strings.TrimPrefix(filepath.Ext(doc.FileName), ".")) {
+	switch strings.ToLower(strings.TrimPrefix(filepath.Ext(name), ".")) {
 	case "mp3", "m4a", "ogg", "oga", "wav", "flac", "opus", "aac", "wma", "webm", "amr", "3gp":
 		return true
 	}
 	return false
 }
 
-// downloadTGFile downloads a Telegram file to /tmp/tg-cli/uploads/.
-func downloadTGFile(bot *tele.Bot, fileID, fileName string) (string, error) {
-	dir := uploadsDir
-	os.MkdirAll(dir, 0755)
-	file, err := bot.FileByID(fileID)
-	if err != nil {
-		return "", err
-	}
-	destPath := filepath.Join(dir, fileName)
-	if err := bot.Download(&file, destPath); err != nil {
-		return "", err
-	}
-	logger.Info(fmt.Sprintf("File downloaded: %s -> %s", fileID, destPath))
-	return destPath, nil
-}
-
-// restoreSpoilers wraps spoiler entities back into ||spoiler|| markdown syntax.
-func restoreSpoilers(text string, entities []tele.MessageEntity) string {
+func restoreSpoilers(text string, entities []tg.MessageEntityClass) string {
 	if len(entities) == 0 {
 		return text
 	}
-	type spoilerRange struct{ offset, length int }
-	var spoilers []spoilerRange
-	for _, e := range entities {
-		if e.Type == tele.EntitySpoiler {
-			spoilers = append(spoilers, spoilerRange{e.Offset, e.Length})
+	runes := []rune(text)
+	boundary := map[int]int{0: 0}
+	units := 0
+	for i, r := range runes {
+		units += utf16.RuneLen(r)
+		boundary[units] = i + 1
+	}
+	var spans [][2]int
+	for _, entity := range entities {
+		if e, ok := entity.(*tg.MessageEntitySpoiler); ok && e.Offset >= 0 && e.Length > 0 {
+			start, a := boundary[e.Offset]
+			end, b := boundary[e.Offset+e.Length]
+			if a && b && end > start {
+				spans = append(spans, [2]int{start, end})
+			}
 		}
 	}
-	if len(spoilers) == 0 {
-		return text
-	}
-	sort.Slice(spoilers, func(i, j int) bool { return spoilers[i].offset > spoilers[j].offset })
-	runes := []rune(text)
-	for _, sp := range spoilers {
-		end := sp.offset + sp.length
-		if end > len(runes) {
-			end = len(runes)
+	sort.Slice(spans, func(i, j int) bool { return spans[i][0] > spans[j][0] })
+	next := len(runes)
+	for _, span := range spans {
+		start, end := span[0], span[1]
+		if end > next {
+			continue
 		}
 		runes = append(runes[:end], append([]rune("||"), runes[end:]...)...)
-		runes = append(runes[:sp.offset], append([]rune("||"), runes[sp.offset:]...)...)
+		runes = append(runes[:start], append([]rune("||"), runes[start:]...)...)
+		next = start
 	}
 	return string(runes)
 }
@@ -440,7 +460,7 @@ func withQuote(text, quoted, dir, label string) string {
 }
 
 // resolveReplyTarget extracts and validates a tmux target from a reply-to notification message (its 📟 line).
-func resolveReplyTarget(bs *types.BotState, replyTo *tele.Message) (injector.TmuxTarget, error) {
+func resolveReplyTarget(bs *types.BotState, replyTo *tg.Message) (injector.TmuxTarget, error) {
 	targetPtr, err := extractReplyTarget(replyTo)
 	if err != nil || targetPtr == nil {
 		logger.Debug(fmt.Sprintf("resolveReplyTarget: no target: %v", err))
@@ -495,7 +515,7 @@ func isRestartCommand(text string) bool {
 		text == "/r" || strings.HasPrefix(text, "/r@")
 }
 
-func injectTerminalText(bot *tele.Bot, target injector.TmuxTarget, text string, receipt stores.ReactionEntry) error {
+func injectTerminalText(bot *telegram.Client, target injector.TmuxTarget, text string, receipt stores.ReactionEntry) error {
 	receipt.Acknowledge(bot)
 	if err := injector.InjectTextAppend(target, text); err != nil {
 		return err
@@ -504,13 +524,13 @@ func injectTerminalText(bot *tele.Bot, target injector.TmuxTarget, text string, 
 	return nil
 }
 
-func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
+func processUserInput(bs *types.BotState, c *incoming, bot *telegram.Client, text string, isVoice bool, voicePrefix string, imagePath ...string) error {
 	// Strip the @botname suffix Telegram appends to a slash-command in groups, so the literal command
 	// (e.g. /reload — now un-intercepted and owned by the backend's own hot reload) reaches the pane.
-	if bot != nil && bot.Me != nil {
-		text = stripBotMention(text, bot.Me.Username)
+	if bot != nil {
+		text = stripBotMention(text, bot.Username)
 	}
-	key := stores.MergeKey(c.Chat().ID)
+	key := stores.MergeKey(c.chatID)
 	if buf := bs.MergeBuffers.Get(key); buf != nil {
 		content := text
 		if isVoice {
@@ -520,30 +540,32 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 		logger.Info(fmt.Sprintf("Merge add: key=%s items=%d text=%s", key, len(items), content))
 		if notifyMsgID != 0 {
 			preview := BuildMergeNotifyText(fmt.Sprintf("📝 Collecting (%d messages)", len(items)), items)
-			menu := &tele.ReplyMarkup{}
-			btnSubmit := menu.Data("📤 Submit", "merge_submit")
-			btnCancel := menu.Data("❌ Cancel", "merge_cancel")
-			menu.Inline(menu.Row(btnSubmit, btnCancel))
-			editMsg := &tele.Message{ID: notifyMsgID, Chat: &tele.Chat{ID: chatID}}
-			helpers.RetryEdit(bot, editMsg, preview, menu, tele.ModeHTML)
+			menu := &tg.ReplyInlineMarkup{}
+			btnSubmit := helpers.Button("📤 Submit", "merge_submit")
+			btnCancel := helpers.Button("❌ Cancel", "merge_cancel")
+			menu = helpers.Keyboard(helpers.Row(btnSubmit, btnCancel))
+			editMsg := telegram.MessageAt(chatID, notifyMsgID)
+			helpers.RetryEdit(bot, editMsg, preview, helpers.SendOpts{HTML: true, Markup: menu})
 		}
 		return nil
 	}
-	text = restoreSpoilers(text, c.Message().Entities)
+	if messageKind(c.msg) == "text" {
+		text = restoreSpoilers(text, c.msg.Entities)
+	}
 	injectionText := text
 	if isVoice {
 		injectionText = voicePrefix + " " + text
 	}
-	if c.Message().OriginalUnixtime != 0 {
+	if c.msg.FwdFrom.Date != 0 {
 		return nil
 	}
-	msg := c.Message()
-	hasAttachment := isVoice || len(imagePath) > 0 || (msg != nil && (msg.Photo != nil || msg.Document != nil || msg.Voice != nil || msg.Audio != nil))
+	kind := messageKind(c.msg)
+	hasAttachment := isVoice || len(imagePath) > 0 || kind == "voice" || kind == "audio" || kind == "photo" || kind == "document"
 	plainTerminal := func(tmuxTarget string) bool {
 		return !hasAttachment && helpers.IsPlainTerminal(bs.SessionState, bs.PendingWait, bs.HookRunning, tmuxTarget)
 	}
 	injectUserInput := func(tmuxTarget string, plain bool) error {
-		receipt := stores.ReactionEntry{ChatID: c.Message().Chat.ID, MsgID: c.Message().ID}
+		receipt := stores.ReactionEntry{ChatID: c.chatID, MsgID: c.msg.ID}
 		if plain {
 			target, err := injector.ParseTarget(tmuxTarget)
 			if err != nil {
@@ -565,22 +587,38 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 		recordPending(bs, tmuxTarget, receipt.ChatID, receipt.MsgID)
 		return InjectMessage(bs, tmuxTarget, injectionText, imagePath)
 	}
-	if c.Message().ReplyTo == nil || isTopicRootReply(c.Message()) {
-		if c.Chat().Type != "group" && c.Chat().Type != "supergroup" {
+	if c.reply == nil || isTopicRootReply(c.msg) {
+		if c.chatID >= 0 {
 			return nil
 		}
-		tmuxStr, _, err := resolveGroupTarget(bs, c.Chat().ID, c.Message().ThreadID)
+		var tmuxStr string
+		var err error
+		if isVoice && c.audioRoute != "" {
+			for sid, info := range bs.SessionState.All() {
+				if audioRouteKey(sid, info.TmuxTarget) == c.audioRoute {
+					if tmuxStr != "" {
+						return c.replyText("❌ Ambiguous original audio target.")
+					}
+					tmuxStr = info.TmuxTarget
+				}
+			}
+			if tmuxStr == "" {
+				return c.replyText("❌ Original audio target unavailable.")
+			}
+		} else {
+			tmuxStr, _, err = resolveGroupTarget(bs, c.chatID, c.topicID)
+		}
 		if err != nil {
 			if err.Error() == "no targets bound" {
 				return nil
 			}
 			if err.Error() == "multiple sessions bound" {
-				return c.Reply("❌ Multiple sessions bound to this group. Reply to a specific notification.")
+				return c.replyText("❌ Multiple sessions bound to this group. Reply to a specific notification.")
 			}
-			return c.Reply("❌ tmux session not found.")
+			return c.replyText("❌ tmux session not found.")
 		}
 		if !checkSessionAlive(bs, tmuxStr) {
-			return c.Reply("⚠️ Session is no longer running. Tmux route has been unbound.")
+			return c.replyText("⚠️ Session is no longer running. Tmux route has been unbound.")
 		}
 		// Check for @Name prefix to initiate @ channel
 		if strings.HasPrefix(text, "@") {
@@ -624,57 +662,57 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 					forwardMsg := helpers.BuildAtMsg(initiatorName, peer, instructions, helpers.BuildAtForwardContent("", content))
 					go func(target, msg string) {
 						safeInjectText(bs, target, msg)
-						peerChat, _, peerTopicID := helpers.ResolveChat(bs.SessionState, target)
-						if peerChat != nil {
-							var notifyOpts []interface{}
-							if peerTopicID > 0 {
-								notifyOpts = append(notifyOpts, &tele.SendOptions{ThreadID: peerTopicID})
-							}
-							helpers.RetrySend(bs.Bot, peerChat, msg, notifyOpts...)
+						peerChat, peerTopicID := helpers.ResolveChat(bs.SessionState, target)
+						if peerChat != 0 {
+							notifyOpts := helpers.SendOpts{TopicID: peerTopicID}
+							helpers.RetrySend(bs.Bot, peerChat, msg, notifyOpts)
 						}
 					}(peerInfo.TmuxTarget, forwardMsg)
 				}
 			}
 		}
 		if err := injectUserInput(tmuxStr, plainTerminal(tmuxStr)); err != nil {
-			return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
+			return c.replyText(fmt.Sprintf("❌ Injection failed: %v", err))
 		}
 		logger.Info(fmt.Sprintf("Group quick reply: target=%s voice=%v text=%s", tmuxStr, isVoice, text))
 		return nil
 	}
-	replyTo := c.Message().ReplyTo
-	if val, ok := bs.SettingsMenuMsgs.Load(replyTo.ID); ok {
+	replyTo := c.reply
+	if val, ok := bs.SettingsMenuMsgs.Load(stores.MessageKey(c.chatID, replyTo.ID)); ok {
 		if marker, isStr := val.(string); isStr && marker == "displayname" {
-			newName := strings.TrimSpace(c.Text())
+			newName := strings.TrimSpace(c.msg.Message)
 			if newName == "" {
-				return c.Reply("❌ Name cannot be empty.")
+				return c.replyText("❌ Name cannot be empty.")
 			}
 			cfg, err := config.LoadAppConfig()
 			if err != nil {
-				return c.Reply("❌ Failed to load config.")
+				return c.replyText("❌ Failed to load config.")
 			}
 			cfg.DisplayName = newName
 			if err := config.SaveAppConfig(cfg); err != nil {
-				return c.Reply("❌ Failed to save config.")
+				return c.replyText("❌ Failed to save config.")
 			}
-			bs.SettingsMenuMsgs.Delete(replyTo.ID)
-			bot.Edit(c.Message().ReplyTo, fmt.Sprintf("👤 <b>Display Name</b>\n✅ Set to: %s", newName), tele.ModeHTML)
+			bs.SettingsMenuMsgs.Delete(stores.MessageKey(c.chatID, replyTo.ID))
+			helpers.RetryEdit(bot, c.reply, fmt.Sprintf("👤 <b>Display Name</b>\n✅ Set to: %s", newName), helpers.SendOpts{HTML: true})
 			logger.Info(fmt.Sprintf("Display name set: %s", newName))
 			return nil
 		}
 	}
-	if val, ok := bs.LaunchPending.Load(replyTo.ID); ok {
+	if val, ok := bs.LaunchPending.Load(stores.MessageKey(c.chatID, replyTo.ID)); ok {
 		state := val.(*LaunchState)
-		customValue := strings.TrimSpace(c.Text())
-		bs.LaunchPending.Delete(replyTo.ID)
+		if state.TopicID != c.topicID {
+			return c.replyText("Expired")
+		}
+		customValue := strings.TrimSpace(c.msg.Message)
+		bs.LaunchPending.Delete(stores.MessageKey(c.chatID, replyTo.ID))
 		switch state.Step {
 		case "session":
 			state.SessionName = customValue
-			c.Bot().Edit(c.Message().ReplyTo, fmt.Sprintf("📦 Session name\n✅ %s", state.SessionName))
+			helpers.RetryEdit(c.bot, c.reply, fmt.Sprintf("📦 Session name\n✅ %s", state.SessionName))
 			if state.WorkDir == "" {
-				AskWorkDir(bs, c.Bot(), state.ChatID, state)
+				AskWorkDir(bs, c.bot, state.ChatID, state)
 			} else {
-				go ExecuteLaunch(bs, c.Bot(), state.ChatID, state)
+				go ExecuteLaunch(bs, c.bot, state.ChatID, state)
 			}
 		case "workdir":
 			if strings.HasPrefix(customValue, "~") {
@@ -682,12 +720,12 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 				customValue = home + customValue[1:]
 			}
 			state.WorkDir = customValue
-			c.Bot().Edit(c.Message().ReplyTo, fmt.Sprintf("📂 Working directory\n✅ %s", state.WorkDir))
-			go ExecuteLaunch(bs, c.Bot(), state.ChatID, state)
+			helpers.RetryEdit(c.bot, c.reply, fmt.Sprintf("📂 Working directory\n✅ %s", state.WorkDir))
+			go ExecuteLaunch(bs, c.bot, state.ChatID, state)
 		}
 		return nil
 	}
-	if snap, ok := bs.PendingWait.FindByMessageSnapshot(replyTo.ID, c.Chat().ID, c.Message().ThreadID); ok {
+	if snap, ok := bs.PendingWait.FindByMessageSnapshot(replyTo.ID, c.chatID, c.topicID); ok {
 		if snap.Backend == "agy" || helpers.IsAGYTarget(bs.SessionState, snap.TmuxTarget) {
 			return injectUserInput(snap.TmuxTarget, false)
 		}
@@ -713,7 +751,7 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 		case "AskUserQuestion":
 			target, err := injector.ParseTarget(snap.TmuxTarget)
 			if err != nil || !injector.SessionExists(target) {
-				return c.Reply("❌ tmux session not found.")
+				return c.replyText("❌ tmux session not found.")
 			}
 			if err := injectUserInput(snap.TmuxTarget, false); err != nil {
 				logger.Error(fmt.Sprintf("AskUserQuestion safeInject failed: %v", err))
@@ -722,24 +760,25 @@ func processUserInput(bs *types.BotState, c tele.Context, bot *tele.Bot, text st
 			return nil
 		}
 	}
-	target, err := resolveReplyTarget(bs, c.Message().ReplyTo)
+	target, err := resolveReplyTarget(bs, c.reply)
 	if err != nil {
-		return c.Reply("❌ No tmux session info found in the original message.")
+		return c.replyText("❌ No tmux session info found in the original message.")
 	}
 	tmuxStr := injector.FormatTarget(target)
 	if !checkSessionAlive(bs, tmuxStr) {
-		return c.Reply("⚠️ Session is no longer running. Tmux route has been unbound.")
+		return c.replyText("⚠️ Session is no longer running. Tmux route has been unbound.")
 	}
 	plain := plainTerminal(tmuxStr)
-	if !plain && replyTo.Text != "" && (c.Chat().Type == "group" || c.Chat().Type == "supergroup") {
+	_, quote := replyText(replyTo)
+	if !plain && quote != "" && (c.chatID < 0) {
 		label := target.PaneID
 		if info := bs.SessionState.FindInfoByTarget(tmuxStr); info != nil && info.Name != "" {
 			label = info.Name
 		}
-		injectionText = withQuote(injectionText, replyTo.Text, uploadsDir, label)
+		injectionText = withQuote(injectionText, quote, uploadsDir, label)
 	}
 	if err := injectUserInput(tmuxStr, plain); err != nil {
-		return c.Reply(fmt.Sprintf("❌ Injection failed: %v", err))
+		return c.replyText(fmt.Sprintf("❌ Injection failed: %v", err))
 	}
 	logger.Info(fmt.Sprintf("Injected reply to %s voice=%v text=%s", injector.FormatTarget(target), isVoice, text))
 	return nil
@@ -791,21 +830,15 @@ func openAtChannel(bs *types.BotState, initiator, target string, rounds, lines i
 		safeInjectText(bs, targetInfo.TmuxTarget, targetMsg)
 		// TG notifications
 		targetHeader := helpers.BuildAtHeader(initiator, target) + "\n---\n" + targetInstructions + "\n---\n"
-		initiatorChat, _, initiatorTopicID := helpers.ResolveChat(bs.SessionState, initiatorInfo.TmuxTarget)
-		if initiatorChat != nil {
-			var opts []interface{}
-			if initiatorTopicID > 0 {
-				opts = append(opts, &tele.SendOptions{ThreadID: initiatorTopicID})
-			}
-			helpers.RetrySend(bs.Bot, initiatorChat, initiatorMsg, opts...)
+		initiatorChat, initiatorTopicID := helpers.ResolveChat(bs.SessionState, initiatorInfo.TmuxTarget)
+		if initiatorChat != 0 {
+			opts := helpers.SendOpts{TopicID: initiatorTopicID}
+			helpers.RetrySend(bs.Bot, initiatorChat, initiatorMsg, opts)
 		}
-		targetChat, _, targetTopicID := helpers.ResolveChat(bs.SessionState, targetInfo.TmuxTarget)
-		if targetChat != nil {
-			var opts []interface{}
-			if targetTopicID > 0 {
-				opts = append(opts, &tele.SendOptions{ThreadID: targetTopicID})
-			}
-			helpers.SendPagedForward(bs.Bot, targetChat, targetHeader, targetBody, bs.Pages, "", opts...)
+		targetChat, targetTopicID := helpers.ResolveChat(bs.SessionState, targetInfo.TmuxTarget)
+		if targetChat != 0 {
+			opts := helpers.SendOpts{TopicID: targetTopicID}
+			helpers.SendPagedForward(bs.Bot, targetChat, targetHeader, targetBody, bs.Pages, "", opts)
 		}
 		logger.Info(fmt.Sprintf("@ channel opened via TG: %s -> %s rounds=%d", initiator, target, rounds))
 		// Auto-forward open message to other existing channels
@@ -826,13 +859,10 @@ func openAtChannel(bs *types.BotState, initiator, target string, rounds, lines i
 			fwdMsg := helpers.BuildAtMsg(initiator, other, fwdInstr, helpers.BuildAtForwardContent("", fwdContent))
 			go func(t, msg string) {
 				safeInjectText(bs, t, msg)
-				otherChat, _, otherTopicID := helpers.ResolveChat(bs.SessionState, t)
-				if otherChat != nil {
-					var fwdOpts []interface{}
-					if otherTopicID > 0 {
-						fwdOpts = append(fwdOpts, &tele.SendOptions{ThreadID: otherTopicID})
-					}
-					helpers.RetrySend(bs.Bot, otherChat, msg, fwdOpts...)
+				otherChat, otherTopicID := helpers.ResolveChat(bs.SessionState, t)
+				if otherChat != 0 {
+					fwdOpts := helpers.SendOpts{TopicID: otherTopicID}
+					helpers.RetrySend(bs.Bot, otherChat, msg, fwdOpts)
 				}
 			}(otherInfo.TmuxTarget, fwdMsg)
 		}
@@ -845,24 +875,18 @@ func openAtChannel(bs *types.BotState, initiator, target string, rounds, lines i
 		content := fmt.Sprintf("[%s → %s]: %s", displayName, target, message)
 		targetMsg := helpers.BuildAtMsg(initiator, target, targetInstructions, helpers.BuildAtForwardContent("", content))
 		// Initiator TG only (no inject)
-		initiatorChat, _, initiatorTopicID := helpers.ResolveChat(bs.SessionState, initiatorInfo.TmuxTarget)
-		if initiatorChat != nil {
-			var opts []interface{}
-			if initiatorTopicID > 0 {
-				opts = append(opts, &tele.SendOptions{ThreadID: initiatorTopicID})
-			}
-			helpers.RetrySend(bs.Bot, initiatorChat, initiatorMsg, opts...)
+		initiatorChat, initiatorTopicID := helpers.ResolveChat(bs.SessionState, initiatorInfo.TmuxTarget)
+		if initiatorChat != 0 {
+			opts := helpers.SendOpts{TopicID: initiatorTopicID}
+			helpers.RetrySend(bs.Bot, initiatorChat, initiatorMsg, opts)
 		}
 		safeInjectText(bs, initiatorInfo.TmuxTarget, initiatorMsg)
 		// Target: inject + TG
 		safeInjectText(bs, targetInfo.TmuxTarget, targetMsg)
-		targetChat, _, targetTopicID := helpers.ResolveChat(bs.SessionState, targetInfo.TmuxTarget)
-		if targetChat != nil {
-			var opts []interface{}
-			if targetTopicID > 0 {
-				opts = append(opts, &tele.SendOptions{ThreadID: targetTopicID})
-			}
-			helpers.RetrySend(bs.Bot, targetChat, targetMsg, opts...)
+		targetChat, targetTopicID := helpers.ResolveChat(bs.SessionState, targetInfo.TmuxTarget)
+		if targetChat != 0 {
+			opts := helpers.SendOpts{TopicID: targetTopicID}
+			helpers.RetrySend(bs.Bot, targetChat, targetMsg, opts)
 		}
 		logger.Info(fmt.Sprintf("@ channel already open: %s -> %s message=%s", initiator, target, message))
 		// Auto-forward existing channel message to other open channels
@@ -880,13 +904,10 @@ func openAtChannel(bs *types.BotState, initiator, target string, rounds, lines i
 			fwdMsg := helpers.BuildAtMsg(initiator, other, fwdInstr, helpers.BuildAtForwardContent("", fwdContent))
 			go func(t, msg string) {
 				safeInjectText(bs, t, msg)
-				otherChat, _, otherTopicID := helpers.ResolveChat(bs.SessionState, t)
-				if otherChat != nil {
-					var fwdOpts []interface{}
-					if otherTopicID > 0 {
-						fwdOpts = append(fwdOpts, &tele.SendOptions{ThreadID: otherTopicID})
-					}
-					helpers.RetrySend(bs.Bot, otherChat, msg, fwdOpts...)
+				otherChat, otherTopicID := helpers.ResolveChat(bs.SessionState, t)
+				if otherChat != 0 {
+					fwdOpts := helpers.SendOpts{TopicID: otherTopicID}
+					helpers.RetrySend(bs.Bot, otherChat, msg, fwdOpts)
 				}
 			}(otherInfo.TmuxTarget, fwdMsg)
 		}
@@ -894,140 +915,121 @@ func openAtChannel(bs *types.BotState, initiator, target string, rounds, lines i
 }
 
 // RegisterMessageHandlers registers OnText and OnVoice handlers.
-func RegisterMessageHandlers(bs *types.BotState) {
+func RegisterMessageHandlers(bs *types.BotState, h handlerTable) {
+	bs.Bot.Dispatcher.OnNewMessage(func(ctx context.Context, e tg.Entities, u *tg.UpdateNewMessage) error {
+		return h.dispatchMessage(ctx, bs, e, u.Message)
+	})
+	bs.Bot.Dispatcher.OnNewChannelMessage(func(ctx context.Context, e tg.Entities, u *tg.UpdateNewChannelMessage) error {
+		return h.dispatchMessage(ctx, bs, e, u.Message)
+	})
+
 	bot := bs.Bot
 	cfg, _ := config.LoadAppConfig()
 	voicePrefix := cfg.VoicePrefix
 
-	bot.Handle(tele.OnText, func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
+	h.add("text", func(c *incoming) error {
+		userID := strconv.FormatInt(c.senderID, 10)
+		chatID := strconv.FormatInt(c.chatID, 10)
 		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("Not paired. Use /bot_pair first.")
+			return c.replyText("Not paired. Use /bot_pair first.")
 		}
 		if handled, err := handleAGYDraftReply(bs, c); handled {
 			return err
 		}
-		if c.Message().ReplyTo == nil || isTopicRootReply(c.Message()) {
-			if c.Chat().Type == "group" || c.Chat().Type == "supergroup" {
-				isCmd := strings.HasPrefix(c.Message().Text, "/bot_perm_") ||
-					c.Message().Text == "/bot_capture" || strings.HasPrefix(c.Message().Text, "/bot_capture@") ||
-					c.Message().Text == "/p" || strings.HasPrefix(c.Message().Text, "/p@") ||
-					c.Message().Text == "/bot_escape" || strings.HasPrefix(c.Message().Text, "/bot_escape@") ||
-					c.Message().Text == "/stop" || strings.HasPrefix(c.Message().Text, "/stop@") ||
-					c.Message().Text == "/t" || strings.HasPrefix(c.Message().Text, "/t@") ||
-					isRestartCommand(c.Message().Text)
+		if c.reply == nil || isTopicRootReply(c.msg) {
+			if c.chatID < 0 {
+				isCmd := strings.HasPrefix(c.msg.Message, "/bot_perm_") ||
+					c.msg.Message == "/bot_capture" || strings.HasPrefix(c.msg.Message, "/bot_capture@") ||
+					c.msg.Message == "/p" || strings.HasPrefix(c.msg.Message, "/p@") ||
+					c.msg.Message == "/bot_escape" || strings.HasPrefix(c.msg.Message, "/bot_escape@") ||
+					c.msg.Message == "/stop" || strings.HasPrefix(c.msg.Message, "/stop@") ||
+					c.msg.Message == "/t" || strings.HasPrefix(c.msg.Message, "/t@") ||
+					isRestartCommand(c.msg.Message)
 				if isCmd {
-					_, target, err := resolveGroupTarget(bs, c.Chat().ID, c.Message().ThreadID)
+					_, target, err := resolveGroupTarget(bs, c.chatID, c.topicID)
 					if err != nil {
 						if err.Error() == "multiple sessions bound" {
-							return c.Reply("❌ Multiple sessions bound to this group. Reply to a specific notification.")
+							return c.replyText("❌ Multiple sessions bound to this group. Reply to a specific notification.")
 						}
-						return c.Reply("❌ tmux session not found.")
+						return c.replyText("❌ tmux session not found.")
 					}
-					if strings.HasPrefix(c.Message().Text, "/bot_perm_") {
+					if strings.HasPrefix(c.msg.Message, "/bot_perm_") {
 						return handlePermCommand(c, target)
 					}
-					if c.Message().Text == "/bot_capture" || strings.HasPrefix(c.Message().Text, "/bot_capture@") ||
-						c.Message().Text == "/p" || strings.HasPrefix(c.Message().Text, "/p@") {
+					if c.msg.Message == "/bot_capture" || strings.HasPrefix(c.msg.Message, "/bot_capture@") ||
+						c.msg.Message == "/p" || strings.HasPrefix(c.msg.Message, "/p@") {
 						return handleCaptureCommand(bs, c, target, false)
 					}
-					if isRestartCommand(c.Message().Text) {
+					if isRestartCommand(c.msg.Message) {
 						return handleRestartCommand(bs, c, target)
 					}
 					return handleEscapeFamily(bs, c, target)
 				}
 			}
 		} else {
-			if strings.HasPrefix(c.Message().Text, "/bot_perm_") {
-				target, err := resolveReplyTarget(bs, c.Message().ReplyTo)
+			if strings.HasPrefix(c.msg.Message, "/bot_perm_") {
+				target, err := resolveReplyTarget(bs, c.reply)
 				if err != nil {
-					return c.Reply("❌ No tmux session info found.")
+					return c.replyText("❌ No tmux session info found.")
 				}
 				return handlePermCommand(c, target)
 			}
-			if c.Message().Text == "/bot_capture" || strings.HasPrefix(c.Message().Text, "/bot_capture@") ||
-				c.Message().Text == "/p" || strings.HasPrefix(c.Message().Text, "/p@") {
-				target, err := resolveReplyTarget(bs, c.Message().ReplyTo)
+			if c.msg.Message == "/bot_capture" || strings.HasPrefix(c.msg.Message, "/bot_capture@") ||
+				c.msg.Message == "/p" || strings.HasPrefix(c.msg.Message, "/p@") {
+				target, err := resolveReplyTarget(bs, c.reply)
 				if err != nil {
-					return c.Reply("❌ No tmux session info found.")
+					return c.replyText("❌ No tmux session info found.")
 				}
 				return handleCaptureCommand(bs, c, target, false)
 			}
-			if c.Message().Text == "/bot_escape" || strings.HasPrefix(c.Message().Text, "/bot_escape@") ||
-				c.Message().Text == "/stop" || strings.HasPrefix(c.Message().Text, "/stop@") ||
-				c.Message().Text == "/t" || strings.HasPrefix(c.Message().Text, "/t@") {
-				target, err := resolveReplyTarget(bs, c.Message().ReplyTo)
+			if c.msg.Message == "/bot_escape" || strings.HasPrefix(c.msg.Message, "/bot_escape@") ||
+				c.msg.Message == "/stop" || strings.HasPrefix(c.msg.Message, "/stop@") ||
+				c.msg.Message == "/t" || strings.HasPrefix(c.msg.Message, "/t@") {
+				target, err := resolveReplyTarget(bs, c.reply)
 				if err != nil {
-					return c.Reply("❌ No tmux session info found.")
+					return c.replyText("❌ No tmux session info found.")
 				}
 				return handleEscapeFamily(bs, c, target)
 			}
-			if isRestartCommand(c.Message().Text) {
-				target, err := resolveReplyTarget(bs, c.Message().ReplyTo)
+			if isRestartCommand(c.msg.Message) {
+				target, err := resolveReplyTarget(bs, c.reply)
 				if err != nil {
-					return c.Reply("❌ No tmux session info found.")
+					return c.replyText("❌ No tmux session info found.")
 				}
 				return handleRestartCommand(bs, c, target)
 			}
 		}
-		return processUserInput(bs, c, bot, c.Message().Text, false, voicePrefix)
+		return processUserInput(bs, c, bot, c.msg.Message, false, voicePrefix)
 	})
 
-	bot.Handle(tele.OnVoice, func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
-		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("Not paired. Use /bot_pair first.")
+	media := func(c *incoming) error {
+		if !pairing.IsAllowed(strconv.FormatInt(c.senderID, 10)) && !pairing.IsAllowed(strconv.FormatInt(c.chatID, 10)) {
+			return c.replyText("Not paired. Use /bot_pair first.")
 		}
-		if c.Message().ReplyTo == nil {
-			if c.Chat().Type != "group" && c.Chat().Type != "supergroup" {
-				return nil
-			}
-			return handleAudioTranscription(bs, c, bot, c.Message().Voice.FileID, "ogg", voicePrefix, "", nil)
-		}
-		return handleAudioTranscription(bs, c, bot, c.Message().Voice.FileID, "ogg", voicePrefix, "", nil)
-	})
-
-	// OnAudio: transcribe audio files (tele.Audio, distinct from voice notes) in group/supergroup chats
-	// only — private-chat audio stays dropped (unhandled), per boss scope.
-	bot.Handle(tele.OnAudio, func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
-		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("Not paired. Use /bot_pair first.")
-		}
-		if c.Chat().Type != "group" && c.Chat().Type != "supergroup" {
+		kind := messageKind(c.msg)
+		if c.chatID >= 0 && (kind == "audio" || kind == "voice" && c.reply == nil) {
 			return nil
 		}
-		audio := c.Message().Audio
-		return handleAudioTranscription(bs, c, bot, audio.FileID, audioExt(audio.FileName, audio.MIME), voicePrefix, "", nil)
-	})
-
-	bot.Handle(tele.OnDocument, func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
-		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("Not paired. Use /bot_pair first.")
+		id, name, mime, err := mediaFile(c.msg)
+		if err != nil {
+			return c.replyText("❌ Media unavailable.")
 		}
-		doc := c.Message().Document
-		if (c.Chat().Type == "group" || c.Chat().Type == "supergroup") && isAudioDocument(doc) {
-			return handleAudioTranscription(bs, c, bot, doc.FileID, audioExt(doc.FileName, doc.MIME), voicePrefix, "", nil)
+		if kind == "voice" {
+			return handleAudioTranscription(bs, c, bot, id, "ogg", voicePrefix, "", nil)
 		}
-		fileName := doc.FileName
-		if c.Message().AlbumID != "" {
-			fileName = fmt.Sprintf("%d_%s", c.Message().ID, doc.FileName)
+		if kind == "audio" || c.chatID < 0 && isAudioDocument(name, mime) {
+			return handleAudioTranscription(bs, c, bot, id, audioExt(name, mime), voicePrefix, "", nil)
 		}
-		return collectMedia(bs, mediaItem{ctx: c, fileID: doc.FileID, fileName: fileName, label: doc.FileName})
-	})
-
-	bot.Handle(tele.OnPhoto, func(c tele.Context) error {
-		userID := strconv.FormatInt(c.Sender().ID, 10)
-		chatID := strconv.FormatInt(c.Chat().ID, 10)
-		if !pairing.IsAllowed(userID) && !pairing.IsAllowed(chatID) {
-			return c.Reply("Not paired. Use /bot_pair first.")
+		item := mediaItem{ctx: c, fileID: id, fileName: name}
+		if kind == "document" {
+			item.label = name
+			if c.msg.GroupedID != 0 {
+				item.fileName = fmt.Sprintf("%d_%s", c.msg.ID, name)
+			}
 		}
-		photo := c.Message().Photo
-		return collectMedia(bs, mediaItem{ctx: c, fileID: photo.FileID, fileName: fmt.Sprintf("photo_%d.jpg", time.Now().UnixNano())})
-	})
+		return collectMedia(bs, item)
+	}
+	for _, kind := range []string{"voice", "audio", "document", "photo"} {
+		h.add(kind, media)
+	}
 }

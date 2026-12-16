@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,9 +29,11 @@ import (
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/pairing"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	gotd "github.com/gotd/td/telegram"
+	"github.com/gotd/td/tg"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
-	tele "gopkg.in/telebot.v3"
 )
 
 func startTypingLoop(ctx context.Context, bs *BotState) {
@@ -48,8 +52,7 @@ func startTypingLoop(ctx context.Context, bs *BotState) {
 }
 
 // typingTick is one 3s tick: it reads the stored busy state of every session (written by the 1s busy loop,
-// no tmux call). A working, waiting or compacting session gets Telegram's typing action again (it lasts 5s at
-// most per the Bot API); an idle session with queued items starts flushInjectQueue.
+// no tmux call). A working, waiting or compacting session gets Telegram's typing action again; an idle session with queued items starts flushInjectQueue.
 func typingTick(bs *BotState, routes *config.Routes) {
 	for _, info := range bs.SessionState.All() {
 		if state, _ := bs.HookRunning.GetBusyState(info.TmuxTarget); state == stores.BusyIdle {
@@ -64,7 +67,7 @@ func typingTick(bs *BotState, routes *config.Routes) {
 			continue
 		}
 		typingLog("tick: target=%s paneRunning=true sending=true", info.TmuxTarget)
-		go sendTypingForTarget(bs.Bot, info, routes, nil)
+		bs.Bot.SendAsync(func() { sendTypingForTarget(bs.Bot, info, routes, nil) })
 	}
 }
 
@@ -164,6 +167,10 @@ func runBot(cmd *cobra.Command, args []string) {
 		}
 		fmt.Println("Bot token saved.")
 	}
+	if _, _, err := creds.TelegramApp(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	port := portFlag
 	if port == 0 {
 		port = creds.Port
@@ -171,22 +178,22 @@ func runBot(cmd *cobra.Command, args []string) {
 	if port == 0 {
 		port = 12500
 	}
-	base := http.DefaultTransport.(*http.Transport).Clone()
-	base.ResponseHeaderTimeout = 30 * time.Second // dead-conn self-heal <=30s; NOT applied to upload bodies
-	pollWatch := &pollWatchdog{}
-	pollWatch.onResult(time.Now(), true, "") // seed lastSuccess so watchdog does not fire before first poll
-	rt := telegramTransport(&pollStampRoundTripper{base: base, watch: pollWatch, now: time.Now})
-	pref := tele.Settings{
-		Token:  creds.BotToken,
-		URL:    os.Getenv("TG_CLI_TELEGRAM_URL"),
-		Poller: handlers.NewIncomingLogPoller(&handlers.RichReplyPoller{Timeout: 10 * time.Second}),
-		Client: &http.Client{Timeout: 10 * time.Minute, Transport: rt},
-	}
-	bot, err := tele.NewBot(pref)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to create bot: %v\n", err)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	watch := &pollWatchdog{}
+	err := telegram.Run(ctx, config.GetConfigDir(), creds, tg.NewUpdateDispatcher(), func(state gotd.ConnectionState) { watch.onState(state, time.Now()) }, func(ctx context.Context, b *telegram.Client) error {
+		return runBotBusiness(ctx, b, watch, creds, port, startTime)
+	})
+	if err != nil && ctx.Err() == nil {
+		logger.Error("Telegram bot stopped: " + telegram.ErrorCategory(err))
 		os.Exit(1)
 	}
+}
+
+func runBotBusiness(parent context.Context, bot *telegram.Client, pollWatch *pollWatchdog, creds config.Credentials, port int, startTime time.Time) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	bot.Context = ctx
 	configDir := config.GetConfigDir()
 	// Wire the SQLite message archive (Feature 1). LoadAppConfig returns defaults when the file is absent,
 	// so an error here is a real read/parse failure → warn + disable, never panic (an optional feature must
@@ -238,32 +245,32 @@ func runBot(cmd *cobra.Command, args []string) {
 	}
 	// Define base bot commands in registration order (used as tiebreak and default).
 	// New entries for /t, /reload, /r, /u, /p are included here.
-	baseBotCommands := []tele.Command{
-		{Text: "bot_start", Description: "Show welcome message"},
-		{Text: "bot_pair", Description: "Pair this chat with the bot"},
-		{Text: "bot_settings", Description: "Bot settings and management"},
-		{Text: "bot_capture", Description: "Capture tmux pane content"},
-		{Text: "bot_history", Description: "Show Antigravity session history"},
-		{Text: "p", Description: "Capture tmux pane content"},
-		{Text: "bot_escape", Description: "Send a raw Escape to the pane (any state)"},
-		{Text: "stop", Description: "Interrupt the agent (Escape only while busy)"},
-		{Text: "t", Description: "Interrupt the agent (Escape only while busy)"},
-		{Text: "restart", Description: "Restart agent session (exit and resume)"},
-		{Text: "rs", Description: "Restart agent session (exit and resume)"},
-		{Text: "r", Description: "Restart agent session (exit and resume)"},
-		{Text: "resume", Description: "Resume a previous Claude Code session"},
-		{Text: "bot_new", Description: "Launch new Claude Code session"},
-		{Text: "bot_usage", Description: "Show CC usage limits"},
-		{Text: "u", Description: "Show CC usage limits"},
-		{Text: "bot_merge", Description: "Merge multiple messages before sending"},
-		{Text: "m", Description: "Merge multiple messages before sending"},
-		{Text: "cu", Description: "Check for CC version updates"},
-		{Text: "check_update", Description: "Check for CC version updates"},
-		{Text: "bot_at", Description: "Open @ channel with another session"},
+	baseBotCommands := []tg.BotCommand{
+		{Command: "bot_start", Description: "Show welcome message"},
+		{Command: "bot_pair", Description: "Pair this chat with the bot"},
+		{Command: "bot_settings", Description: "Bot settings and management"},
+		{Command: "bot_capture", Description: "Capture tmux pane content"},
+		{Command: "bot_history", Description: "Show Antigravity session history"},
+		{Command: "p", Description: "Capture tmux pane content"},
+		{Command: "bot_escape", Description: "Send a raw Escape to the pane (any state)"},
+		{Command: "stop", Description: "Interrupt the agent (Escape only while busy)"},
+		{Command: "t", Description: "Interrupt the agent (Escape only while busy)"},
+		{Command: "restart", Description: "Restart agent session (exit and resume)"},
+		{Command: "rs", Description: "Restart agent session (exit and resume)"},
+		{Command: "r", Description: "Restart agent session (exit and resume)"},
+		{Command: "resume", Description: "Resume a previous Claude Code session"},
+		{Command: "bot_new", Description: "Launch new Claude Code session"},
+		{Command: "bot_usage", Description: "Show CC usage limits"},
+		{Command: "u", Description: "Show CC usage limits"},
+		{Command: "bot_merge", Description: "Merge multiple messages before sending"},
+		{Command: "m", Description: "Merge multiple messages before sending"},
+		{Command: "cu", Description: "Check for CC version updates"},
+		{Command: "check_update", Description: "Check for CC version updates"},
+		{Command: "bot_at", Description: "Open @ channel with another session"},
 	}
 	pinnedCommands := []string{"u", "t", "r", "p", "m"}
 	customCmds := handlers.ScanCustomCommands()
-	buildCommands := func() []tele.Command {
+	buildCommands := func() []tg.BotCommand {
 		return buildSortedCommands(baseBotCommands, pinnedCommands, bs.CommandStats.GetAll(), customCmds)
 	}
 	// Register known slash commands for markdown renderer
@@ -275,12 +282,20 @@ func runBot(cmd *cobra.Command, args []string) {
 		cmds[c] = true
 	}
 	markdown.SlashCommands = cmds
-	bot.SetCommands(buildCommands())
+	setCommands := func() {
+		ok, err := bot.BotsSetBotCommands(ctx, &tg.BotsSetBotCommandsRequest{Scope: &tg.BotCommandScopeDefault{}, Commands: buildCommands()})
+		if err != nil || !ok {
+			logger.Warn("Telegram command registration failed")
+			return
+		}
+		logger.Info("Telegram command menu updated")
+	}
+	bot.OnFlood = helpers.FloodBackoff.Set
 	// Register all Telegram handlers
 	handlers.Register(bs)
 	// Scan pending directory to rebuild in-memory state after restart
 	hookCB := hooks.Callbacks{
-		ResolveChat: func(bs *BotState, t string) (*tele.Chat, string, int) {
+		ResolveChat: func(bs *BotState, t string) (int64, int) {
 			return helpers.ResolveChat(bs.SessionState, t)
 		},
 		ProcessTranscriptUpdates: processTranscriptUpdates,
@@ -297,33 +312,17 @@ func runBot(cmd *cobra.Command, args []string) {
 		logger.Warn("Restoring sessions without a managed tmux socket: " + err.Error())
 	}
 	if err := restoreSessionState(bs, managedSocket); err != nil {
-		logger.Error("Failed to restore session state: " + err.Error())
-		fmt.Fprintf(os.Stderr, "Failed to restore session state: %v\n", err)
-		os.Exit(1)
+		logger.Error("Session restoration failed")
+		return errors.New("session restoration failed")
 	}
 	hooks.ScanPendingDir(bs, hookCB, handlers.ScanLaunchDir)
 	bs.CronJobs.Load()
 	mailbox.load()
 	bs.AtChannels.Load()
 	bs.MergeBuffers.Load()
-	bs.BusyStatus.Load()
-	// Startup sweep: delete or attempt-delete every persisted busy-status entry so stale status
-	// messages from a previous process run are cleaned up on restart.
-	for _, entry := range bs.BusyStatus.GetAll() {
-		if entry.MsgID == 0 {
-			// Crash-stale placeholder: no in-flight send and no live action claim; deleting lets the
-			// next 1s tick Reserve+create fresh (else the route is permanently locked out).
-			bs.BusyStatus.Delete(entry.ChatID, entry.TopicID)
-			logger.Info(fmt.Sprintf("busy startup sweep: deleted stale placeholder chat=%d topic=%d", entry.ChatID, entry.TopicID))
-			continue
-		}
-		busyMsg := &tele.Message{ID: entry.MsgID, Chat: &tele.Chat{ID: entry.ChatID}, ThreadID: entry.TopicID}
-		if err := bot.Delete(busyMsg); err == nil || isErrNotFoundToDelete(err) {
-			bs.BusyStatus.Delete(entry.ChatID, entry.TopicID)
-			logger.Info(fmt.Sprintf("busy startup sweep: deleted status msg chat=%d topic=%d msg_id=%d", entry.ChatID, entry.TopicID, entry.MsgID))
-		} else {
-			logger.Warn(fmt.Sprintf("busy startup sweep: delete failed (will retry) chat=%d topic=%d msg_id=%d err=%v", entry.ChatID, entry.TopicID, entry.MsgID, err))
-		}
+	if err := restoreBusyStatus(bs); err != nil {
+		logger.Error("Busy status recovery failed")
+		return errors.New("busy startup recovery failed")
 	}
 	// Compute the running binary's md5 once (used by /health and the startup log).
 	binaryMD5 := "unknown"
@@ -344,10 +343,49 @@ func runBot(cmd *cobra.Command, args []string) {
 	if creds.APIToken != "" {
 		handler = authMiddleware(creds.APIToken, mux)
 	}
-	srv := &http.Server{Addr: addr, Handler: handler}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	srv := &http.Server{Addr: addr, Handler: handler, BaseContext: func(net.Listener) context.Context { return ctx }}
+	var wg sync.WaitGroup
+	defer func() {
+		cancel(nil)
+		wg.Wait()
+		drain := func() error { return nil }
+		for id := range bs.SessionState.All() {
+			_ = bs.SessionEvents.Dispatch(id, "shutdown", drain)
+			_ = bs.MessageQueue.Dispatch(id, "shutdown", drain)
+		}
+		bot.WaitSends()
+	}()
+	wg.Go(func() {
+		err := bot.RunUpdates(ctx)
+		if ctx.Err() == nil {
+			logger.Error("Telegram updates stopped: " + telegram.ErrorCategory(err))
+			cancel(errors.New("Telegram updates stopped"))
+		}
+	})
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-bot.UpdatesStarted:
+	}
+	wg.Go(func() {
+		bot.RunRecovery(ctx, func(ctx context.Context, p telegram.PendingSend) error {
+			if err := helpers.CompletePrepared(bot, p); err != nil {
+				return err
+			}
+			switch p.Owner.Kind {
+			case "busy", "preview", "final", "stop":
+				return completeStatusOrStream(ctx, bs, p)
+			case "mail", "mail-receiver", "mail-sender":
+				return mailbox.complete(bot, p)
+			case "approval", "tool", "compact":
+				return hooks.CompletePending(bs, p)
+			}
+			return nil
+		})
+	})
+	wg.Go(setCommands)
 	// Periodic ticker: re-sort TG command menu based on usage stats when there are new counts
-	go func() {
+	wg.Go(func() {
 		ticker := time.NewTicker(10 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -361,14 +399,14 @@ func runBot(cmd *cobra.Command, args []string) {
 				if err := bs.CommandStats.SaveToDisk(); err != nil {
 					logger.Error(fmt.Sprintf("Failed to save command stats: %v", err))
 				}
-				bot.SetCommands(buildCommands())
-				logger.Info("Command menu re-sorted based on usage stats")
+				setCommands()
+
 			}
 		}
-	}()
+	})
 	// Periodic ticker: sweep undelivered terminal wait entries (Resolved but never collected by a
 	// reconnecting hook) so PendingWaitStore does not leak entries until restart.
-	go func() {
+	wg.Go(func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -382,9 +420,9 @@ func runBot(cmd *cobra.Command, args []string) {
 				}
 			}
 		}
-	}()
+	})
 	// Periodic ticker: sweep PendingMsgStore closed tombstones older than 60s.
-	go func() {
+	wg.Go(func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -395,46 +433,38 @@ func runBot(cmd *cobra.Command, args []string) {
 				bs.PendingMsgStore.Sweep(60 * time.Second)
 			}
 		}
-	}()
-	// Watchdog: warn when getUpdates has not succeeded for >60s (indicates a stalled long-poll connection).
-	go func() {
+	})
+	wg.Go(func() {
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
-				now := time.Now()
+			case now := <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				if pollWatch.stale(now, 60*time.Second) {
-					ls, la, le := pollWatch.snapshot()
-					logger.Warn(fmt.Sprintf("getUpdates stall detected: lastSuccess=%s lastAttempt=%s lastErr=%q",
-						ls.Format(time.RFC3339), la.Format(time.RFC3339), le))
+					logger.Warn("Telegram primary connection offline for over 60 seconds")
+				}
+				if pollWatch.takeRecovery() {
+					logger.Info("Telegram primary connection ready")
 				}
 			}
 		}
-	}()
-	defer stop()
-	typingCtx, typingCancel := context.WithCancel(context.Background())
-	defer typingCancel()
-	go startTypingLoop(typingCtx, bs)
-	go startCronLoop(typingCtx, bs)
-	go startStreamLoop(typingCtx, bs)
-	go startBusyIndicatorLoop(typingCtx, bs)
-	go func() {
-		<-ctx.Done()
-		logger.Info("Received shutdown signal, stopping...")
-		bot.Stop()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(shutdownCtx)
-	}()
-	go func() {
+	})
+	wg.Go(func() { startTypingLoop(ctx, bs) })
+	wg.Go(func() { startCronLoop(ctx, bs) })
+	wg.Go(func() { startStreamLoop(ctx, bs) })
+	wg.Go(func() { startBusyIndicatorLoop(ctx, bs) })
+	wg.Go(func() {
 		logger.Info(fmt.Sprintf("Hook HTTP server listening on %s", addr))
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Error(fmt.Sprintf("HTTP server error: %v", err))
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("Hook HTTP listener failed")
+			cancel(errors.New("HTTP listener failed"))
 		}
-	}()
+	})
 	if term.IsTerminal(int(os.Stdin.Fd())) {
 		go func() {
 			reader := bufio.NewReader(os.Stdin)
@@ -463,23 +493,27 @@ func runBot(cmd *cobra.Command, args []string) {
 			}
 		}()
 	}
-	// Fill empty route titles in the background. telebot has no ready callback and Raw does not need Start, so
-	// this runs once the HTTP API goroutine is up; ctx is the signal context, so a shutdown stops the fill.
-	go helpers.FillEmptyRouteTitles(ctx, bot)
+	wg.Go(func() { helpers.FillEmptyRouteTitles(ctx, bot) })
 	logger.Info(fmt.Sprintf("Starting tg-cli bot... version=%s binary_md5=%s", Version, binaryMD5))
-	bot.Start()
+	<-ctx.Done()
+	shutdownCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		_ = srv.Close()
+	}
+	return context.Cause(ctx)
 }
 
 // buildSortedCommands assembles the TG command menu with pinned entries first,
 // then base commands sorted by usage count (desc, tiebreak by original registration order),
 // then CC built-in commands, then CC custom commands.
-func buildSortedCommands(base []tele.Command, pinned []string, counts map[string]int, customCmds map[string]stores.CustomCmd) []tele.Command {
+func buildSortedCommands(base []tg.BotCommand, pinned []string, counts map[string]int, customCmds map[string]stores.CustomCmd) []tg.BotCommand {
 	baseIndex := make(map[string]int, len(base))
 	for i, cmd := range base {
-		baseIndex[cmd.Text] = i
+		baseIndex[cmd.Command] = i
 	}
 	used := make(map[string]bool)
-	var result []tele.Command
+	var result []tg.BotCommand
 	for _, name := range pinned {
 		if i, ok := baseIndex[name]; ok && !used[name] {
 			result = append(result, base[i])
@@ -487,16 +521,16 @@ func buildSortedCommands(base []tele.Command, pinned []string, counts map[string
 		}
 	}
 	type rankEntry struct {
-		cmd   tele.Command
+		cmd   tg.BotCommand
 		count int
 		index int
 	}
 	var remaining []rankEntry
 	for i, cmd := range base {
-		if used[cmd.Text] {
+		if used[cmd.Command] {
 			continue
 		}
-		remaining = append(remaining, rankEntry{cmd: cmd, count: counts[cmd.Text], index: i})
+		remaining = append(remaining, rankEntry{cmd: cmd, count: counts[cmd.Command], index: i})
 	}
 	sort.SliceStable(remaining, func(a, b int) bool {
 		if remaining[a].count != remaining[b].count {
@@ -508,10 +542,10 @@ func buildSortedCommands(base []tele.Command, pinned []string, counts map[string
 		result = append(result, r.cmd)
 	}
 	for name, desc := range stores.CCBuiltinCommands {
-		result = append(result, tele.Command{Text: name, Description: desc})
+		result = append(result, tg.BotCommand{Command: name, Description: desc})
 	}
 	for name, cmd := range customCmds {
-		result = append(result, tele.Command{Text: name, Description: cmd.Desc})
+		result = append(result, tg.BotCommand{Command: name, Description: cmd.Desc})
 	}
 	return result
 }

@@ -13,7 +13,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/injector"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 // rewindTestMenu is a cc menu of 25 messages, newest first, at the given page; entry i is "message <i+1>", so the number in front of a label must equal the number inside it.
@@ -26,14 +26,14 @@ func rewindTestMenu(page int) *rewindMenu {
 }
 
 // keyboardTexts returns the text of each keyboard row and fails the test when a row does not hold exactly one button.
-func keyboardTexts(t *testing.T, kb *tele.ReplyMarkup) []string {
+func keyboardTexts(t *testing.T, kb *tg.ReplyInlineMarkup) []string {
 	t.Helper()
 	var texts []string
-	for _, row := range kb.InlineKeyboard {
-		if len(row) != 1 {
-			t.Fatalf("a keyboard row holds %d buttons, want 1: %+v", len(row), kb.InlineKeyboard)
+	for _, row := range kb.Rows {
+		if len(row.Buttons) != 1 {
+			t.Fatalf("a keyboard row holds %d buttons, want 1: %+v", len(row.Buttons), kb.Rows)
 		}
-		texts = append(texts, row[0].Text)
+		texts = append(texts, row.Buttons[0].Text)
 	}
 	return texts
 }
@@ -66,9 +66,9 @@ func TestRewindListPages(t *testing.T) {
 			t.Errorf("page %d: body %q, want line 2 \"Newest at the bottom\" and the numbered lines %q", p.page, text, entries)
 		}
 		top := slices.Index(want, entries[0])
-		for k := 0; k < len(entries) && top+k < len(kb.InlineKeyboard); k++ {
-			if b := kb.InlineKeyboard[top+k][0]; b.Unique != "rw_pick" || b.Data != strconv.Itoa(p.last-k-1) {
-				t.Errorf("page %d: entry button %q has the unique %q and the data %q, want rw_pick and %d", p.page, b.Text, b.Unique, b.Data, p.last-k-1)
+		for k := 0; k < len(entries) && top+k < len(kb.Rows); k++ {
+			if b := kb.Rows[top+k].Buttons[0]; buttonKey(b) != "rw_pick" || buttonPayload(b) != strconv.Itoa(p.last-k-1) {
+				t.Errorf("page %d: entry button %q has the unique %q and the data %q, want rw_pick and %d", p.page, b.Text, buttonKey(b), buttonPayload(b), p.last-k-1)
 			}
 		}
 	}

@@ -11,12 +11,13 @@ import (
 
 	"github.com/Seraphli/tg-cli/cmd/handlers"
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/pairing"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 func registerLaunch(mux *http.ServeMux, bs *types.BotState) {
@@ -62,7 +63,7 @@ func registerLaunch(mux *http.ServeMux, bs *types.BotState) {
 			s := val.(*handlers.LaunchState)
 			if s.UUID == uuid {
 				state = s
-				msgID = key.(int)
+				msgID = s.MsgID
 				return false
 			}
 			return true
@@ -72,13 +73,13 @@ func registerLaunch(mux *http.ServeMux, bs *types.BotState) {
 			return
 		}
 		chatID := state.ChatID
-		msg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
+		msg := telegram.MessageAt(chatID, msgID)
 		cfg, _ := config.LoadAppConfig()
 		switch {
 		case data == "session_default":
 			state.SessionName = cfg.DefaultSessionName
-			helpers.RetryEdit(bot, msg, fmt.Sprintf("📦 Session name\n✅ %s", markdown.EscapeHTML(state.SessionName)), tele.ModeHTML)
-			bs.LaunchPending.Delete(msgID)
+			helpers.RetryEdit(bot, msg, fmt.Sprintf("📦 Session name\n✅ %s", markdown.EscapeHTML(state.SessionName)), helpers.SendOpts{HTML: true})
+			bs.LaunchPending.Delete(stores.MessageKey(chatID, msgID))
 			if state.WorkDir == "" {
 				handlers.AskWorkDir(bs, bot, chatID, state)
 			} else {
@@ -86,8 +87,8 @@ func registerLaunch(mux *http.ServeMux, bs *types.BotState) {
 			}
 		case data == "dir_select":
 			state.WorkDir = state.BrowsePath
-			helpers.RetryEdit(bot, msg, fmt.Sprintf("📂 Working directory\n✅ %s", markdown.EscapeHTML(state.WorkDir)), tele.ModeHTML)
-			bs.LaunchPending.Delete(msgID)
+			helpers.RetryEdit(bot, msg, fmt.Sprintf("📂 Working directory\n✅ %s", markdown.EscapeHTML(state.WorkDir)), helpers.SendOpts{HTML: true})
+			bs.LaunchPending.Delete(stores.MessageKey(chatID, msgID))
 			go handlers.ExecuteLaunch(bs, bot, chatID, state)
 		case data == "cd_up":
 			parent := filepath.Dir(state.BrowsePath)
@@ -119,8 +120,8 @@ func registerLaunch(mux *http.ServeMux, bs *types.BotState) {
 			state.DirPage++
 			handlers.RefreshDirBrowser(bot, msg, state)
 		case data == "cancel":
-			helpers.RetryEdit(bot, msg, "❌ Launch cancelled.", tele.ModeHTML)
-			bs.LaunchPending.Delete(msgID)
+			helpers.RetryEdit(bot, msg, "❌ Launch cancelled.", helpers.SendOpts{HTML: true})
+			bs.LaunchPending.Delete(stores.MessageKey(chatID, msgID))
 			handlers.DeleteLaunchState(state.UUID)
 			logger.Info(fmt.Sprintf("bot_new API: cancel pressed msg_id=%d uuid=%s", msgID, state.UUID))
 		}
@@ -140,7 +141,7 @@ func registerLaunch(mux *http.ServeMux, bs *types.BotState) {
 			s := val.(*handlers.LaunchState)
 			if s.UUID == uuid {
 				state = s
-				msgID = key.(int)
+				msgID = s.MsgID
 				return false
 			}
 			return true
@@ -150,12 +151,12 @@ func registerLaunch(mux *http.ServeMux, bs *types.BotState) {
 			return
 		}
 		chatID := state.ChatID
-		msg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
-		bs.LaunchPending.Delete(msgID)
+		msg := telegram.MessageAt(chatID, msgID)
+		bs.LaunchPending.Delete(stores.MessageKey(chatID, msgID))
 		switch state.Step {
 		case "session":
 			state.SessionName = strings.TrimSpace(text)
-			helpers.RetryEdit(bot, msg, fmt.Sprintf("📦 Session name\n✅ %s", markdown.EscapeHTML(state.SessionName)), tele.ModeHTML)
+			helpers.RetryEdit(bot, msg, fmt.Sprintf("📦 Session name\n✅ %s", markdown.EscapeHTML(state.SessionName)), helpers.SendOpts{HTML: true})
 			if state.WorkDir == "" {
 				handlers.AskWorkDir(bs, bot, chatID, state)
 			} else {
@@ -168,7 +169,7 @@ func registerLaunch(mux *http.ServeMux, bs *types.BotState) {
 				customValue = home + customValue[1:]
 			}
 			state.WorkDir = customValue
-			helpers.RetryEdit(bot, msg, fmt.Sprintf("📂 Working directory\n✅ %s", markdown.EscapeHTML(state.WorkDir)), tele.ModeHTML)
+			helpers.RetryEdit(bot, msg, fmt.Sprintf("📂 Working directory\n✅ %s", markdown.EscapeHTML(state.WorkDir)), helpers.SendOpts{HTML: true})
 			go handlers.ExecuteLaunch(bs, bot, chatID, state)
 		}
 		w.Header().Set("Content-Type", "application/json")

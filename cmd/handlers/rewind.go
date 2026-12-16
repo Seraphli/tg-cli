@@ -15,7 +15,8 @@ import (
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 // rewindPageSize is the number of messages on a list page, rewindButtonCols the display columns of label text on an entry
@@ -64,7 +65,7 @@ type rewindKey struct {
 	Msg  int
 }
 
-func rewindKeyOf(c tele.Context) rewindKey { return rewindKey{c.Chat().ID, c.Message().ID} }
+func rewindKeyOf(c *incoming) rewindKey { return rewindKey{c.chatID, c.msg.ID} }
 
 // rewindPageEnd is the index after the last entry of the list page that starts at menu.Page.
 func rewindPageEnd(menu *rewindMenu) int { return min(menu.Page+rewindPageSize, len(menu.Entries)) }
@@ -131,19 +132,20 @@ func rewindErrText(err error) (text string, pane bool) {
 // message goes out before the read (RewindList waits for the injection mutex and the menu takes seconds); that same
 // message is then edited into the list, the refusal or the error text, and the pane capture of an error stays a separate
 // message.
-func handleRewindCommand(bs *types.BotState, c tele.Context) error {
+func handleRewindCommand(bs *types.BotState, c *incoming) error {
 	tmuxStr, target, msg := resolveSessionTarget(bs, c)
 	if msg != "" {
-		return c.Reply(msg)
+		return c.replyText(msg)
 	}
 	backend := helpers.DetectBackend(tmuxStr)
 	if msg := rewindBackendRefusal(backend); msg != "" {
-		return c.Reply(msg)
+		return c.replyText(msg)
 	}
-	status, err := helpers.RetrySend(bs.Bot, c.Chat(), "⏳ Reading the rewind menu…", inTopic(topicOf(c.Message()))...)
+	statusID, err := helpers.RetrySend(bs.Bot, c.chatID, "⏳ Reading the rewind menu…", helpers.SendOpts{TopicID: c.topicID})
 	if err != nil {
-		return c.Reply(fmt.Sprintf("❌ Failed to send: %v", err))
+		return c.replyText(fmt.Sprintf("❌ Failed to send: %v", err))
 	}
+	status := telegram.MessageAt(c.chatID, statusID)
 	entries, more, err := helpers.RewindList(target, backend, rewindPageSize, rewindCheck(bs, tmuxStr, target))
 	if err != nil {
 		logger.Info(fmt.Sprintf("Rewind list not read: target=%s err=%v", tmuxStr, err))
@@ -162,13 +164,13 @@ func handleRewindCommand(bs *types.BotState, c tele.Context) error {
 	if backend == "agy" {
 		menu.Session, menu.Turn = agyRewindBoundary(bs, tmuxStr)
 		menu.Process = helpers.AGYProcessID(target)
-		menu.Topic = c.Message().ThreadID
+		menu.Topic = c.topicID
 	}
 	text, kb := rewindListView(menu, tmuxStr)
-	if _, err := helpers.RetryEdit(bs.Bot, status, text, kb, tele.ModeHTML); err != nil {
-		return c.Reply(fmt.Sprintf("❌ Failed to send: %v", err))
+	if err := helpers.RetryEdit(bs.Bot, status, text, helpers.SendOpts{HTML: true, Markup: kb}); err != nil {
+		return c.replyText(fmt.Sprintf("❌ Failed to send: %v", err))
 	}
-	bs.RewindMenus.Store(rewindKey{c.Chat().ID, status.ID}, menu)
+	bs.RewindMenus.Store(rewindKey{c.chatID, status.ID}, menu)
 	logger.Info(fmt.Sprintf("Rewind list sent: target=%s backend=%s entries=%d more=%v msg_id=%d", tmuxStr, backend, len(entries), more, status.ID))
 	return nil
 }
@@ -196,11 +198,11 @@ func rewindButtonLabel(n int, label string) string {
 // indented under its entry; the entry buttons follow the body order, one to a row, so the newest entry of the page is
 // directly above the bottom rows. "⬆️ Older" is the top row when older entries exist; "⬇️ Newer" (older pages only) and
 // "❌ Cancel" each take a row of their own below the entry buttons.
-func rewindListView(menu *rewindMenu, tmuxStr string) (string, *tele.ReplyMarkup) {
-	kb := &tele.ReplyMarkup{}
-	var rows []tele.Row
+func rewindListView(menu *rewindMenu, tmuxStr string) (string, *tg.ReplyInlineMarkup) {
+	kb := &tg.ReplyInlineMarkup{}
+	var rows []tg.KeyboardInlineButtonRow
 	if menu.Page+rewindPageSize < len(menu.Entries) || menu.More {
-		rows = append(rows, kb.Row(kb.Data("⬆️ Older", "rw_more")))
+		rows = append(rows, helpers.Row(helpers.Button("⬆️ Older", "rw_more")))
 	}
 	text := fmt.Sprintf("⏪ <b>Rewind</b> - %s · 📟 %s\nNewest at the bottom\n", markdown.EscapeHTML(backendDisplayName(menu.Backend)), markdown.EscapeHTML(notify.FormatPaneID(tmuxStr)))
 	for i := rewindPageEnd(menu) - 1; i >= menu.Page; i-- {
@@ -211,28 +213,28 @@ func rewindListView(menu *rewindMenu, tmuxStr string) (string, *tele.ReplyMarkup
 		if e.Annotation != "" {
 			text += "\n   " + markdown.EscapeHTML(e.Annotation)
 		}
-		rows = append(rows, kb.Row(kb.Data(rewindButtonLabel(n, first), "rw_pick", strconv.Itoa(i))))
+		rows = append(rows, helpers.Row(helpers.Button(rewindButtonLabel(n, first), "rw_pick", strconv.Itoa(i))))
 	}
 	if menu.Page > 0 {
-		rows = append(rows, kb.Row(kb.Data("⬇️ Newer", "rw_newer")))
+		rows = append(rows, helpers.Row(helpers.Button("⬇️ Newer", "rw_newer")))
 	}
-	rows = append(rows, kb.Row(kb.Data("❌ Cancel", "rw_cancel")))
-	kb.Inline(rows...)
+	rows = append(rows, helpers.Row(helpers.Button("❌ Cancel", "rw_cancel")))
+	kb = helpers.Keyboard(rows...)
 	return text, kb
 }
 
 // rewindActionView renders the picked entry (its number in the list, label and cc's annotation indented by three spaces)
 // and the actions the CLI offers for it, one per row with the action's icon in front, then "◀️ Back" and "❌ Cancel",
 // each on a row of its own.
-func rewindActionView(menu *rewindMenu) (string, *tele.ReplyMarkup) {
+func rewindActionView(menu *rewindMenu) (string, *tg.ReplyInlineMarkup) {
 	entry := menu.Entries[menu.Picked]
-	kb := &tele.ReplyMarkup{}
-	var rows []tele.Row
+	kb := &tg.ReplyInlineMarkup{}
+	var rows []tg.KeyboardInlineButtonRow
 	for i, action := range helpers.RewindActions(menu.Backend, entry) {
-		rows = append(rows, kb.Row(kb.Data(rewindActionIcon(action)+" "+action, "rw_act", strconv.Itoa(i))))
+		rows = append(rows, helpers.Row(helpers.Button(rewindActionIcon(action)+" "+action, "rw_act", strconv.Itoa(i))))
 	}
-	rows = append(rows, kb.Row(kb.Data("◀️ Back", "rw_back")), kb.Row(kb.Data("❌ Cancel", "rw_cancel")))
-	kb.Inline(rows...)
+	rows = append(rows, helpers.Row(helpers.Button("◀️ Back", "rw_back")), helpers.Row(helpers.Button("❌ Cancel", "rw_cancel")))
+	kb = helpers.Keyboard(rows...)
 	first, _, _ := strings.Cut(entry.Label, "\n")
 	text := fmt.Sprintf("%d. %s", rewindNumber(menu.Picked), markdown.EscapeHTML(helpers.TruncateStr(first, 500)))
 	if entry.Annotation != "" {
@@ -242,30 +244,30 @@ func rewindActionView(menu *rewindMenu) (string, *tele.ReplyMarkup) {
 }
 
 // rewindFail edits the tapped message to the error text, posts the pane as a collapsed capture when the error asks for it and drops the menu.
-func rewindFail(bs *types.BotState, c tele.Context, menu *rewindMenu, err error) error {
+func rewindFail(bs *types.BotState, c *incoming, menu *rewindMenu, err error) error {
 	logger.Info(fmt.Sprintf("Rewind not done: target=%s err=%v", injector.FormatTarget(menu.Target), err))
 	text, pane := rewindErrText(err)
 	bs.RewindMenus.Delete(rewindKeyOf(c))
-	helpers.RetryEdit(bs.Bot, c.Message(), text)
+	helpers.RetryEdit(bs.Bot, c.msg, text)
 	if !pane {
 		return nil
 	}
 	if content, cerr := injector.CapturePane(menu.Target); cerr == nil && content != "" {
-		SendCaptureReply(bs.Bot, c.Chat(), topicOf(c.Message()), bs.Pages, content, true)
+		SendCaptureReply(bs.Bot, c.chatID, c.topicID, bs.Pages, content, true)
 	}
 	return nil
 }
 
 // rewindNotConfirmed is the reply when the action key was pressed but its effect never reached the screen (cc, and pi's Summarize; the wait is 60 s, 10 min for a Summarize): the box is not read or cleared, the tapped message becomes the warning in one edit and the pane follows as a collapsed capture.
-func rewindNotConfirmed(bs *types.BotState, c tele.Context, menu *rewindMenu, action string) error {
+func rewindNotConfirmed(bs *types.BotState, c *incoming, menu *rewindMenu, action string) error {
 	logger.Info(fmt.Sprintf("Rewind not confirmed: target=%s action=%q", injector.FormatTarget(menu.Target), action))
 	text := "⚠ Not confirmed: " + action + "\nThe conversation did not go back."
 	if strings.HasPrefix(action, "Summarize") {
 		text = "⚠ Not confirmed: " + action + "\nNo summary appeared."
 	}
-	helpers.RetryEdit(bs.Bot, c.Message(), text)
+	helpers.RetryEdit(bs.Bot, c.msg, text)
 	if content, err := injector.CapturePane(menu.Target); err == nil && content != "" {
-		SendCaptureReply(bs.Bot, c.Chat(), topicOf(c.Message()), bs.Pages, content, true)
+		SendCaptureReply(bs.Bot, c.chatID, c.topicID, bs.Pages, content, true)
 	}
 	return nil
 }
@@ -304,59 +306,59 @@ func rewindDoneText(action string, res helpers.RewindResult) (text string, rest 
 }
 
 // registerRewindCallbacks registers the buttons of the /rewind message; the state between taps is bs.RewindMenus.
-func registerRewindCallbacks(bs *types.BotState) {
+func registerRewindCallbacks(bs *types.BotState, h handlerTable) {
 	bot := bs.Bot
-	expired := func(c tele.Context) {
-		helpers.RetryEdit(bot, c.Message(), "Menu expired. Send /rewind again.")
+	expired := func(c *incoming) {
+		helpers.RetryEdit(bot, c.msg, "Menu expired. Send /rewind again.")
 	}
 	// withMenu runs fn on the stored menu of the tapped message; a missing menu (bot restart) answers "expired".
-	withMenu := func(name string, fn func(c tele.Context, menu *rewindMenu) error) {
-		bot.Handle(&tele.InlineButton{Unique: name}, func(c tele.Context) error {
+	withMenu := func(name string, fn func(c *incoming, menu *rewindMenu) error) {
+		h.add(name, func(c *incoming) error {
 			val, ok := bs.RewindMenus.Load(rewindKeyOf(c))
 			if !ok {
 				expired(c)
-				return c.Respond()
+				return c.answer("", false)
 			}
 			menu := val.(*rewindMenu)
 			if !menu.mu.TryLock() {
-				return c.Respond()
+				return c.answer("", false)
 			}
 			defer menu.mu.Unlock()
 			if menu.Draft != "" && name != "rw_draft" {
-				return c.Respond()
+				return c.answer("", false)
 			}
 			return fn(c, menu)
 		})
 	}
-	withMenu("rw_pick", func(c tele.Context, menu *rewindMenu) error {
-		i, err := strconv.Atoi(c.Data())
+	withMenu("rw_pick", func(c *incoming, menu *rewindMenu) error {
+		i, err := strconv.Atoi(c.data)
 		if err != nil || i < 0 || i >= len(menu.Entries) {
-			return c.Respond()
+			return c.answer("", false)
 		}
-		c.Respond()
+		c.answer("", false)
 		menu.Picked = i
 		text, kb := rewindActionView(menu)
-		helpers.RetryEdit(bot, c.Message(), text, kb, tele.ModeHTML)
+		helpers.RetryEdit(bot, c.msg, text, helpers.SendOpts{HTML: true, Markup: kb})
 		return nil
 	})
-	withMenu("rw_back", func(c tele.Context, menu *rewindMenu) error {
+	withMenu("rw_back", func(c *incoming, menu *rewindMenu) error {
 		menu.Picked = -1
 		text, kb := rewindListView(menu, injector.FormatTarget(menu.Target))
-		helpers.RetryEdit(bot, c.Message(), text, kb, tele.ModeHTML)
-		return c.Respond()
+		helpers.RetryEdit(bot, c.msg, text, helpers.SendOpts{HTML: true, Markup: kb})
+		return c.answer("", false)
 	})
-	withMenu("rw_newer", func(c tele.Context, menu *rewindMenu) error {
+	withMenu("rw_newer", func(c *incoming, menu *rewindMenu) error {
 		menu.Page = max(menu.Page-rewindPageSize, 0)
 		text, kb := rewindListView(menu, injector.FormatTarget(menu.Target))
-		helpers.RetryEdit(bot, c.Message(), text, kb, tele.ModeHTML)
-		return c.Respond()
+		helpers.RetryEdit(bot, c.msg, text, helpers.SendOpts{HTML: true, Markup: kb})
+		return c.answer("", false)
 	})
-	withMenu("rw_more", func(c tele.Context, menu *rewindMenu) error {
+	withMenu("rw_more", func(c *incoming, menu *rewindMenu) error {
 		// Answer first: reading the list opens and closes the CLI's menu.
-		c.Respond()
+		c.answer("", false)
 		tmuxStr := injector.FormatTarget(menu.Target)
 		if menu.Page+rewindPageSize >= len(menu.Entries) {
-			helpers.RetryEdit(bot, c.Message(), "⏳ Loading older messages…")
+			helpers.RetryEdit(bot, c.msg, "⏳ Loading older messages…")
 			entries, more, err := helpers.RewindList(menu.Target, menu.Backend, len(menu.Entries)+rewindPageSize, rewindMenuCheck(bs, menu))
 			if err != nil {
 				return rewindFail(bs, c, menu, err)
@@ -370,52 +372,52 @@ func registerRewindCallbacks(bs *types.BotState) {
 			menu.Page += rewindPageSize
 		}
 		text, kb := rewindListView(menu, tmuxStr)
-		helpers.RetryEdit(bot, c.Message(), text, kb, tele.ModeHTML)
+		helpers.RetryEdit(bot, c.msg, text, helpers.SendOpts{HTML: true, Markup: kb})
 		return nil
 	})
-	withMenu("rw_cancel", func(c tele.Context, menu *rewindMenu) error {
+	withMenu("rw_cancel", func(c *incoming, menu *rewindMenu) error {
 		bs.RewindMenus.Delete(rewindKeyOf(c))
-		helpers.RetryEdit(bot, c.Message(), "Rewind cancelled")
-		return c.Respond()
+		helpers.RetryEdit(bot, c.msg, "Rewind cancelled")
+		return c.answer("", false)
 	})
-	withMenu("rw_draft", func(c tele.Context, menu *rewindMenu) error {
-		discard := c.Data() == "discard"
-		if menu.Draft == "" || c.Message().ThreadID != menu.Topic || (!discard && c.Data() != "send") {
-			return c.Respond(&tele.CallbackResponse{Text: "Draft expired"})
+	withMenu("rw_draft", func(c *incoming, menu *rewindMenu) error {
+		discard := c.data == "discard"
+		if menu.Draft == "" || c.topicID != menu.Topic || (!discard && c.data != "send") {
+			return c.answer("Draft expired", false)
 		}
 		if err := helpers.AGYApplyRestoredDraft(menu.Target, menu.Session, menu.Process, menu.Draft, "", discard); err != nil {
-			return c.Respond(&tele.CallbackResponse{Text: err.Error()})
+			return c.answer(err.Error(), false)
 		}
-		c.Respond()
-		finishAGYDraft(bs, c.Message(), rewindKeyOf(c), discard)
+		c.answer("", false)
+		finishAGYDraft(bs, c.msg, rewindKeyOf(c), discard)
 		return nil
 	})
-	bot.Handle(&tele.InlineButton{Unique: "rw_act"}, func(c tele.Context) error {
+	h.add("rw_act", func(c *incoming) error {
 		val, ok := bs.RewindMenus.Load(rewindKeyOf(c))
 		if !ok {
 			expired(c)
-			return c.Respond()
+			return c.answer("", false)
 		}
 		menu := val.(*rewindMenu)
 		if !menu.mu.TryLock() {
-			return c.Respond()
+			return c.answer("", false)
 		}
 		defer menu.mu.Unlock()
-		// The menu stays stored while the drive runs: a tap during it finds the lock held and is answered with c.Respond() only. The delete is deferred after the Unlock defer, so it runs first, still under the lock: a tap after the handler finds nothing.
+		// The menu stays stored while the drive runs: a tap during it finds the lock held and is answered with c.answer("", false) only. The delete is deferred after the Unlock defer, so it runs first, still under the lock: a tap after the handler finds nothing.
 		if menu.Draft != "" {
-			return c.Respond()
+			return c.answer("", false)
 		}
 		defer func() {
 			if menu.Draft == "" {
 				bs.RewindMenus.Delete(rewindKeyOf(c))
 			}
 		}()
-		c.Respond(&tele.CallbackResponse{Text: "⏳ Rewinding"})
+		c.answer("⏳ Rewinding", false)
 		var actions []string
 		if menu.Picked >= 0 {
 			actions = helpers.RewindActions(menu.Backend, menu.Entries[menu.Picked])
 		}
-		i, err := strconv.Atoi(c.Data())
+		i, err := strconv.Atoi(c.data)
 		if err != nil || i < 0 || i >= len(actions) {
 			expired(c)
 			return nil
@@ -424,7 +426,7 @@ func registerRewindCallbacks(bs *types.BotState) {
 		tmuxStr := injector.FormatTarget(menu.Target)
 		// A summarize is a model call that can run for minutes: say so in the tapped message (no buttons) before the drive starts. The result below edits the same message.
 		if strings.HasPrefix(action, "Summarize") {
-			helpers.RetryEdit(bot, c.Message(), fmt.Sprintf("⏳ Summarizing: %s. This can take up to 10 minutes.", action))
+			helpers.RetryEdit(bot, c.msg, fmt.Sprintf("⏳ Summarizing: %s. This can take up to 10 minutes.", action))
 		}
 		res, err := helpers.RewindDrive(menu.Target, menu.Backend, menu.Picked, menu.Entries[menu.Picked], action, rewindMenuCheck(bs, menu))
 		if errors.Is(err, helpers.ErrRewindNotConfirmed) {
@@ -437,17 +439,16 @@ func registerRewindCallbacks(bs *types.BotState) {
 		text, rest := rewindDoneText(action, res)
 		if menu.Backend == "agy" && res.Restored != "" {
 			menu.Draft = res.Restored
-			kb := &tele.ReplyMarkup{}
-			kb.Inline(kb.Row(kb.Data("Send restored prompt", "rw_draft", "send"), kb.Data("Discard draft", "rw_draft", "discard")))
-			helpers.RetryEdit(bot, c.Message(), text+"\nReply here to edit and send.", kb, tele.ModeHTML)
+			kb := helpers.Keyboard(helpers.Row(helpers.Button("Send restored prompt", "rw_draft", "send"), helpers.Button("Discard draft", "rw_draft", "discard")))
+			helpers.RetryEdit(bot, c.msg, text+"\nReply here to edit and send.", helpers.SendOpts{HTML: true, Markup: kb})
 		} else {
-			helpers.RetryEdit(bot, c.Message(), text, tele.ModeHTML)
+			helpers.RetryEdit(bot, c.msg, text, helpers.SendOpts{HTML: true})
 		}
 		for _, part := range rest {
-			helpers.RetrySend(bot, c.Chat(), "<pre>"+markdown.EscapeHTML(part)+"</pre>", inTopic(topicOf(c.Message()), tele.ModeHTML)...)
+			helpers.RetrySend(bot, c.chatID, "<pre>"+markdown.EscapeHTML(part)+"</pre>", helpers.SendOpts{TopicID: c.topicID, HTML: true})
 		}
 		if res.Pane != "" && menu.Backend != "agy" {
-			SendCaptureReply(bot, c.Chat(), topicOf(c.Message()), bs.Pages, res.Pane, true)
+			SendCaptureReply(bot, c.chatID, c.topicID, bs.Pages, res.Pane, true)
 		}
 		return nil
 	})
@@ -480,21 +481,23 @@ func rewindMenuCheck(bs *types.BotState, menu *rewindMenu) func() string {
 	}
 }
 
-func finishAGYDraft(bs *types.BotState, notice *tele.Message, key rewindKey, discard bool) {
+func finishAGYDraft(bs *types.BotState, notice *tg.Message, key rewindKey, discard bool) {
 	bs.RewindMenus.Delete(key)
 	text := "✅ Restored prompt sent."
 	if discard {
 		text = "✅ Restored draft discarded."
 	}
-	helpers.RetryEdit(bs.Bot, notice, text, &tele.ReplyMarkup{InlineKeyboard: [][]tele.InlineButton{}})
+	if helpers.ClearKeyboard(bs.Bot, notice, text) != nil {
+		logger.Warn("Draft keyboard removal unconfirmed")
+	}
 }
 
-func handleAGYDraftReply(bs *types.BotState, c tele.Context) (bool, error) {
-	msg := c.Message()
-	if msg.ReplyTo == nil {
+func handleAGYDraftReply(bs *types.BotState, c *incoming) (bool, error) {
+	msg := c.msg
+	if c.reply == nil {
 		return false, nil
 	}
-	key := rewindKey{msg.Chat.ID, msg.ReplyTo.ID}
+	key := rewindKey{telegram.ChatID(msg.PeerID), c.reply.ID}
 	val, ok := bs.RewindMenus.Load(key)
 	if !ok {
 		return false, nil
@@ -502,16 +505,16 @@ func handleAGYDraftReply(bs *types.BotState, c tele.Context) (bool, error) {
 	menu := val.(*rewindMenu)
 	menu.mu.Lock()
 	defer menu.mu.Unlock()
-	if menu.Draft == "" || menu.Topic != msg.ThreadID {
+	if menu.Draft == "" || menu.Topic != topicOf(msg) {
 		return false, nil
 	}
-	text := strings.TrimSpace(c.Text())
+	text := strings.TrimSpace(c.msg.Message)
 	if text == "" {
-		return true, c.Reply("The edited prompt is empty.")
+		return true, c.replyText("The edited prompt is empty.")
 	}
 	if err := helpers.AGYApplyRestoredDraft(menu.Target, menu.Session, menu.Process, menu.Draft, text, false); err != nil {
-		return true, c.Reply("❌ " + err.Error())
+		return true, c.replyText("❌ " + err.Error())
 	}
-	finishAGYDraft(bs, msg.ReplyTo, key, false)
+	finishAGYDraft(bs, c.reply, key, false)
 	return true, nil
 }

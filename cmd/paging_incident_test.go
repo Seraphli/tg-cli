@@ -18,8 +18,9 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/notify"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 func incidentPane(t *testing.T, argumentSize int) string {
@@ -77,8 +78,8 @@ func pagingPayload(t *testing.T, call tgfake.Call, rich bool, limit int) string 
 	if rich {
 		rm, _ := call.Params["rich_message"].(map[string]interface{})
 		text, _ = rm["html"].(string)
-	} else if mode := call.Params["parse_mode"]; mode != nil && mode != "" {
-		t.Fatalf("raw request has parse_mode %v", mode)
+	} else if mode := call.Params["rich_message"]; mode != nil {
+		t.Fatalf("raw request has rich content %v", mode)
 	}
 	if n := utf8.RuneCountInString(text); n == 0 || n > limit {
 		t.Fatalf("%s payload has %d runes, want 1..%d", call.Method, n, limit)
@@ -86,44 +87,46 @@ func pagingPayload(t *testing.T, call tgfake.Call, rich bool, limit int) string 
 	return text
 }
 
-func pagingClick(t *testing.T, bs *BotState, call tgfake.Call, rich bool, messageID, page int) {
+func pagingClick(t *testing.T, bs *BotState, call tgfake.Call, messageID, page int) {
 	t.Helper()
-	value := call.Params["reply_markup"]
-	var wire []byte
-	if rich {
-		object, ok := value.(map[string]interface{})
-		if !ok {
-			t.Fatalf("rich reply_markup has type %T, want a JSON object", value)
+	var markup tg.ReplyMarkupClass
+	var peer tg.InputPeerClass
+	switch req := call.Request.(type) {
+	case *tg.MessagesSendMessageRequest:
+		peer, markup = req.Peer, req.ReplyMarkup
+	case *tg.MessagesEditMessageRequest:
+		if req.ID != messageID {
+			t.Fatalf("page edit targeted %d, want %d", req.ID, messageID)
 		}
-		var err error
-		wire, err = json.Marshal(object)
-		if err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		encoded, ok := value.(string)
-		if !ok {
-			t.Fatalf("plain reply_markup has type %T, want a JSON string", value)
-		}
-		wire = []byte(encoded)
+		peer, markup = req.Peer, req.ReplyMarkup
+	default:
+		t.Fatalf("unexpected page request %T", req)
 	}
-	var markup tele.ReplyMarkup
-	if err := json.Unmarshal(wire, &markup); err != nil {
-		t.Fatalf("decode reply_markup: %v", err)
+	keyboard, ok := markup.(*tg.ReplyInlineMarkup)
+	if !ok || keyboard == nil {
+		t.Fatalf("page markup is %T, want inline buttons", markup)
+	}
+	chat := telegram.InputChat(peer)
+	if chat != 1 {
+		t.Fatalf("page sent to chat %d, want 1", chat)
 	}
 	want := fmt.Sprintf("\fp|%d", page)
-	for _, row := range markup.InlineKeyboard {
-		for _, button := range row {
-			if button.Data == want {
-				bs.Bot.ProcessUpdate(tele.Update{Callback: &tele.Callback{
-					ID: "paging-click", Sender: &tele.User{ID: 1}, Data: want,
-					Message: &tele.Message{ID: messageID, Chat: &tele.Chat{ID: 1}},
-				}})
-				return
+	for _, row := range keyboard.Rows {
+		for _, button := range row.Buttons {
+			cb, ok := button.Type.(*tg.InlineButtonTypeCallback)
+			if !ok || string(cb.Data) != want {
+				continue
 			}
+			m := tgfake.Text(chat, messageID, 0, "")
+			m.ReplyMarkup = keyboard
+			q := &tg.UpdateBotCallbackQuery{Peer: m.PeerID, MsgID: m.ID, UserID: 1, QueryID: int64(page), Data: cb.Data}
+			if err := handlers.RegisterCallbackHandlers(bs).DispatchCallback(bs.Bot.Context, bs.Bot, q, m); err != nil {
+				t.Fatal(err)
+			}
+			return
 		}
 	}
-	t.Fatalf("missing next-page button %q: %v", want, markup)
+	t.Fatalf("missing next-page button %q: %v", want, keyboard)
 }
 
 // The hook rig allocates IDs for each send and edit, starting just above this base.
@@ -131,7 +134,7 @@ func pagingClick(t *testing.T, bs *BotState, call tgfake.Call, rich bool, messag
 const pagingRecorderIDBase = 9000
 
 // Acknowledgements, body conservation, bounded headers, callback IDs, and send order
-// are checked against the same fake Bot API for each isolated tmux incident.
+// are checked against the same fake Telegram RPC for each isolated tmux incident.
 func TestPagingIncident(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -156,7 +159,7 @@ func TestPagingIncident(t *testing.T) {
 			}
 			notifyEvent := func(pane, project, body string) int {
 				t.Helper()
-				return sendEventNotification(bs, &tele.Chat{ID: 1}, "1", rigSession, "PreToolUse", project, "", pane, body, "", "Agent", 0)
+				return sendEventNotification(bs, int64(1), rigSession, "PreToolUse", project, "", pane, body, "", "Agent", 0)
 			}
 			command := helpers.GetPaneCLICommand(target)
 			if n := utf8.RuneCountInString(command); n != tc.size+48 {
@@ -208,7 +211,7 @@ func TestPagingIncident(t *testing.T) {
 				}
 				if i+1 < len(entry.Chunks) {
 					start := len(tg.Calls())
-					pagingClick(t, bs, current, !tc.raw, id, i+2)
+					pagingClick(t, bs, current, id, i+2)
 					callback := tg.Calls()[start:]
 					if len(callback) != 2 || callback[0].Method != "editMessageText" || fmt.Sprint(callback[0].Params["message_id"]) != fmt.Sprint(id) || callback[1].Method != "answerCallbackQuery" {
 						t.Fatalf("page %d callback did not edit and acknowledge message %d", i+2, id)
@@ -248,7 +251,7 @@ func TestPagingIncident(t *testing.T) {
 					t.Fatalf("raw fallback did not send a first page: %v", tg.Methods())
 				}
 				start++
-				pagingClick(t, bs, call[0], false, id, 2)
+				pagingClick(t, bs, call[0], id, 2)
 				callback := tg.Calls()[start:]
 				if len(callback) != 2 || callback[0].Method != "editMessageText" || fmt.Sprint(callback[0].Params["message_id"]) != fmt.Sprint(id) || callback[1].Method != "answerCallbackQuery" {
 					t.Fatalf("raw fallback did not edit and acknowledge message %d", id)
@@ -337,7 +340,7 @@ func TestPagingIncidentStreamAndTool(t *testing.T) {
 		t.Fatal("paged tool result changed")
 	}
 	pagingPayload(t, calls[1], true, 650)
-	pagingClick(t, rig.bs, calls[1], true, toolMessageID, 2)
+	pagingClick(t, rig.bs, calls[1], toolMessageID, 2)
 	callback := rig.tg.Calls()[len(calls):]
 	if len(callback) != 2 || callback[0].Method != "editMessageText" || callback[1].Method != "answerCallbackQuery" ||
 		fmt.Sprint(callback[0].Params["message_id"]) != fmt.Sprint(toolMessageID) || !strings.Contains(pagingPayload(t, callback[0], true, 650), "Read (2/") {

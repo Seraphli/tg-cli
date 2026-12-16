@@ -1,10 +1,10 @@
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -12,29 +12,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/tg"
 )
 
 // D4(a) end-to-end: when Stop installs the authoritative last_assistant_message onto a PARTIAL stream
 // entry, the Stop flush must send the COMPLETE text (via the real render+send path), never the partial
-// fragment — this is the Stop/MD truncation fix through a fake Bot API transport.
+// fragment — this is the Stop/MD truncation fix through a fake Telegram RPC transport.
 func TestStopFlush_RendersAuthoritativeFullText(t *testing.T) {
 	var bodies []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		bodies = append(bodies, string(b))
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true,"result":{"message_id":555,"chat":{"id":1}}}`)
-	}))
-	defer srv.Close()
-
-	bot, err := tele.NewBot(tele.Settings{Token: "test", URL: srv.URL, Offline: true, Client: srv.Client()})
-	if err != nil {
-		t.Fatalf("NewBot: %v", err)
-	}
+	bot, _ := newFakeStopBot(t, &bodies)
 	// The dual-FIFO stop flush enqueues its render op onto the Message FIFO and touches MsgIDMap on the
 	// op path, so both must be initialized or flushSession nil-panics (S3/S14 setup fix).
 	bs := &types.BotState{Bot: bot, Streams: stores.NewStreamStore(), MessageQueue: stores.NewSessionEventStore(), MsgIDMap: stores.NewMsgIDMap(), CompactTools: stores.NewCompactToolStore()}
@@ -58,22 +50,12 @@ func TestStopFlush_RendersAuthoritativeFullText(t *testing.T) {
 	}
 }
 
-// newFakeStopBot returns a fake Bot API transport that records every send/edit request body, plus a live
-// telebot handle wired to it. Used to count the terminal-outcome messages the Stop path produces.
-func newFakeStopBot(t *testing.T, bodies *[]string) (*tele.Bot, func()) {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		*bodies = append(*bodies, string(b))
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"ok":true,"result":{"message_id":556,"chat":{"id":1}}}`)
-	}))
-	bot, err := tele.NewBot(tele.Settings{Token: "test", URL: srv.URL, Offline: true, Client: srv.Client()})
-	if err != nil {
-		srv.Close()
-		t.Fatalf("NewBot: %v", err)
+func newFakeStopBot(t *testing.T, bodies *[]string) (*telegram.Client, func()) {
+	srv := tgfake.New(t)
+	for _, m := range []string{"sendRichMessage", "sendMessage", "editMessageText"} {
+		srv.On(m, func(p map[string]any) tgfake.Reply { *bodies = append(*bodies, fmt.Sprint(p)); return tgfake.Sent(556) })
 	}
-	return bot, srv.Close
+	return srv.Bot(t), func() {}
 }
 
 // runStopTerminal drives the S10 Stop terminal state machine (register.go PreToolUse/Stop) at the store/op
@@ -83,7 +65,7 @@ func newFakeStopBot(t *testing.T, bodies *[]string) (*tele.Bot, func()) {
 func runStopTerminal(bs *BotState, sessionID, body string) {
 	if bs.Streams.FinalizeLastWithText(sessionID, body) == stores.FinalizeNoEntry && body != "" {
 		bs.MessageQueue.Dispatch(sessionID, "msg:stop-direct", func() error {
-			sendEventNotification(bs, &tele.Chat{ID: 1}, "1", sessionID, "Stop", "", "", "", body, "", "", 0)
+			sendEventNotification(bs, int64(1), sessionID, "Stop", "", "", "", body, "", "", 0)
 			return nil
 		})
 		bs.Streams.MarkStopped(sessionID)
@@ -97,20 +79,11 @@ func runStopTerminal(bs *BotState, sessionID, body string) {
 // msg:stop-direct message and ends MarkStopped; (2) a no-text Stop sends nothing and still MarkStopped; (3) an
 // INCOMPLETE last entry is force-finalized + rendered ONCE and ends MarkStopped.
 func TestStopTerminal_NoGrace(t *testing.T) {
-	newBS := func(bot *tele.Bot) *BotState {
+	newBS := func(bot *telegram.Client) *BotState {
 		return &types.BotState{Bot: bot, Streams: stores.NewStreamStore(),
 			MessageQueue: stores.NewSessionEventStore(), MsgIDMap: stores.NewMsgIDMap(), CompactTools: stores.NewCompactToolStore(),
 			SessionState: stores.NewSessionStateStore(t.TempDir())}
 	}
-	// isStopped reads the session's terminal Stopped flag under DataMu (no public accessor exists; the field
-	// is exported so the cmd package can read it — this asserts the S10 "every branch ends MarkStopped" guarantee).
-	isStopped := func(bs *BotState, sid string) bool {
-		ss := bs.Streams.Session(sid)
-		ss.DataMu.Lock()
-		defer ss.DataMu.Unlock()
-		return ss.Stopped
-	}
-
 	t.Run("NoEntry+body: exactly one direct send + MarkStopped", func(t *testing.T) {
 		var bodies []string
 		bot, closeFn := newFakeStopBot(t, &bodies)
@@ -174,17 +147,18 @@ func TestStopTerminal_NoGrace(t *testing.T) {
 
 const streamTestChatID = 84
 
-func newStreamDeliveryBot(t *testing.T, richMax int) (*BotState, *tgfake.Server, func(map[string]interface{}) tgfake.Reply) {
+func newStreamDeliveryBot(t *testing.T, sid string, richMax int) (*BotState, *tgfake.Server, func(map[string]interface{}) tgfake.Reply) {
 	t.Helper()
 	bs := newSendBelowBS(t)
 	pagingConfig(t, fmt.Sprintf(`{"richMaxRunes":%d}`, richMax))
 	server := tgfake.New(t)
 	bs.Bot = server.Bot(t)
+	t.Cleanup(func() { drainStream(t, bs, sid) })
 	bs.Pages = stores.NewPageCacheStore()
 	var nextID atomic.Int32
 	nextID.Store(100)
 	reply := func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Result: &tele.Message{ID: int(nextID.Add(1)), Chat: &tele.Chat{ID: streamTestChatID}}}
+		return tgfake.Sent(int(nextID.Add(1)))
 	}
 	server.On("sendRichMessage", reply)
 	server.On("sendMessage", reply)
@@ -229,9 +203,9 @@ func checkStreamSource(t *testing.T, pages []stores.StreamPage, source string) s
 func TestStreamFinalPageBudget(t *testing.T) {
 	for _, cap := range []int{300, 600} {
 		t.Run(fmt.Sprint(cap), func(t *testing.T) {
-			bs, tg, _ := newStreamDeliveryBot(t, cap)
 			const sid, mid = "stream-budget", "m1"
-			meta := stores.StreamMeta{MessageID: mid, ChatID: 1, TopicID: 42, AgentName: "agent<&>"}
+			bs, tg, _ := newStreamDeliveryBot(t, sid, cap)
+			meta := stores.StreamMeta{MessageID: mid, ChatID: streamTestChatID, TopicID: 42, AgentName: "agent<&>"}
 			initial := "BEGIN<&>\n\n"
 			bs.Streams.AppendDelta(sid, meta, 0, initial, false)
 			streamFlush(bs, sid, false)
@@ -266,9 +240,9 @@ func TestStreamFinalPageBudget(t *testing.T) {
 		})
 	}
 	t.Run("header cannot fit", func(t *testing.T) {
-		bs, tg, _ := newStreamDeliveryBot(t, 1)
 		const sid, mid = "stream-header-budget", "m1"
-		bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: 1}, 0, "RECOVERED", true)
+		bs, tg, _ := newStreamDeliveryBot(t, sid, 1)
+		bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: streamTestChatID}, 0, "RECOVERED", true)
 		if flushSession(bs, sid, false, false, flushSync) || len(tg.Calls()) != 0 {
 			t.Fatal("stream bypassed the configured rich limit")
 		}
@@ -283,13 +257,13 @@ func TestStreamFinalPageBudget(t *testing.T) {
 }
 
 func TestStreamFirstSendFailureRetriesEqualLength(t *testing.T) {
-	bs, tg, accept := newStreamDeliveryBot(t, 600)
 	const sid, mid = "stream-retry", "m1"
-	fail := func(map[string]interface{}) tgfake.Reply { return tgfake.Reply{Err: "Bad Request: chat not found"} }
+	bs, tg, accept := newStreamDeliveryBot(t, sid, 600)
+	fail := func(map[string]interface{}) tgfake.Reply { return tgfake.Reply{Err: "MESSAGE_ID_INVALID"} }
 	tg.On("sendRichMessage", fail)
 	tg.On("sendMessage", fail)
 	source := "FIRST-SEND-TAIL\n\n"
-	bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: 1}, 0, source, false)
+	bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: streamTestChatID}, 0, source, false)
 	if !flushSession(bs, sid, false, false, flushTry) {
 		t.Fatal("first flush did not enqueue")
 	}
@@ -335,9 +309,12 @@ func TestStreamFailedPageMustPrecedeLaterDisplay(t *testing.T) {
 			}
 			respond := func(params map[string]any) tgfake.Reply {
 				if strings.Contains(bodyOf(params), "A-TAIL") && !allowTail.Load() {
-					return tgfake.Reply{Err: "Bad Request: chat not found"}
+					if params["rich_message"] != nil {
+						return tgfake.Reply{Err: notificationRichRejected}
+					}
+					return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 				}
-				return tgfake.Reply{Result: &tele.Message{ID: int(nextID.Add(1)), Chat: &tele.Chat{ID: 1}}}
+				return tgfake.Sent(int(nextID.Add(1)))
 			}
 			rig.tg.On("sendRichMessage", respond)
 			rig.tg.On("sendMessage", respond)
@@ -425,11 +402,11 @@ func TestStreamFailedPageMustPrecedeLaterDisplay(t *testing.T) {
 func TestStopFlushRetriesFailedEditsBeforeRemovingSurplus(t *testing.T) {
 	for _, failedPage := range []int{1, 2} {
 		t.Run(fmt.Sprintf("page=%d", failedPage+1), func(t *testing.T) {
-			bs, tg, _ := newStreamDeliveryBot(t, 600)
 			const sid, mid = "stream-stop-retry", "m1"
+			bs, tg, _ := newStreamDeliveryBot(t, sid, 600)
 			paragraph := func(word string) string { return strings.Repeat(word, 425) + "\n\n" }
 			partial := paragraph("甲") + paragraph("乙") + paragraph("丙") + paragraph("丁")
-			bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: 1}, 0, partial, false)
+			bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: streamTestChatID}, 0, partial, false)
 			streamFlush(bs, sid, false)
 			drainStream(t, bs, sid)
 			entry := bs.Streams.Session(sid).Msgs[mid]
@@ -445,9 +422,9 @@ func TestStopFlushRetriesFailedEditsBeforeRemovingSurplus(t *testing.T) {
 			failedID := fmt.Sprint(initial[failedPage].MessageID)
 			tg.On("editMessageText", func(p map[string]interface{}) tgfake.Reply {
 				if fmt.Sprint(p["message_id"]) == failedID {
-					return tgfake.Reply{Err: "Bad Request: message to edit not found"}
+					return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 				}
-				return tgfake.Reply{Result: true}
+				return tgfake.Updated()
 			})
 			streamFlush(bs, sid, true)
 			if !entry.Sealed || entry.Relabeled || !entry.Dirty || entry.PendingRender == nil || !entry.PendingRender.Relabel ||
@@ -462,7 +439,7 @@ func TestStopFlushRetriesFailedEditsBeforeRemovingSurplus(t *testing.T) {
 				t.Fatal("failed complete delivery bypassed the ticker throttle")
 			}
 
-			tg.On("editMessageText", func(map[string]interface{}) tgfake.Reply { return tgfake.Reply{Result: true} })
+			tg.On("editMessageText", func(map[string]interface{}) tgfake.Reply { return tgfake.Updated() })
 			start := len(tg.Calls())
 			retryStreamTick(t, bs, sid)
 			calls := tg.Calls()[start:]
@@ -487,8 +464,8 @@ func TestStopFlushRetriesFailedEditsBeforeRemovingSurplus(t *testing.T) {
 }
 
 func TestStreamInterruptRetriesFailedLabel(t *testing.T) {
-	bs, tg, _ := newStreamDeliveryBot(t, 300)
 	const sid, mid, turnID = "stream-interrupt-retry", "m1", "turn-1"
+	bs, tg, _ := newStreamDeliveryBot(t, sid, 300)
 	body := strings.Repeat("丁", 500) + "TRUNCATED"
 	bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, TurnID: turnID, ChatID: 1}, 0, body, true)
 	streamFlush(bs, sid, false)
@@ -498,7 +475,7 @@ func TestStreamInterruptRetriesFailedLabel(t *testing.T) {
 		t.Fatal("could not request the interrupted label on the delivered stream")
 	}
 	tg.On("editMessageText", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: message to edit not found"}
+		return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 	})
 	before := slices.Clone(entry.SentPages)
 	streamFlush(bs, sid, false)
@@ -506,7 +483,7 @@ func TestStreamInterruptRetriesFailedLabel(t *testing.T) {
 	if entry.InterruptRendered || entry.PendingRender == nil || !entry.Sealed || !slices.Equal(entry.SentPages, before) {
 		t.Fatal("failed interruption changed the delivered stream")
 	}
-	tg.On("editMessageText", func(map[string]interface{}) tgfake.Reply { return tgfake.Reply{Result: true} })
+	tg.On("editMessageText", func(map[string]interface{}) tgfake.Reply { return tgfake.Updated() })
 	retryStreamTick(t, bs, sid)
 	tail := entry.SentPages[len(entry.SentPages)-1]
 	if !entry.InterruptRendered || entry.PendingRender != nil || !strings.Contains(tail.Template, "Interrupted — retrying…") ||
@@ -516,23 +493,25 @@ func TestStreamInterruptRetriesFailedLabel(t *testing.T) {
 }
 
 func TestStreamQueuedSuccessClearsEarlierFailure(t *testing.T) {
-	bs, tg, accept := newStreamDeliveryBot(t, 600)
 	const sid, mid = "stream-queued-retry", "m1"
+	bs, tg, accept := newStreamDeliveryBot(t, sid, 600)
 	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	tg.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
 		close(started)
 		<-release
 		return tgfake.Reply{Err: notificationRichRejected}
 	})
 	tg.On("sendMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: chat not found"}
+		return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 	})
 	bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: 1}, 0, "FINAL-RETRY", true)
 	streamFlush(bs, sid, false)
 	<-started
 	tg.On("sendRichMessage", accept)
 	streamFlush(bs, sid, false)
-	close(release)
+	unblock()
 	drainStream(t, bs, sid)
 	entry := bs.Streams.Session(sid).Msgs[mid]
 	if !entry.Sealed || entry.Dirty || entry.PendingRender != nil || len(entry.SentPages) != 1 {
@@ -541,4 +520,239 @@ func TestStreamQueuedSuccessClearsEarlierFailure(t *testing.T) {
 	if slices.Contains(bs.Streams.DueSessions(0), sid) {
 		t.Fatal("the sealed delivered entry is still due")
 	}
+}
+
+// The server records acceptance before losing the response. No mapping
+// reaches the client until the test explicitly releases it.
+type delayedReceiptRPC struct {
+	mu             sync.Mutex
+	lose           map[int]bool
+	sent           []int64
+	bodies         []string
+	edits, deletes []int
+}
+
+func (r *delayedReceiptRPC) Invoke(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var id int
+	switch q := in.(type) {
+	case *tg.MessagesSendMessageRequest:
+		r.sent = append(r.sent, q.RandomID)
+		body := q.Message
+		if rich, ok := q.RichMessage.(*tg.InputRichMessageHTML); ok {
+			body = rich.HTML
+		}
+		r.bodies = append(r.bodies, body)
+		id = len(r.sent)
+		if r.lose[id] {
+			return io.ErrUnexpectedEOF
+		}
+	case *tg.MessagesEditMessageRequest:
+		id = q.ID
+		if id <= 0 {
+			return telegram.ErrRejected
+		}
+		r.edits = append(r.edits, id)
+	case *tg.MessagesDeleteMessagesRequest:
+		if !q.Revoke || len(q.ID) != 1 || q.ID[0] <= 0 {
+			return telegram.ErrRejected
+		}
+		r.deletes = append(r.deletes, q.ID[0])
+		return nil
+	default:
+		return telegram.ErrRejected
+	}
+	out.(*tg.UpdatesBox).Updates = &tg.UpdateShortSentMessage{ID: id}
+	return nil
+}
+
+func (r *delayedReceiptRPC) attach(t *testing.T, bs *BotState) {
+	t.Helper()
+	b := telegram.NewClient(t.Context(), t.TempDir(), 31, tg.NewUpdateDispatcher())
+	b.Client = tg.NewClient(r)
+	if err := b.OpenPending(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.ClosePending)
+	bs.Bot = b
+}
+
+func (r *delayedReceiptRPC) confirm(t *testing.T, bs *BotState, msg int) {
+	t.Helper()
+	r.mu.Lock()
+	id := r.sent[msg-1]
+	r.mu.Unlock()
+	if err := bs.Bot.Confirm(t.Context(), id, msg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runReceiptRecovery(t *testing.T, bs *BotState) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		bs.Bot.RunRecovery(ctx, func(ctx context.Context, p telegram.PendingSend) error {
+			if err := helpers.CompletePrepared(bs.Bot, p); err != nil {
+				return err
+			}
+			return completeStatusOrStream(ctx, bs, p)
+		})
+	}()
+	return func() { cancel(); <-done }
+}
+
+func awaitReceiptCount(t *testing.T, bs *BotState, n int) {
+	t.Helper()
+	waitUntil(t, 3*time.Second, func() bool {
+		rows, err := bs.Bot.PendingSends(t.Context())
+		return err == nil && len(rows) == n
+	})
+}
+
+func TestStreamLateReceipts(t *testing.T) {
+	const sid = "late-stream"
+	meta := stores.StreamMeta{MessageID: "out", PromptID: "prompt", TurnID: "turn", ChatID: -1002, TopicID: 7}
+	for _, order := range []string{"preview-first", "stop-first", "restart", "committed-before-stop"} {
+		t.Run(order, func(t *testing.T) {
+			bs := newSendBelowBS(t)
+			pagingConfig(t, `{"richMaxRunes":512}`)
+			bs.SessionState = stores.NewSessionStateStore(t.TempDir())
+			r := &delayedReceiptRPC{lose: map[int]bool{1: true, 2: true}}
+			r.attach(t, bs)
+			t.Cleanup(func() { drainStream(t, bs, sid) })
+			bs.Streams.AppendDelta(sid, meta, 0, "first", false)
+			flushSession(bs, sid, false, false, flushSync)
+			e := bs.Streams.Session(sid).Msgs[meta.MessageID]
+			if len(e.SentPages) != 1 || e.SentPages[0].RandomID != r.sent[0] || e.PendingRender != nil || e.Relabeled {
+				t.Fatal("missing preview receipt blocked the stream")
+			}
+			bs.Streams.AppendDelta(sid, meta, 1, " second", false)
+			flushSession(bs, sid, false, false, flushSync)
+			if len(r.sent) != 1 || len(r.edits) != 0 {
+				t.Fatal("duplicate preview or zero-ID edit")
+			}
+			if order == "preview-first" || order == "committed-before-stop" {
+				r.confirm(t, bs, 1)
+				if order == "preview-first" {
+					stop := runReceiptRecovery(t, bs)
+					defer stop()
+					awaitReceiptCount(t, bs, 0)
+					stop()
+					if !slices.Equal(r.edits, []int{1}) || !strings.Contains(e.SentPages[0].Template, "second") {
+						t.Fatal("late preview did not catch up")
+					}
+				}
+				bs.Streams.FinalizeLastWithText(sid, "official")
+				streamFlush(bs, sid, true)
+				if len(r.sent) != 1 || !e.Relabeled || !strings.Contains(e.SentPages[0].Template, "official") || r.edits[len(r.edits)-1] != 1 {
+					t.Fatal("Stop failed to reuse confirmed preview")
+				}
+				return
+			}
+			body := strings.Repeat("official reply. ", 95)
+			bs.Streams.FinalizeLastWithText(sid, body)
+			streamFlush(bs, sid, true)
+			if len(r.sent) < 3 || e.Relabeled || e.PendingRender != nil || e.SentPages[0].RandomID != r.sent[1] || !isStopped(bs, sid) {
+				t.Fatal("unconfirmed terminal blocked later pages or marked delivered")
+			}
+			count := len(r.sent)
+			for i, b := range r.bodies {
+				if strings.Contains(b, "Task Completed") != (i == count-1) {
+					t.Fatal("completion heading on wrong page")
+				}
+			}
+			streamFlush(bs, sid, true)
+			if len(r.sent) != count {
+				t.Fatal("repeated Stop resent a terminal page")
+			}
+			if order == "restart" {
+				bs.Bot.ClosePending()
+				bs.Streams = stores.NewStreamStore()
+				if err := bs.Bot.OpenPending(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				o := telegram.Owner{Kind: "stop", SessionID: sid, TurnID: meta.TurnID, PromptID: meta.PromptID}
+				_, err := deliverEventNotification(bs, meta.ChatID, sid, "Stop", "", "", "", body, "", "", meta.TopicID, o)
+				var pending *telegram.PendingError
+				if !errors.As(err, &pending) || len(r.sent) != count {
+					t.Fatal("direct replay sent the pending terminal again")
+				}
+			}
+			done := make(chan int, 1)
+			bs.MessageQueue.DispatchAsync(sid, "test:later", func() error {
+				id, err := helpers.RetrySend(bs.Bot, meta.ChatID, "next", helpers.SendOpts{TopicID: meta.TopicID})
+				done <- id
+				return err
+			})
+			select {
+			case id := <-done:
+				if id != count+1 {
+					t.Fatal("next message did not reach the server")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("next message waited for the terminal mapping")
+			}
+			r.confirm(t, bs, 1)
+			stop := runReceiptRecovery(t, bs)
+			defer stop()
+			waitUntil(t, time.Second, func() bool {
+				row, err := bs.Bot.Pending(t.Context(), r.sent[0])
+				return err == nil && row.NextAttempt != nil && *row.NextAttempt > time.Now().UnixMilli()
+			})
+			r.mu.Lock()
+			early := len(r.deletes)
+			r.mu.Unlock()
+			if early != 0 {
+				t.Fatal("preview deleted before terminal confirmation")
+			}
+			r.confirm(t, bs, 2)
+			awaitReceiptCount(t, bs, 0)
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if len(r.sent) != count+1 || !slices.Equal(r.deletes, []int{1}) {
+				t.Fatalf("unexpected sends=%d cleanup=%v", len(r.sent), r.deletes)
+			}
+			if order == "stop-first" && (!e.Relabeled || e.SentPages[0].MessageID != 2) {
+				t.Fatal("terminal coordinates not recovered")
+			}
+		})
+	}
+}
+
+func TestDirectStopPendingBelongsToTurn(t *testing.T) {
+	bs := newSendBelowBS(t)
+	bs.SessionState = stores.NewSessionStateStore(t.TempDir())
+	bs.Pages = stores.NewPageCacheStore()
+	r := &delayedReceiptRPC{lose: map[int]bool{1: true}}
+	r.attach(t, bs)
+	o := telegram.Owner{Kind: "stop", SessionID: "turn-session"}
+	send := func() (int, error) {
+		return deliverEventNotification(bs, -1002, o.SessionID, "Stop", "", "", "", "same body", "", "", 7, o)
+	}
+	_, err := send()
+	var first *telegram.PendingError
+	if !errors.As(err, &first) {
+		t.Fatal("lost direct receipt reported as delivered")
+	}
+	_, err = send()
+	var second *telegram.PendingError
+	if !errors.As(err, &second) || second.RandomID != first.RandomID || len(r.sent) != 1 {
+		t.Fatal("repeated direct Stop sent twice")
+	}
+	bs.Streams.Rotate(o.SessionID, "next")
+	if id, err := send(); err != nil || id != 2 {
+		t.Fatal("identical text in a new turn was suppressed")
+	}
+}
+
+// isStopped reads the session's terminal Stopped flag under DataMu (no public accessor exists; the field
+// is exported so the cmd package can read it — this asserts the S10 "every branch ends MarkStopped" guarantee).
+func isStopped(bs *BotState, sid string) bool {
+	ss := bs.Streams.Session(sid)
+	ss.DataMu.Lock()
+	defer ss.DataMu.Unlock()
+	return ss.Stopped
 }

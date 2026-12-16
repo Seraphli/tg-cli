@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -19,7 +21,12 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/archive"
 	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/fileid"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 )
 
 // TestBuildMailboxChunks_SingleShort verifies short text produces exactly one chunk
@@ -361,7 +368,7 @@ func mailboxTestHTML(call tgfake.Call) string {
 
 func TestMailboxReadReceipt(t *testing.T) {
 	const routeChat = -1001234567890
-	const returnedChat = -1001234567891
+	const returnedChat = routeChat
 	const subject = "**TC10** receipt"
 	const tail = "MAIL-TAIL<&>"
 	const name = "mailbox-recipient"
@@ -384,26 +391,26 @@ func TestMailboxReadReceipt(t *testing.T) {
 			}
 			var nextID atomic.Int32
 			reply := func() tgfake.Reply {
-				return tgfake.Reply{Result: map[string]any{"message_id": nextID.Add(1), "chat": map[string]any{"id": returnedChat}}}
+				return tgfake.Sent(int(nextID.Add(1)))
 			}
 			rejectRich := func(html string) bool {
 				return (tc.legacy || tc.partial) && strings.HasSuffix(html, mailboxUnread)
 			}
 			tg.On("sendRichMessage", func(p map[string]any) tgfake.Reply {
 				if rejectRich(mailboxTestHTML(tgfake.Call{Params: p})) {
-					return tgfake.Reply{Err: "Bad Request: rich send rejected"}
+					return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 				}
 				return reply()
 			})
 			tg.On("sendMessage", func(map[string]any) tgfake.Reply {
 				if tc.partial {
-					return tgfake.Reply{Err: "Bad Request: legacy send rejected"}
+					return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 				}
 				return reply()
 			})
 			if tc.fail {
 				tg.On("editMessageText", func(map[string]any) tgfake.Reply {
-					return tgfake.Reply{Err: "Bad Request: edit rejected"}
+					return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 				})
 			}
 			body := strings.Repeat("邮", tc.length) + "\n" + tail
@@ -438,7 +445,7 @@ func TestMailboxReadReceipt(t *testing.T) {
 					if strings.Contains(payload, mailboxUnread) != last || strings.Contains(payload, mailboxReadLead) {
 						t.Fatalf("unexpected status on page %d/%d", i+1, len(accepted))
 					}
-					if call.Method == "sendMessage" && (call.Params["parse_mode"] != "HTML" || helpers.CheckLegacyPageHTML(payload) != nil) {
+					if call.Method == "sendMessage" && (call.Params["rich_message"] != nil || helpers.CheckLegacyPageHTML(payload) != nil) {
 						t.Fatalf("legacy page %d exceeds its budget or uses the wrong format", i+1)
 					}
 					if call.Method == "sendRichMessage" && (len(payload) > 32000 || utf8.RuneCountInString(payload) > 30000) {
@@ -450,7 +457,7 @@ func TestMailboxReadReceipt(t *testing.T) {
 					t.Fatal("delivery omitted or duplicated body text")
 				}
 				lastHTML := mailboxTestHTML(accepted[len(accepted)-1])
-				if lastHTML != page.HTMLPrefix+mailboxUnread {
+				if tc.legacy && !tgfake.MatchesHTML(accepted[len(accepted)-1].Params, page.HTMLPrefix+mailboxUnread) || !tc.legacy && lastHTML != page.HTMLPrefix+mailboxUnread {
 					t.Fatal("stored prefix differs from the accepted wire payload")
 				}
 				readHTML := page.HTMLPrefix + mailboxReadLead + mailboxReadStamp
@@ -481,14 +488,18 @@ func TestMailboxReadReceipt(t *testing.T) {
 			}
 			edit := after[0]
 			editHTML := mailboxTestHTML(edit)
-			prefix, same := strings.CutPrefix(editHTML, page.HTMLPrefix)
+			expectedPrefix := page.HTMLPrefix
+			if tc.legacy {
+				expectedPrefix = tgfake.Plain(expectedPrefix)
+			}
+			prefix, same := strings.CutPrefix(editHTML, expectedPrefix)
 			chat := edit.Params["chat_id"]
-			if chat != strconv.FormatInt(returnedChat, 10) && chat != float64(returnedChat) {
+			if chat != int64(returnedChat) {
 				t.Fatalf("read edit used chat %v, want %d", chat, returnedChat)
 			}
 			if fmt.Sprint(edit.Params["message_id"]) != strconv.Itoa(page.MessageID) ||
 				!same || !regexp.MustCompile(`^📭 Read — [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}$`).MatchString(prefix) ||
-				(edit.Params["parse_mode"] == "HTML") != tc.legacy {
+				(edit.Params["rich_message"] == nil) != tc.legacy {
 				t.Fatalf("wrong read edit coordinates, format, or prefix: chat=%v message=%v", edit.Params["chat_id"], edit.Params["message_id"])
 			}
 		})
@@ -530,9 +541,37 @@ func TestMailboxPageReservesReadBudget(t *testing.T) {
 	}
 }
 
+type mailRPC struct {
+	edits []*tg.MessagesEditMessageRequest
+}
+
+func (r *mailRPC) Invoke(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+	switch q := in.(type) {
+	case *tg.MessagesEditMessageRequest:
+		r.edits = append(r.edits, q)
+		out.(*tg.UpdatesBox).Updates = &tg.Updates{}
+	case *tg.UploadGetFileRequest:
+		if q.Location.(*tg.InputDocumentFileLocation).ID != 77 {
+			return tgerr.New(400, "FILE_REFERENCE_EXPIRED")
+		}
+		out.(*tg.UploadFileBox).File = &tg.UploadFile{Bytes: []byte("attachment bytes")}
+	default:
+		return telegram.ErrRejected
+	}
+	return nil
+}
+
 func TestMailboxReadReceiptOldJSON(t *testing.T) {
-	mux, tg, _ := mailboxTestMux(t)
-	if err := config.SaveRoutes(config.Routes{MailboxChatID: -1001234567890}); err != nil {
+	_, server, _ := mailboxTestMux(t)
+	b := server.Bot(t)
+	rpc := new(mailRPC)
+	b.Client = tg.NewClient(rpc)
+	mux := http.NewServeMux()
+	registerMailboxAPI(mux, &BotState{Bot: b})
+	// The basic group reaches mailRPC directly, so a stray edit of the
+	// old message cannot disappear behind an unsupported channel lookup.
+	const chatID = -91
+	if err := config.SaveRoutes(config.Routes{MailboxChatID: chatID}); err != nil {
 		t.Fatal(err)
 	}
 	var old mailboxMessage
@@ -541,8 +580,48 @@ func TestMailboxReadReceiptOldJSON(t *testing.T) {
 	}
 	mailbox.appendToUnread(old.To, old)
 	mailboxTestReceive(t, mux, old.To, old.ID, old.Subject, old.Text)
-	if len(tg.Calls()) != 0 {
-		t.Fatalf("old mail attempted a Telegram update: %v", tg.Methods())
+	if len(rpc.edits) != 0 {
+		t.Fatal("old text was edited without read coordinates")
+	}
+	// A late last page finds the message in read.jsonl, even before an earlier mapping.
+	p := telegram.PendingSend{ChatID: chatID, MsgID: 38, Owner: telegram.Owner{Kind: "mail", Recipient: old.To, MailID: "late", Page: 1, End: 2}, Payload: telegram.Payload{Rich: true, Text: "tail" + mailboxSepRich + mailboxUnread}}
+	if err := mailbox.appendToUnread(old.To, mailboxMessage{ID: "late", To: old.To}); err != nil {
+		t.Fatal(err)
+	}
+	<-mailbox.receive(old.To)
+	if err := mailbox.complete(b, p); err != nil {
+		t.Fatal(err)
+	}
+	p.MsgID, p.Owner.Page = 36, 0
+	if err := mailbox.complete(b, p); err != nil {
+		t.Fatal(err)
+	}
+	rows := mailbox.inbox(old.To, 2)
+	if len(rows) != 2 || !rows[0].Read || fmt.Sprint(rows[0].TGMsgIDs) != "[36 38]" || rows[1].ID != "old" || len(rpc.edits) != 1 || telegram.InputChat(rpc.edits[0].Peer) != chatID || rpc.edits[0].ID != 38 || !strings.HasPrefix(rpc.edits[0].RichMessage.(*tg.InputRichMessageHTML).HTML, "tail"+mailboxSepRich+mailboxReadLead) {
+		t.Fatal("late page patched the wrong mail or edited the wrong body")
+	}
+	for _, n := range []int64{77, 78} {
+		fid, err := fileid.EncodeFileID(fileid.FromDocument(&tg.Document{ID: n, DCID: 2, AccessHash: 88}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := mailboxMessage{ID: fmt.Sprint(n), To: old.To, FileID: fid, FileName: "report.txt", TGMsgIDs: []int{21, 22}}
+		if err = mailbox.appendToUnread(old.To, msg); err != nil {
+			t.Fatal(err)
+		}
+		if err = editTGReadReceipt(b, msg, chatID); err != nil {
+			t.Fatal(err)
+		}
+		if last := rpc.edits[len(rpc.edits)-1]; last.ID != 22 || !strings.Contains(last.Message, mailboxReadLead) {
+			t.Fatal("attachment caption missing")
+		}
+		before, _ := os.ReadFile(mailbox.unreadPath(old.To))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/mailbox/download?id="+msg.ID, nil))
+		after, _ := os.ReadFile(mailbox.unreadPath(old.To))
+		if string(before) != string(after) || n == 77 && (w.Code != 200 || w.Body.String() != "attachment bytes") || n == 78 && w.Code != 500 {
+			t.Fatal("attachment download changed storage or returned incorrect bytes/status")
+		}
 	}
 }
 
@@ -551,8 +630,8 @@ func TestMailboxAllRoutesPaginateLongSubject(t *testing.T) {
 	const channel, sender, receiver = -1001234567890, -1001234567891, -1001234567892
 	var nextID atomic.Int32
 	tg.On("sendRichMessage", func(p map[string]any) tgfake.Reply {
-		chat, _ := strconv.ParseInt(fmt.Sprint(p["chat_id"]), 10, 64)
-		return tgfake.Reply{Result: map[string]any{"message_id": nextID.Add(1), "chat": map[string]any{"id": chat}}}
+
+		return tgfake.Sent(int(nextID.Add(1)))
 	})
 	if err := config.SaveRoutes(config.Routes{MailboxChatID: channel, NameRouteMap: map[string]config.NameRoute{
 		"sender": {ChatID: sender, TopicID: 2}, "receiver": {ChatID: receiver, TopicID: 3},

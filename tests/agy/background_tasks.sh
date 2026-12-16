@@ -84,9 +84,9 @@ agy_expect_tg 'Switch failed.*wait for an empty Antigravity input box'
 agy_update '/rewind'
 agy_expect_tg 'agent is busy'
 agy_background_identity
-e2e_telegram sendMessage -D "$background/text.http" -H 'Content-Type: application/json' -d "$(jq -n --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
+e2e_telegram sendMessage -H 'Content-Type: application/json' -d "$(jq -n --argjson chat "$AGY_CHAT" --argjson topic "$AGY_TOPIC" \
   --arg text "$text_prompt" '{chat_id:$chat,message_thread_id:$topic,text:$text}')" > "$background/text.json"
-agy_upload "$background/document.txt" sendDocument document -D "$background/document.http" -F "caption=$caption" > "$background/document.json"
+agy_upload "$background/document.txt" sendDocument document -F "caption=$caption" > "$background/document.json"
 text_id="$(jq -er '.result.message_id' "$background/text.json")"
 document_id="$(jq -er '.result.message_id' "$background/document.json")"
 
@@ -154,7 +154,7 @@ def identity(record):
     return f"{record['step_index']}/{record['created_at']}"
 
 def successful(row):
-    return row["http"] == 200 and row["ok"] is True
+    return row["ok"] is True
 
 def scoped_message(row):
     result, request = row.get("result"), row["request"]
@@ -201,7 +201,7 @@ def wake_hooks(hooks, turn, answer, command):
 
 def reactions(receipts, message):
     return [(number, row["request"]["reaction"]) for number, row in receipts
-            if row["method"] == "setMessageReaction" and successful(row) and row["result"] is True
+            if row["method"] == "setMessageReaction" and successful(row) and row["result"]["type"] in ("Updates", "UpdatesCombined", "UpdateShort")
             and int(row["request"]["chat_id"]) == chat and str(row["request"]["message_id"]) == message]
 
 log = (work / "bot.log").read_text().split("\n")
@@ -234,7 +234,7 @@ def working_ids(receipts):
 
 def deleted_ids(receipts):
     return {int(row["request"]["message_id"]) for row in receipts if row["method"] == "deleteMessage"
-            and successful(row) and row["result"] is True and int(row["request"]["chat_id"]) == chat}
+            and successful(row) and row["result"]["type"] == "MessagesAffectedMessages" and int(row["request"]["chat_id"]) == chat}
 
 idle_telegram = rows("idle-telegram.jsonl")
 first_final, _ = final_receipt(idle_telegram, start)
@@ -288,9 +288,6 @@ user = "USER_INPUT"
 assert sum(row["type"] == user for row in before_wake) == sum(row["type"] == user for row in before) + 2
 turns = {}
 for kind, message, marker in (("text", text_id, markers[2]), ("document", document_id, markers[3])):
-    status = [line.split()[1] for line in (work / f"{kind}.http").read_text().splitlines()
-              if line.startswith("HTTP/")]
-    assert status and status[-1] == "200", f"{kind} upload did not return HTTP 200"
     upload = json.loads((work / f"{kind}.json").read_text())
     sent = upload["result"]
     assert upload["ok"] is True and sent["chat"]["id"] == chat and sent["message_thread_id"] == topic

@@ -14,7 +14,7 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 )
 
 // alignToParagraph truncates text to everything up to AND including the LAST "\n\n" paragraph boundary (F1).
@@ -46,147 +46,271 @@ func buildStreamPages(intent stores.StreamRenderIntent, offset, prefix int, form
 		})
 }
 
-// renderStreamChunks advances the actual continuation chain on the Message FIFO.
-// A rejected page leaves its previous coordinates intact and stops this delivery.
-func renderStreamChunks(bs *BotState, sessionID string, j flushJob, beforeAppend func(), appended func(int)) error {
-	e := j.e
-	chat := &tele.Chat{ID: e.ChatID}
-	if n := len(e.SentPages); n > 0 {
-		chat.ID = e.SentPages[n-1].ChatID
+func streamOwner(sid string, e *stores.StreamEntry) telegram.Owner {
+	return telegram.Owner{SessionID: sid, TurnID: e.TurnID, PromptID: e.PromptID, MessageID: e.MessageID}
+}
+
+func legacyStreamPage(intent stores.StreamRenderIntent, page helpers.SourcePage, i, total int) (string, error) {
+	body, err := helpers.RenderSourceRange(intent.Text, helpers.PageMarkdown, helpers.PageLegacy, page.Start, page.End)
+	if err != nil {
+		return "", err
 	}
-	pages, intent := j.pages, j.intent
-	format := helpers.PageRich
-	i := 0
-	for len(pages) > 0 {
-		page := pages[0]
-		editing := i < len(e.SentPages)
-		var previous stores.StreamPage
-		if editing {
-			previous = e.SentPages[i]
+	return streamPageText(intent, helpers.SourcePage{End: page.End, HTML: body}, i+1, total), nil
+}
+
+// Reserve the complete terminal suffix before sending its first page. A
+// missing receipt on one terminal page does not hold up its successors.
+func sendStreamSuffix(bs *BotState, sid string, e *stores.StreamEntry, intent stores.StreamRenderIntent, pages []helpers.SourcePage, i int, format helpers.PageFormat, preview, reserved int64, appended func(int)) error {
+	count := len(pages)
+	if !intent.Relabel {
+		count = 1
+	}
+	batch := make([]telegram.PendingSend, count)
+	for k, page := range pages[:count] {
+		o := streamOwner(sid, e)
+		o.Kind, o.Page, o.Start, o.End = "preview", i+k, page.Start, page.End
+		if intent.Relabel {
+			o.Kind = "final"
 		}
-		sameRange := editing && previous.Start == page.Start && previous.End == page.End
-		legacy, text := format == helpers.PageLegacy || previous.Legacy, page.HTML
-		if sameRange && !legacy && previous.Template == text {
-			i++
-			pages = pages[1:]
-			continue
-		}
-		var alternate string
-		if format == helpers.PageRich {
-			body, err := helpers.RenderSourceRange(intent.Text, helpers.PageMarkdown, helpers.PageLegacy, page.Start, page.End)
+		if format == helpers.PageLegacy {
+			batch[k] = helpers.TextPending(e.ChatID, page.HTML, false, helpers.SendOpts{HTML: true, TopicID: e.TopicID, Owner: o, ReservedID: reserved})
+			batch[k].Payload.CCMessageID = e.MessageID
+		} else {
+			legacy, err := legacyStreamPage(intent, page, i+k, i+len(pages))
 			if err != nil {
 				return err
 			}
-			alternate = streamPageText(intent, helpers.SourcePage{End: page.End, HTML: body}, i+1, i+len(pages))
-			if legacy {
-				text = alternate
+			batch[k], err = helpers.RichPending(e.ChatID, page.HTML, helpers.RichSendOpts{TopicID: e.TopicID, LegacyHTML: legacy, CCMessageID: e.MessageID, Owner: o, ReservedID: reserved})
+			if err != nil {
+				return err
 			}
 		}
-		if sameRange && previous.Legacy == legacy && previous.Template == text {
-			i++
-			pages = pages[1:]
-			continue
-		}
-
-		if !editing {
-			beforeAppend()
-		}
-		msg := &tele.Message{ID: previous.MessageID, Chat: &tele.Chat{ID: previous.ChatID}}
-		var (
-			sent     *tele.Message
-			delivery helpers.RichDelivery
-			err      error
-		)
-		switch {
-		case legacy:
-			err = helpers.CheckLegacyPageHTML(text)
-			if err == nil {
-				if editing {
-					_, err = helpers.RetryEdit(bs.Bot, msg, text, tele.ModeHTML)
-				} else {
-					sent, err = helpers.RetrySend(bs.Bot, chat, text, &tele.SendOptions{ThreadID: e.TopicID, ParseMode: tele.ModeHTML})
-				}
-				delivery = helpers.RichDelivery{HTML: text, Legacy: true}
-			}
-		case editing:
-			_, err = helpers.RetryEditRich(bs.Bot, msg, text, helpers.RichSendOpts{
-				LegacyHTML: alternate, CCMessageID: e.MessageID, Delivery: &delivery,
-			})
-		default:
-			sent, err = helpers.RetrySendRich(bs.Bot, chat, text, helpers.RichSendOpts{
-				TopicID: e.TopicID, LegacyHTML: alternate, CCMessageID: e.MessageID, Delivery: &delivery,
-			})
-		}
-		if errors.Is(err, helpers.ErrLegacyPageLimit) && format == helpers.PageRich {
-			format = helpers.PageLegacy
-			pages, err = buildStreamPages(intent, page.Start, i, format)
-			if err == nil {
-				continue
-			}
-			intent.Header.ClearOptionalMetadata()
-			pages, err = buildStreamPages(intent, page.Start, i, format)
-			if err == nil {
-				continue
-			}
-		}
-		if err != nil {
-			return fmt.Errorf("chunk %d: %w", i, err)
-		}
-		if !editing && (sent == nil || sent.ID == 0) {
-			return fmt.Errorf("chunk %d: send returned no message ID", i)
-		}
-		if delivery.Legacy && !legacy {
-			text = alternate
-		}
-		actual := stores.StreamPage{Start: page.Start, End: page.End, Legacy: delivery.Legacy, Template: text}
-		action := "edit"
-		if editing {
-			actual.ChatID, actual.MessageID = previous.ChatID, previous.MessageID
-			e.SentPages[i] = actual
-		} else {
-			action = "send"
-			actual.ChatID, actual.MessageID = helpers.MessageChatID(sent, chat), sent.ID
-			chat.ID = actual.ChatID
-			e.SentPages = append(e.SentPages, actual)
-			appended(len(e.SentPages))
-		}
-		if delivery.HTML != "" {
-			logger.Debug(fmt.Sprintf("Stream %s: msg_id=%d message_id=%s turn_id=%s chunk=%d final=%v fmt=%s full_text:\n%s",
-				action, actual.MessageID, e.MessageID, e.TurnID, i, intent.Relabel && page.End == len(intent.Text),
-				streamFormat(actual.Legacy), delivery.HTML))
-		}
-		i++
-		pages = pages[1:]
+		reserved = 0
 	}
-
-	// Stop can replace a longer partial response. Remove surplus messages only
-	// after the actual final page was accepted, keeping failed removals for retry.
-	for chunk := i; i < len(e.SentPages); chunk++ {
-		old := e.SentPages[i]
-		msg := &tele.Message{ID: old.MessageID, Chat: &tele.Chat{ID: old.ChatID}}
-		if err := bs.Bot.Delete(msg); err != nil {
-			const obsolete = "<i>(obsolete)</i>"
-			delivery := helpers.RichDelivery{Legacy: old.Legacy}
-			var replaceErr error
-			if old.Legacy {
-				_, replaceErr = helpers.RetryEdit(bs.Bot, msg, obsolete, tele.ModeHTML)
-			} else {
-				_, replaceErr = helpers.RetryEditRich(bs.Bot, msg, obsolete, helpers.RichSendOpts{
-					LegacyHTML: obsolete, Delivery: &delivery,
-				})
-			}
-			if replaceErr != nil {
-				return fmt.Errorf("remove surplus msg_id=%d: delete: %w, replace: %w", old.MessageID, err, replaceErr)
-			}
-			old.Legacy = delivery.Legacy
+	b := bs.Bot
+	var ids []int64
+	var err error
+	if intent.Relabel {
+		ids, err = b.PrepareFinal(b.Context, preview, batch)
+	} else {
+		ids = make([]int64, 1)
+		ids[0], err = b.Prepare(b.Context, batch[0], nil)
+	}
+	if err != nil {
+		return err
+	}
+	e.SentPages = e.SentPages[:i]
+	var pending *telegram.PendingError
+	for k, id := range ids {
+		page, p := pages[k], batch[k]
+		var delivery helpers.RichDelivery
+		msg, err := helpers.SendPrepared(b, id, &delivery)
+		if err != nil && !errors.As(err, &pending) {
+			return err
 		}
-		logger.Info(fmt.Sprintf("Stream surplus removed: msg_id=%d message_id=%s chunk=%d fmt=%s",
-			old.MessageID, e.MessageID, chunk, streamFormat(old.Legacy)))
+		actual := stores.StreamPage{ChatID: p.ChatID, MessageID: msg, Start: page.Start, End: page.End, Legacy: format == helpers.PageLegacy || delivery.Legacy, Template: page.HTML}
+		if actual.Legacy && format == helpers.PageRich {
+			actual.Template = p.Payload.LegacyHTML
+		}
+		if msg == 0 {
+			actual.RandomID = id
+		} else {
+			_ = helpers.FinishPrepared(b, id, msg)
+			logger.Debug(fmt.Sprintf("Stream send: msg_id=%d message_id=%s turn_id=%s chunk=%d final=%v fmt=%s full_text:\n%s", msg, e.MessageID, e.TurnID, i+k, intent.Relabel && page.End == len(intent.Text), streamFormat(actual.Legacy), delivery.HTML))
+		}
+		e.SentPages = append(e.SentPages, actual)
+		appended(len(e.SentPages))
+	}
+	if pending != nil {
+		return pending
+	}
+	return nil
+}
+
+func removeStreamPage(bs *BotState, old stores.StreamPage) error {
+	b := bs.Bot
+	if err := b.Delete(b.Context, old.ChatID, old.MessageID); err == nil {
+		return nil
+	}
+	const obsolete = "<i>(obsolete)</i>"
+	msg := telegram.MessageAt(old.ChatID, old.MessageID)
+	if old.Legacy {
+		return helpers.RetryEdit(b, msg, obsolete, helpers.SendOpts{HTML: true})
+	}
+	return helpers.RetryEditRich(b, msg, obsolete, helpers.RichSendOpts{LegacyHTML: obsolete})
+}
+
+// Only the session Message FIFO touches page coordinates.
+func renderStreamChunks(bs *BotState, sessionID string, j flushJob, beforeAppend func(), appended func(int)) error {
+	e, intent, pages := j.e, j.intent, j.pages
+	b := bs.Bot
+	format := helpers.PageRich
+	i := 0
+	var reserved int64
+
+	// A repeated Stop must leave a fully submitted batch untouched, including
+	// pages independently accepted after the first missing receipt.
+	if n := len(e.SentPages); intent.Relabel && n > 0 && e.SentPages[n-1].End == len(intent.Text) {
+		for idx, page := range e.SentPages {
+			if page.RandomID == 0 {
+				continue
+			}
+			p, err := b.Pending(b.Context, page.RandomID)
+			if err != nil {
+				return err
+			}
+			if p.Owner.Kind == "final" && p.Owner.Page == idx && p.SameStream(telegram.PendingSend{ChatID: e.ChatID, TopicID: e.TopicID, Owner: streamOwner(sessionID, e)}) {
+				return &telegram.PendingError{RandomID: page.RandomID}
+			}
+		}
+	}
+	for len(pages) > 0 {
+		page := pages[0]
+		var previous stores.StreamPage
+		if i < len(e.SentPages) {
+			previous = e.SentPages[i]
+		}
+		if previous.RandomID != 0 {
+			p, err := b.Pending(b.Context, previous.RandomID)
+			if err != nil {
+				return err
+			}
+			if !p.SameStream(telegram.PendingSend{ChatID: e.ChatID, TopicID: e.TopicID, Owner: streamOwner(sessionID, e)}) || p.Owner.Page != i {
+				return telegram.ErrConflict
+			}
+			if p.Owner.Kind == "final" {
+
+				i++
+				pages = pages[1:]
+				continue
+			}
+			if !intent.Relabel {
+				return &telegram.PendingError{RandomID: p.RandomID}
+			}
+			if p.MsgID > 0 && !p.Owner.Superseded {
+				if err := helpers.CompletePrepared(b, p); err != nil {
+					return err
+				}
+				previous.MessageID, previous.RandomID, previous.Legacy = p.MsgID, 0, !p.Payload.Rich
+				previous.Template = ""
+				e.SentPages[i] = previous
+			}
+		}
+		var err error
+		if previous.MessageID == 0 {
+			beforeAppend()
+			err = sendStreamSuffix(bs, sessionID, e, intent, pages, i, format, previous.RandomID, reserved, appended)
+			if errors.Is(err, telegram.ErrConflict) && previous.RandomID != 0 {
+				if p, readErr := b.Pending(b.Context, previous.RandomID); readErr == nil && p.MsgID > 0 && !p.Owner.Superseded {
+					continue
+				}
+			}
+			n := len(e.SentPages) - i
+			if err == nil || errors.Is(err, helpers.ErrLegacyPageLimit) {
+				i += n
+				pages = pages[n:]
+				reserved = 0
+				if err == nil {
+					continue
+				}
+			}
+		} else {
+			legacy, text := format == helpers.PageLegacy || previous.Legacy, page.HTML
+			alternate := text
+			if format == helpers.PageRich {
+				alternate, err = legacyStreamPage(intent, page, i, i+len(pages))
+				if err != nil {
+					return err
+				}
+				if legacy {
+					text = alternate
+				}
+			}
+			if previous.Start == page.Start && previous.End == page.End && previous.Legacy == legacy && previous.Template == text {
+				i++
+				pages = pages[1:]
+				continue
+			}
+			msg := telegram.MessageAt(previous.ChatID, previous.MessageID)
+			delivery := helpers.RichDelivery{Legacy: legacy, HTML: text}
+			if legacy {
+				if err = helpers.CheckLegacyPageHTML(text); err == nil {
+					err = helpers.RetryEdit(b, msg, text, helpers.SendOpts{HTML: true})
+				}
+			} else {
+				err = helpers.RetryEditRich(b, msg, text, helpers.RichSendOpts{LegacyHTML: alternate, CCMessageID: e.MessageID, Delivery: &delivery})
+			}
+			if err == nil {
+				if delivery.Legacy {
+					text = alternate
+				}
+				previous.Start, previous.End, previous.Legacy, previous.Template = page.Start, page.End, delivery.Legacy, text
+				e.SentPages[i] = previous
+				if delivery.HTML != "" {
+					logger.Debug(fmt.Sprintf("Stream edit: msg_id=%d message_id=%s turn_id=%s chunk=%d final=%v fmt=%s full_text:\n%s", previous.MessageID, e.MessageID, e.TurnID, i, intent.Relabel && page.End == len(intent.Text), streamFormat(previous.Legacy), delivery.HTML))
+				}
+				i++
+				pages = pages[1:]
+				continue
+			}
+		}
+		if errors.Is(err, helpers.ErrLegacyPageLimit) && format == helpers.PageRich && len(pages) > 0 {
+			var limit *telegram.LegacyLimitError
+			if errors.As(err, &limit) {
+				reserved = limit.ArchiveID
+			}
+			format = helpers.PageLegacy
+			offset := pages[0].Start
+			pages, err = buildStreamPages(intent, offset, i, format)
+			if err != nil {
+				intent.Header.ClearOptionalMetadata()
+				pages, err = buildStreamPages(intent, offset, i, format)
+			}
+			if err == nil {
+				continue
+			}
+		}
+		return fmt.Errorf("chunk %d: %w", i, err)
+	}
+	for _, page := range e.SentPages[:i] {
+		if page.RandomID != 0 {
+			return &telegram.PendingError{RandomID: page.RandomID}
+		}
+	}
+	for i < len(e.SentPages) {
+		old := e.SentPages[i]
+		if old.RandomID != 0 {
+			p, err := b.Pending(b.Context, old.RandomID)
+			if err != nil {
+				return err
+			}
+			if p.Owner.Kind != "preview" || !intent.Relabel {
+				return &telegram.PendingError{RandomID: p.RandomID}
+			}
+			if p.MsgID == 0 {
+				if _, err := b.PrepareFinal(b.Context, p.RandomID, nil); errors.Is(err, telegram.ErrConflict) {
+					continue
+				} else if err != nil {
+					return err
+				}
+				e.SentPages = e.SentPages[:i]
+				break
+			}
+			if err := helpers.CompletePrepared(b, p); err != nil {
+				return err
+			}
+			old.MessageID, old.Legacy = p.MsgID, !p.Payload.Rich
+			old.RandomID = 0
+			e.SentPages[i] = old
+		}
+		if err := removeStreamPage(bs, old); err != nil {
+			return err
+		}
+		logger.Info(fmt.Sprintf("Stream surplus removed: msg_id=%d message_id=%s chunk=%d fmt=%s", old.MessageID, e.MessageID, i, streamFormat(old.Legacy)))
 		e.SentPages = append(e.SentPages[:i], e.SentPages[i+1:]...)
 	}
 	if intent.Relabel && len(e.SentPages) > 0 {
-		logger.Info(fmt.Sprintf("Stream relabel ✅: last_msg_id=%d message_id=%s session=%s",
-			e.SentPages[len(e.SentPages)-1].MessageID, e.MessageID, sessionID))
+		logger.Info(fmt.Sprintf("Stream relabel ✅: last_msg_id=%d message_id=%s session=%s", e.SentPages[len(e.SentPages)-1].MessageID, e.MessageID, sessionID))
 	}
 	return nil
 }
@@ -301,34 +425,9 @@ func flushSession(bs *BotState, sessionID string, stop, force bool, mode flushDi
 	// Freeze the header and page boundaries before predicting a new message.
 	renderable := jobs[:0]
 	for _, j := range jobs {
-		if j.intent.Header.Event == "" {
-			var info *stores.SessionInfo
-			if bs.SessionState != nil {
-				info = bs.SessionState.FindInfoByID(sessionID)
-			}
-			j.intent.Header = notify.NotificationData{
-				Event:          "Message",
-				Project:        j.e.Project,
-				CWD:            j.e.CWD,
-				TmuxTarget:     j.e.TmuxTarget,
-				AgentName:      j.e.AgentName,
-				Backend:        j.e.Backend,
-				CLICommand:     helpers.GetPaneCLICommand(j.e.TmuxTarget),
-				ContextUsedPct: -1,
-			}
-			if usage, ok := helpers.ReadSessionContextUsage(sessionID, info); ok {
-				j.intent.Header.ContextUsedPct = int(usage.Percent)
-				j.intent.Header.ContextUsedTokens = usage.UsedTokens
-				j.intent.Header.ContextWindowSize = usage.WindowSize
-			}
-		}
-		pages, err := buildStreamPages(j.intent, 0, 0, helpers.PageRich)
+		pages, err := planStreamPages(bs, sessionID, j.e, &j.intent)
 		if err != nil {
-			j.intent.Header.ClearOptionalMetadata()
-			pages, err = buildStreamPages(j.intent, 0, 0, helpers.PageRich)
-		}
-		if err != nil {
-			recordStreamResult(ss, j, false)
+			recordStreamResult(ss, j, err)
 			logger.Error(fmt.Sprintf("Stream page build failed: session=%s message_id=%s chat=%d: %v", sessionID, j.mid, j.e.ChatID, err))
 			continue
 		}
@@ -398,7 +497,7 @@ func flushSession(bs *BotState, sessionID string, stop, force bool, mode flushDi
 				continue
 			}
 			if blocked {
-				recordStreamResult(ss, j, false)
+				recordStreamResult(ss, j, errors.New("preceding stream failed"))
 				continue
 			}
 			appended := func(count int) {
@@ -415,7 +514,7 @@ func flushSession(bs *BotState, sessionID string, stop, force bool, mode flushDi
 				ss.DataMu.Unlock()
 			}
 			err := renderStreamChunks(bs, sessionID, j, beforeAppend, appended)
-			recordStreamResult(ss, j, err == nil)
+			recordStreamResult(ss, j, err)
 			if err != nil {
 				logger.Error(fmt.Sprintf("Stream delivery failed: session=%s message_id=%s: %v", sessionID, j.mid, err))
 			}
@@ -480,7 +579,7 @@ func commitPositioned(ss *stores.SessionStream, jobs []flushJob) {
 
 // recordStreamResult commits terminal markers only after the delivery lands.
 // Sealed may already be set by FinalizeLastWithText and survives a failure.
-func recordStreamResult(ss *stores.SessionStream, j flushJob, delivered bool) {
+func recordStreamResult(ss *stores.SessionStream, j flushJob, err error) {
 	ss.DataMu.Lock()
 	defer ss.DataMu.Unlock()
 	e := j.e
@@ -492,7 +591,8 @@ func recordStreamResult(ss *stores.SessionStream, j flushJob, delivered bool) {
 	if e.PendingRender != nil && e.PendingRender.AttemptedAt.After(j.intent.AttemptedAt) {
 		return
 	}
-	if !delivered {
+	var pending *telegram.PendingError
+	if err != nil && !errors.As(err, &pending) {
 		e.PendingRender = &j.intent
 		e.Dirty = true
 		return
@@ -503,6 +603,9 @@ func recordStreamResult(ss *stores.SessionStream, j flushJob, delivered bool) {
 		}
 	}
 	e.PendingRender = nil
+	if pending != nil {
+		return
+	}
 	e.Sealed = e.Sealed || j.intent.Finalize
 	e.Relabeled = e.Relabeled || j.intent.Relabel
 	e.InterruptRendered = e.InterruptRendered || j.intent.Interrupt
@@ -613,4 +716,107 @@ func startStreamLoop(ctx context.Context, bs *BotState) {
 			bs.Streams.SweepPostToolArrived(30 * time.Second) // drop never-consumed PostToolUse (B2) signals
 		}
 	}
+}
+
+func planStreamPages(bs *BotState, sessionID string, e *stores.StreamEntry, intent *stores.StreamRenderIntent) ([]helpers.SourcePage, error) {
+	if intent.Header.Event == "" {
+		var info *stores.SessionInfo
+		if bs.SessionState != nil {
+			info = bs.SessionState.FindInfoByID(sessionID)
+		}
+		intent.Header = notify.NotificationData{
+			Event:          "Message",
+			Project:        e.Project,
+			CWD:            e.CWD,
+			TmuxTarget:     e.TmuxTarget,
+			AgentName:      e.AgentName,
+			Backend:        e.Backend,
+			CLICommand:     helpers.GetPaneCLICommand(e.TmuxTarget),
+			ContextUsedPct: -1,
+		}
+		if usage, ok := helpers.ReadSessionContextUsage(sessionID, info); ok {
+			intent.Header.ContextUsedPct = int(usage.Percent)
+			intent.Header.ContextUsedTokens = usage.UsedTokens
+			intent.Header.ContextWindowSize = usage.WindowSize
+		}
+	}
+	pages, err := buildStreamPages(*intent, 0, 0, helpers.PageRich)
+	if err != nil {
+		intent.Header.ClearOptionalMetadata()
+		pages, err = buildStreamPages(*intent, 0, 0, helpers.PageRich)
+	}
+	return pages, err
+}
+
+// Called after archive completion, before RunRecovery releases its claim.
+func completeStatusOrStream(ctx context.Context, bs *BotState, p telegram.PendingSend) error {
+	o := p.Owner
+	switch o.Kind {
+	case "busy":
+		return completeBusy(ctx, bs, p)
+	case "stop":
+		return nil
+	}
+	return bs.MessageQueue.Dispatch(o.SessionID, "msg:stream-receipt", func() error {
+		if o.Superseded {
+			ready, err := bs.Bot.PreviewReady(ctx, p.RandomID)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				return errors.New("terminal pages pending")
+			}
+			return removeStreamPage(bs, stores.StreamPage{ChatID: p.ChatID, MessageID: p.MsgID, Legacy: !p.Payload.Rich})
+		}
+		ss := bs.Streams.Session(o.SessionID)
+		ss.DataMu.Lock()
+		e := ss.Msgs[o.MessageID]
+		if ss.Closed || e == nil || !p.SameStream(telegram.PendingSend{ChatID: e.ChatID, TopicID: e.TopicID, Owner: streamOwner(o.SessionID, e)}) || o.Page < 0 || o.Page >= len(e.SentPages) || e.SentPages[o.Page].RandomID != p.RandomID {
+			ss.DataMu.Unlock()
+			return nil
+		}
+		page := &e.SentPages[o.Page]
+		page.MessageID, page.RandomID, page.Legacy = p.MsgID, 0, !p.Payload.Rich
+		if page.Legacy {
+			page.Template = ""
+		}
+		if o.Kind == "final" {
+			if e.PendingRender == nil {
+				ready := true
+				for _, page := range e.SentPages {
+					ready = ready && page.MessageID > 0
+				}
+				if ready {
+					e.Sealed, e.Relabeled = true, true
+				}
+			}
+			ss.DataMu.Unlock()
+			return nil
+		}
+		if ss.Stopped || ss.StopRequested || e.Relabeled || e.PendingRender != nil {
+			ss.DataMu.Unlock()
+			return nil
+		}
+		source, complete := e.AssembledText()
+		j := flushJob{e: e, mid: o.MessageID, source: source, complete: complete, intent: stores.StreamRenderIntent{Text: source, Finalize: complete, Interrupt: e.Interrupted, AttemptedAt: time.Now()}}
+		ss.DataMu.Unlock()
+		cfg, _ := config.LoadAppConfig()
+		j.intent.RichMax = cfg.RichMaxRunes
+		var err error
+		j.pages, err = planStreamPages(bs, o.SessionID, e, &j.intent)
+		if err == nil {
+			err = renderStreamChunks(bs, o.SessionID, j, func() {
+				if pending := bs.CompactTools.TakePending(o.SessionID); pending != nil {
+					hooks.EditCompact(bs, o.SessionID, *pending, true)
+				}
+			}, func(n int) {
+				ss.DataMu.Lock()
+				e.PositionedChunks = max(e.PositionedChunks, n)
+				ss.SendBelowSinceTool = true
+				ss.DataMu.Unlock()
+			})
+		}
+		recordStreamResult(ss, j, err)
+		return nil
+	})
 }

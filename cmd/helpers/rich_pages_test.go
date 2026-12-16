@@ -1,15 +1,62 @@
 package helpers
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"math"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/Seraphli/tg-cli/internal/markdown"
+	"github.com/Seraphli/tg-cli/internal/notify"
 )
+
+func TestCompactDetailsPages(t *testing.T) {
+	for limit, tail := range map[int]string{300: "", 600: "\n\nmore\nlast", 30000: ""} {
+		command := "printf " + strings.Repeat("\u7532🙂<&", min(limit/2, 2200)) + tail
+		input, _ := json.Marshal(map[string]string{"command": command})
+		tool := notify.BuildCompactToolDetails("Bash", input, "", 0)
+		title, _, _ := strings.Cut(tool, "</summary>")
+		second, blocks := "<details><summary><b>Write</b>", strings.Repeat("<p>x</p>", 501)
+		source := tool + second + "</summary> \n&nbsp;\n" + blocks + "</details>"
+		entry, err := BuildNotificationPages(notify.NotificationData{Event: "CompactTool", Body: source, ContextUsedPct: -1}, PageRich, limit)
+		if err != nil || len(entry.Chunks) < 3 {
+			t.Fatalf("compact page budget %d: %v", limit, err)
+		}
+		start := 0
+		var body, legacy strings.Builder
+		for i, end := range entry.Source.Ends {
+			entry.CurrentPage = i + 1
+			page, _, err := NotificationPageView(entry, PageRich)
+			plain, e := RenderSourceRange(source, PageHTML, PageLegacy, start, end)
+			if err != nil || e != nil || end <= start || CheckRichPageHTML(page, limit) != nil {
+				t.Fatalf("invalid page %d at source byte %d", i+1, start)
+			}
+			legacy.WriteString(stripToolDetails.Replace(plain))
+			for part := range strings.SplitSeq(strings.TrimSuffix(entry.Chunks[i], "</details>"), "</details>") {
+				header, text, ok := strings.Cut(part, "</summary>")
+				text = html.UnescapeString(text)
+				if !ok || strings.TrimSpace(text) == "" || header != title {
+					t.Fatalf("page %d: missing body=%t, wrong title=%t", i+1, strings.TrimSpace(text) == "", header != title)
+				}
+				body.WriteString(text)
+				if end >= len(tool) {
+					title = second
+				}
+			}
+			start = end
+		}
+		if start != len(source) || legacy.String() != stripToolDetails.Replace(source) || body.String() != "\n💻 "+command+"\n \n\u00a0\n"+blocks {
+			t.Fatal("compact pagination lost or duplicated content")
+		}
+	}
+	if _, err := BuildSourcePages("<details><summary>Tool</summary>x</details>", PageHTML, PageRich, 40, unwrappedSourcePage); !errors.Is(err, ErrRichPageLimit) {
+		t.Fatal("accepted an empty fragment instead of rejecting an unfittable tool")
+	}
+}
 
 func TestBuildSourcePagesFinalBudget(t *testing.T) {
 	const header = "💬 Update\n📂 /example\n"

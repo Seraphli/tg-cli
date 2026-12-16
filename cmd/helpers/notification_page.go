@@ -8,7 +8,8 @@ import (
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/notify"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 var stripToolDetails = strings.NewReplacer("<details>", "", "</details>", "", "<summary>", "", "</summary>", "")
@@ -104,7 +105,7 @@ func KeepNotificationPagePosition(next, previous *stores.PageEntry) {
 }
 
 // NotificationPageView renders the selection using the same source range in either format.
-func NotificationPageView(entry *stores.PageEntry, format PageFormat) (string, *tele.ReplyMarkup, error) {
+func NotificationPageView(entry *stores.PageEntry, format PageFormat) (string, *tg.ReplyInlineMarkup, error) {
 	page, total := entry.CurrentPage, len(entry.Chunks)
 	body := entry.Chunks[page-1]
 	if format == PageLegacy {
@@ -122,7 +123,7 @@ func NotificationPageView(entry *stores.PageEntry, format PageFormat) (string, *
 			body = stripToolDetails.Replace(body)
 		}
 	}
-	var markup *tele.ReplyMarkup
+	var markup *tg.ReplyInlineMarkup
 	if total > 1 {
 		markup = BuildPageKeyboard(page, total)
 	}
@@ -130,7 +131,7 @@ func NotificationPageView(entry *stores.PageEntry, format PageFormat) (string, *
 }
 
 // LegacyNotificationPageView reflows the source only when the selected range cannot fit.
-func LegacyNotificationPageView(entry *stores.PageEntry) (string, *tele.ReplyMarkup, error) {
+func LegacyNotificationPageView(entry *stores.PageEntry) (string, *tg.ReplyInlineMarkup, error) {
 	text, markup, err := NotificationPageView(entry, PageLegacy)
 	if err != nil {
 		return "", nil, err
@@ -151,37 +152,40 @@ func LegacyNotificationPageView(entry *stores.PageEntry) (string, *tele.ReplyMar
 }
 
 // SendNotificationPage sends the selected view and updates its format on success.
-func SendNotificationPage(bot *tele.Bot, chat *tele.Chat, entry *stores.PageEntry) (*tele.Message, RichDelivery, error) {
+func SendNotificationPage(bot *telegram.Client, chat int64, entry *stores.PageEntry, opts ...RichSendOpts) (int, RichDelivery, error) {
+	var opt RichSendOpts
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
 	text, markup, err := NotificationPageView(entry, PageRich)
 	if err != nil {
-		return nil, RichDelivery{}, err
+		return 0, RichDelivery{}, err
 	}
 	legacy, _, err := NotificationPageView(entry, PageLegacy)
 	if err != nil {
-		return nil, RichDelivery{}, err
+		return 0, RichDelivery{}, err
 	}
 	var delivery RichDelivery
 	sent, err := RetrySendRich(bot, chat, text, RichSendOpts{
-		TopicID: entry.TopicID, Markup: markup, LegacyHTML: legacy, Delivery: &delivery,
+		TopicID: entry.TopicID, Markup: markup, LegacyHTML: legacy, Delivery: &delivery, Owner: opt.Owner, Prepared: opt.Prepared,
 		SkipEntityDetection: notificationSourceMode(entry.Event) == PageHTML,
 	})
-	if errors.Is(err, ErrLegacyPageLimit) {
+	var limit *telegram.LegacyLimitError
+	if errors.As(err, &limit) {
 		legacy, markup, err = LegacyNotificationPageView(entry)
 		if err == nil {
-			sent, err = RetrySend(bot, chat, legacy, &tele.SendOptions{
-				ThreadID: entry.TopicID, ParseMode: tele.ModeHTML, ReplyMarkup: markup,
-			})
+			sent, err = RetrySend(bot, chat, legacy, SendOpts{TopicID: entry.TopicID, HTML: true, Markup: markup, ReservedID: limit.ArchiveID, Owner: opt.Owner, Prepared: opt.Prepared})
 			delivery = RichDelivery{Legacy: true, HTML: legacy}
 		}
 	}
-	if err == nil && sent != nil {
+	if err == nil && sent > 0 {
 		entry.Rich = !delivery.Legacy
 	}
 	return sent, delivery, err
 }
 
 // EditNotificationPage edits the selected view, retaining its boundaries when G2 fits.
-func EditNotificationPage(bot *tele.Bot, msg tele.Editable, entry *stores.PageEntry, noFloodRetry bool) (RichDelivery, error) {
+func EditNotificationPage(bot *telegram.Client, msg *tg.Message, entry *stores.PageEntry, noFloodRetry bool) (RichDelivery, error) {
 	if entry.Rich {
 		text, markup, err := NotificationPageView(entry, PageRich)
 		if err != nil {
@@ -192,7 +196,7 @@ func EditNotificationPage(bot *tele.Bot, msg tele.Editable, entry *stores.PageEn
 			return RichDelivery{}, err
 		}
 		var delivery RichDelivery
-		_, err = RetryEditRich(bot, msg, text, RichSendOpts{
+		err = RetryEditRich(bot, msg, text, RichSendOpts{
 			Markup: markup, LegacyHTML: legacy, NoFloodRetry: noFloodRetry, Delivery: &delivery,
 			SkipEntityDetection: notificationSourceMode(entry.Event) == PageHTML,
 		})
@@ -207,7 +211,7 @@ func EditNotificationPage(bot *tele.Bot, msg tele.Editable, entry *stores.PageEn
 	if err != nil {
 		return RichDelivery{}, err
 	}
-	if _, err := retryEdit(bot, msg, text, noFloodRetry, markup, tele.ModeHTML); err != nil {
+	if err := retryEdit(bot, msg, text, noFloodRetry, SendOpts{Markup: markup, HTML: true}); err != nil {
 		return RichDelivery{}, err
 	}
 	entry.Rich = false

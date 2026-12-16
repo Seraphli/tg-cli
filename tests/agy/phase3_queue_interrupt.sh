@@ -9,11 +9,11 @@ agy_working_present() {
   local working id
   working="$(agy_tg "$working_pattern")" || return 1
   id="$(jq -er --arg chat "$AGY_CHAT" '
-    select(((.result.chat.id // .request.chat_id) | tostring) == $chat) | .result.message_id
+    select(((.result.chat.id) | tostring) == $chat) | .result.message_id
   ' <<< "$working")" || return 1
   agy_tg_window |
     jq -es --arg chat "$AGY_CHAT" --arg id "$id" '
-      all(.[]; .method != "deleteMessage" or .ok != true or .result != true
+      all(.[]; .method != "deleteMessage" or .ok != true or .result.type != "MessagesAffectedMessages"
         or (.request.chat_id | tostring) != $chat or (.request.message_id | tostring) != $id)
     ' >/dev/null || return 1
   printf '%s\n' "$working"
@@ -67,8 +67,8 @@ for number, line in enumerate(Path(log).read_text().splitlines(), 1):
         row = json.loads(line.split("] [DEBUG] TG API: ", 1)[1])
         request = row.get("request") or {}
         if (row["method"] == "setMessageReaction" and str(request.get("chat_id")) == chat
-                and str(request.get("message_id")) == message and row.get("http") == 200
-                and row.get("ok") is True and row.get("result") is True
+                and str(request.get("message_id")) == message
+                and row.get("ok") is True and (row.get("result") or {}).get("type") in ("Updates", "UpdatesCombined", "UpdateShort")
                 and any(item.get("emoji") == "✍" for item in request.get("reaction", []))):
             added = added or number
     if added and queue_prefix in line and line.endswith(" text=1"):
@@ -118,17 +118,19 @@ agy_update 'AGY_QUEUE_FIRST: combine these lines into one instruction.'
 agy_expect_tg 'Collecting \(1 messages\)'
 agy_update 'AGY_QUEUE_SECOND: the previous waiting task is cancelled. Do not resume it or use tools. Reply with exactly AGY_QUEUE_RESUMED.'
 agy_expect_tg 'Collecting \(2 messages\)'
+queue_start="$(wc -l < "$LOG_FILE")"
 agy_click "$(agy_tg 'Collecting \(2 messages\)')" Submit
-agy_expect_tg 'Queued.*AGY_QUEUE_FIRST'
+queued_preview() {
+  AGY_BEGIN="$queue_start" agy_tg '⏳ Queued' | jq -ec 'select(.result.message_id > 0)'
+}
+agy_wait 20 "queue preview" queued_preview > "$AGY_EVIDENCE/tc5-queued.json"
+jq -e '.result.text | test("AGY_QUEUE_FIRST.*AGY_QUEUE_SECOND"; "m")' "$AGY_EVIDENCE/tc5-queued.json" >/dev/null ||
+  fail "TC5: queue preview lost or reordered merged input"
 old_working_id="$(jq -er '.result.message_id' <<< "$old_working")"
 agy_wait 25 "Working re-float retains button" agy_working_replaced queue "$old_working_id" ||
   fail "TC5: Working did not re-float with its Interrupt button"
 agy_working_message queue > "$AGY_EVIDENCE/tc5-working-refloated.json"
-callback_begin="$(wc -l < "$LOG_FILE")"
-agy_click "$old_working" Interrupt
-agy_wait 10 "expired Working feedback" agy_callback_responded "$callback_begin" "$AGY_CALLBACK_ID"
-[ "$(agy_callback_feedback "$callback_begin" "$AGY_CALLBACK_ID")" = 'This Working message has expired.' ] ||
-  fail "TC5: re-floated Working message did not expire"
+agy_expect_expired_working "$old_working" "TC5: re-floated Working message did not expire"
 agy_wait 10 "foreground still working after expired click" agy_foreground_busy stale-working-did-not-interrupt ||
   fail "TC5: stale Working button interrupted the native session"
 id="$(agy_conversation)"
@@ -293,18 +295,19 @@ assert turns == {f"{inputs[0]['step_index']}/{inputs[0]['created_at']}"}, "The q
 rows = [json.loads(line) for line in work.joinpath("after-release-telegram.jsonl").read_text().splitlines()]
 finals = []
 for row in rows:
-    result, request = row.get("result"), row.get("request") or {}
+    result = row.get("readback")
     if row["method"] != "sendRichMessage" or not row.get("ok") or not isinstance(result, dict):
         continue
-    html = request.get("rich_message", {}).get("html", "")
-    if "Task Completed" in html and "AGY_BUSY_SINGLE_ONE_DONE" in html:
-        assert row["http"] == 200 and result["chat"]["id"] == int(chat)
-        assert int(result.get("message_thread_id") or request["message_thread_id"]) == int(topic)
+    body = result.get("text", "")
+    if "Task Completed" in body and "AGY_BUSY_SINGLE_ONE_DONE" in body:
+        assert result["rich_message"]["blocks"] and result["message_id"] > 0
+        assert result["chat"]["id"] == int(chat)
+        assert int(result["message_thread_id"]) == int(topic)
         finals.append(result["message_id"])
 assert len(finals) == 1, "The queued digit did not receive one real Telegram final"
 work.joinpath("input-reactions.jsonl").write_text("".join(json.dumps(row) + "\n" for _, row in reactions))
 successful = [(number, row) for number, row in reactions
-              if row.get("http") == 200 and row.get("ok") is True and row.get("result") is True]
+              if row.get("ok") is True and (row.get("result") or {}).get("type") in ("Updates", "UpdatesCombined", "UpdateShort")]
 added = [number for number, row in successful
          if any(item.get("emoji") == "✍" for item in row["request"]["reaction"])]
 cleared = [number for number, row in successful if row["request"]["reaction"] == []]
@@ -316,12 +319,12 @@ proof = {"input_message_id": message, "inputs_before_release": 0, "inputs_after_
          "native_turns": sorted(turns), "final_message_ids": finals,
          "reaction_receipts": len(reactions), "last_successful_reaction": last_reaction,
          "source_log": source_log, "slice_line_offset": offset,
-         "reaction_add_http200_lines": added, "queued_lines": queued,
+         "reaction_add_rpc_lines": added, "queued_lines": queued,
          "foreground_turn": foreground_turn, "old_pretool_lines": old_tools,
-         "input_preinvocation_lines": native_starts, "early_clear_http200_lines": early_clears,
-         "later_clear_http200_lines": later_clears,
+         "input_preinvocation_lines": native_starts, "early_clear_rpc_lines": early_clears,
+         "later_clear_rpc_lines": later_clears,
          "failed_reaction_attempt_lines": [number for number, row in reactions
-                                           if row.get("http") != 200 or row.get("ok") is not True or row.get("result") is not True]}
+                                           if row.get("ok") is not True or (row.get("result") or {}).get("type") not in ("Updates", "UpdatesCombined", "UpdateShort")]}
 print(json.dumps(proof), flush=True)
 assert added and queued and min(added) < min(queued), "The single digit was not acknowledged successfully before it queued"
 assert any(min(queued) < number < native_start for number in old_tools), "No later foreground PreToolUse exercised the queued receipt"

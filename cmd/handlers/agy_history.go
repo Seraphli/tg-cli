@@ -10,7 +10,8 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/markdown"
 	"github.com/Seraphli/tg-cli/internal/pairing"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/tg"
 )
 
 const (
@@ -18,51 +19,50 @@ const (
 	agyHistoryButton = "agy_history"
 )
 
-func handleAGYHistoryCommand(bs *types.BotState, c tele.Context) error {
-	if c.Sender() == nil || (!pairing.IsAllowed(strconv.FormatInt(c.Sender().ID, 10)) &&
-		!pairing.IsAllowed(strconv.FormatInt(c.Chat().ID, 10))) {
+func handleAGYHistoryCommand(bs *types.BotState, c *incoming) error {
+	if c.senderID == 0 || (!pairing.IsAllowed(strconv.FormatInt(c.senderID, 10)) &&
+		!pairing.IsAllowed(strconv.FormatInt(c.chatID, 10))) {
 		return nil
 	}
 	tmuxStr, _, msg := resolveSessionTarget(bs, c)
 	if msg != "" {
-		return c.Reply(msg)
+		return c.replyText(msg)
 	}
 	id, _ := bs.SessionState.FindByTarget(tmuxStr)
 	info := bs.SessionState.FindInfoByID(id)
 	if info == nil || info.Backend != "agy" || info.TranscriptPath == "" {
-		return c.Reply("No Antigravity history available.")
+		return c.replyText("No Antigravity history available.")
 	}
 	return renderAGYHistory(bs, c, id, info, false)
 }
 
-func registerAGYHistory(bs *types.BotState) {
-	bs.Bot.Handle(&tele.InlineButton{Unique: agyHistoryButton}, func(c tele.Context) error {
-		msg := c.Message()
-		if msg == nil || msg.Chat == nil || c.Sender() == nil || (!pairing.IsAllowed(strconv.FormatInt(c.Sender().ID, 10)) &&
-			!pairing.IsAllowed(strconv.FormatInt(msg.Chat.ID, 10))) {
-			return c.Respond(&tele.CallbackResponse{Text: "Not paired"})
+func registerAGYHistory(bs *types.BotState, h handlerTable) {
+	h.add(agyHistoryButton, func(c *incoming) error {
+		msg := c.msg
+		if msg == nil || msg.PeerID == nil || c.senderID == 0 || (!pairing.IsAllowed(strconv.FormatInt(c.senderID, 10)) &&
+			!pairing.IsAllowed(strconv.FormatInt(telegram.ChatID(msg.PeerID), 10))) {
+			return c.answer("Not paired", false)
 		}
-		entry, ok := bs.Pages.Get(msg.Chat.ID, msg.ID)
-		data := c.Data()
+		entry, ok := bs.Pages.Get(telegram.ChatID(msg.PeerID), msg.ID)
+		data := c.data
 		if !ok || entry.Event != agyHistoryEvent ||
-			len(entry.PermRows) != 1 || len(entry.PermRows[0]) != 1 ||
-			entry.PermRows[0][0].Unique != agyHistoryButton || entry.PermRows[0][0].Data != data {
-			return c.Respond(&tele.CallbackResponse{Text: "History is unavailable in this topic"})
+			entry.TopicID != c.topicID || !hasCallback(&tg.Message{ReplyMarkup: helpers.Keyboard(entry.PermRows...)}, c.query.Data) {
+			return c.answer("History is unavailable in this topic", false)
 		}
 		id, tools, _ := strings.Cut(data, "|")
 		info := bs.SessionState.FindInfoByID(id)
-		if info == nil || info.Backend != "agy" || info.TranscriptPath == "" {
-			return c.Respond(&tele.CallbackResponse{Text: "History is unavailable in this topic"})
+		if id != entry.SessionID || info == nil || info.Backend != "agy" || info.TranscriptPath == "" {
+			return c.answer("History is unavailable in this topic", false)
 		}
-		c.Respond()
+		c.answer("", false)
 		return renderAGYHistory(bs, c, id, info, tools == "on")
 	})
 }
 
-func renderAGYHistory(bs *types.BotState, c tele.Context, id string, info *stores.SessionInfo, showTools bool) error {
+func renderAGYHistory(bs *types.BotState, c *incoming, id string, info *stores.SessionInfo, showTools bool) error {
 	result, err := helpers.ReadSessionLog(info, id, 20, !showTools)
 	if err != nil || len(result) == 0 {
-		return c.Reply("No Antigravity history available.")
+		return c.replyText("No Antigravity history available.")
 	}
 	var parts []string
 	for _, entry := range result {
@@ -85,28 +85,28 @@ func renderAGYHistory(bs *types.BotState, c tele.Context, id string, info *store
 	for i := range chunks {
 		chunks[i] = head + chunks[i]
 	}
-	kb := &tele.ReplyMarkup{}
+
 	toggle, option := "Show tools", "on"
 	if showTools {
 		toggle, option = "Hide tools", "off"
 	}
-	rows := []tele.Row{kb.Row(kb.Data(toggle, agyHistoryButton, id, option))}
+	rows := []tg.KeyboardInlineButtonRow{helpers.Row(helpers.Button(toggle, agyHistoryButton, id+"|"+option))}
 	markup := helpers.BuildPageKeyboardWithExtra(1, len(chunks), rows)
 	first := chunks[0]
 	if len(chunks) > 1 {
 		first += fmt.Sprintf("\n\n📄 1/%d", len(chunks))
 	}
-	var msg *tele.Message
-	if c.Callback() == nil {
-		msg, err = helpers.RetrySend(c.Bot(), c.Chat(), first, inTopic(topicOf(c.Message()), markup, tele.ModeHTML)...)
+	msgID := c.msg.ID
+	if c.query == nil {
+		msgID, err = helpers.RetrySend(c.bot, c.chatID, first, helpers.SendOpts{TopicID: c.topicID, HTML: true, Markup: markup})
 	} else {
-		msg = c.Message()
-		_, err = helpers.RetryEdit(c.Bot(), msg, first, markup, tele.ModeHTML)
+
+		err = helpers.RetryEdit(c.bot, c.msg, first, helpers.SendOpts{HTML: true, Markup: markup})
 	}
 	if err != nil {
 		return err
 	}
-	bs.Pages.Store(helpers.MessageChatID(msg, c.Chat()), msg.ID, id, &stores.PageEntry{
+	bs.Pages.Store(c.chatID, msgID, id, &stores.PageEntry{TopicID: c.topicID,
 		Chunks:   chunks,
 		Event:    agyHistoryEvent,
 		PermRows: rows,

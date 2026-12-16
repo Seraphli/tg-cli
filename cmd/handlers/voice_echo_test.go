@@ -12,7 +12,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
 
 // TestProcessUserInput_MergeBufferActive_NoVoiceEcho covers SPEC TC10: processUserInput with an active
@@ -23,15 +23,15 @@ func TestProcessUserInput_MergeBufferActive_NoVoiceEcho(t *testing.T) {
 	bot, tc := newTrackingBot(t)
 	bs := &types.BotState{Bot: bot, MergeBuffers: stores.NewMergeBufferStore(t.TempDir())}
 
-	chat := &tele.Chat{ID: 7001, Type: tele.ChatPrivate}
-	key := stores.MergeKey(chat.ID)
+	chat := int64(7001)
+	key := stores.MergeKey(chat)
 	// notifyMsgID=0 deliberately skips the RetryEdit preview-edit branch (messages.go: "if notifyMsgID
 	// != 0") — unrelated to this assertion, and would otherwise add an editMessageText call that has
 	// nothing to do with the voice echo.
-	bs.MergeBuffers.Start(key, chat.ID, "%1", 0)
+	bs.MergeBuffers.Start(key, chat, "%1", 0)
 
-	msg := &tele.Message{ID: 20, Chat: chat, Sender: &tele.User{ID: 1}}
-	ctx := bot.NewContext(tele.Update{Message: msg})
+	msg := tgfake.Text(chat, 20, 0, "")
+	ctx := messageContext(bot, msg)
 
 	if err := processUserInput(bs, ctx, bot, "hello", true, "🗣️"); err != nil {
 		t.Fatalf("processUserInput: %v", err)
@@ -117,7 +117,7 @@ func TestProcessUserInput_GroupQuickReply_ReactionRecordedNoVoiceEcho(t *testing
 		t.Fatalf("SetName: %s", msg)
 	}
 
-	const chatID int64 = 7002
+	const chatID int64 = -7002
 	if err := config.SaveRoutes(config.Routes{NameRouteMap: map[string]config.NameRoute{routeName: {ChatID: chatID}}}); err != nil {
 		t.Fatalf("SaveRoutes: %v", err)
 	}
@@ -125,9 +125,9 @@ func TestProcessUserInput_GroupQuickReply_ReactionRecordedNoVoiceEcho(t *testing
 	const text = "hello group"
 	const voicePrefix = "🗣️"
 	injectionText := voicePrefix + " " + text
-	chat := &tele.Chat{ID: chatID, Type: tele.ChatGroup}
-	msg := &tele.Message{ID: 500, Chat: chat, Sender: &tele.User{ID: 1}}
-	ctx := bot.NewContext(tele.Update{Message: msg})
+	chat := int64(chatID)
+	msg := tgfake.Text(chat, 500, 0, "")
+	ctx := messageContext(bot, msg)
 
 	// Simulate the real UserPromptSubmit hook event via InjectConfirmStore's own exported
 	// NotifyUserPromptSubmit — the same method the real hook handler calls in production when a live
@@ -158,14 +158,11 @@ func TestProcessUserInput_GroupQuickReply_ReactionRecordedNoVoiceEcho(t *testing
 		}
 	}
 
-	// Assert the ✍ reaction from the RECORDED setMessageReaction Bot API call, not from TakeReactions —
+	// Assert the ✍ reaction from the RECORDED setMessageReaction Telegram RPC call, not from TakeReactions —
 	// SafeInjectText clears the tracker on several paths (ClearReactions), so what TakeReactions returns
 	// after processUserInput depends on the injection's outcome. The recorded call cannot be undone by
 	// anything later: a clear only ADDS another (empty-reaction) call.
 	//
-	// bot.Raw marshals its payload directly as the JSON request body (telebot v3.3.8 api.go:22-28) — NOT
-	// through embedSendOptions' flat string-map encoding — so chat_id/message_id are JSON numbers and
-	// reaction is a JSON array, not strings. decodeCallParams (map[string]string) cannot decode this body.
 	type reactionPayload struct {
 		ChatID    int64 `json:"chat_id"`
 		MessageID int   `json:"message_id"`

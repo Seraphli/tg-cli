@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,8 +17,9 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/injector"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
+	"github.com/gotd/td/tg"
 )
 
 // TestCheckAndRunCronJobs_OnceJobInjectedOnceWhileFIFOBlocked: the 2026-11-20 incident. A once job (schedule 1m,
@@ -34,6 +36,8 @@ func TestCheckAndRunCronJobs_OnceJobInjectedOnceWhileFIFOBlocked(t *testing.T) {
 	bs.CronJobs.Add(&stores.CronJob{ID: "a6fc63c9-job", Name: "sleep-now-sleeper", Mode: "inject", Schedule: "1m", Once: true,
 		Prompt: "/compact", AgentName: "sleeper", NoHeader: true, CreatedAt: t0.Add(-time.Minute)})
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	bs.SessionEvents.DispatchAsync(sid, "block", func() error { <-release; return nil })
 	for k := 0; k < 8; k++ { // ticks every 30 s of job time, up to the 210 s of the incident
 		checkAndRunCronJobs(bs, t0.Add(time.Duration(k)*30*time.Second))
@@ -42,7 +46,7 @@ func TestCheckAndRunCronJobs_OnceJobInjectedOnceWhileFIFOBlocked(t *testing.T) {
 	if depth := bs.SessionEvents.QueueDepth(sid); depth != 1 {
 		t.Fatalf("%d injections wait in the session queue, want 1", depth)
 	}
-	close(release)
+	unblock()
 	waitUntil(t, 3*time.Second, func() bool { return len(bs.CronJobs.All()) == 0 })
 }
 
@@ -66,7 +70,7 @@ func TestExecuteInjectJob_FailureShowsOriginalPrompt(t *testing.T) {
 			wantCalls := 1
 			if tc.rejectRich {
 				rig.tg.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-					return tgfake.Reply{Err: "Bad Request: chat does not support rich messages"}
+					return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 				})
 				wantCalls = 2
 			}
@@ -98,7 +102,9 @@ func TestExecuteInjectJob_FailureShowsOriginalPrompt(t *testing.T) {
 			assertPrompt(calls[0].Method, richBody)
 			if tc.rejectRich {
 				fallbackBody, _ := calls[1].Params["text"].(string)
-				assertPrompt(calls[1].Method, fallbackBody)
+				if !strings.Contains(fallbackBody, "Agent: "+agent) || !strings.Contains(fallbackBody, "Prompt:") || !strings.Contains(fallbackBody, tc.prompt) || !strings.Contains(fallbackBody, "clear input failed:") || len(calls[1].Params["entities"].([]tg.MessageEntityClass)) == 0 {
+					t.Fatal("fallback lost prompt, entities or error")
+				}
 			}
 		})
 	}
@@ -118,7 +124,7 @@ func TestExecuteInjectJob_PagesStayLegacyAfterInitialFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	rig.tg.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: chat does not support rich messages"}
+		return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 	})
 	prompt := "First line <ticket> & **notes**\n\n\t" + strings.Repeat("中文🙂<&>\n", 40) + "\nLast prompt line."
 	job := &stores.CronJob{ID: "ac65777c-job", Name: "scheduled prompt", AgentName: agent, Prompt: prompt}
@@ -137,7 +143,7 @@ func TestExecuteInjectJob_PagesStayLegacyAfterInitialFallback(t *testing.T) {
 	if fmt.Sprint(first["message_thread_id"]) != fmt.Sprint(topicID) || first["reply_markup"] == nil {
 		t.Fatal("initial fallback lost the topic or keyboard")
 	}
-	msg := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}, ThreadID: topicID}
+	msg := telegram.MessageAt(chatID, msgID)
 	var delivered strings.Builder
 	for i, chunk := range entry.LegacyChunks {
 		page := i + 1
@@ -154,11 +160,11 @@ func TestExecuteInjectJob_PagesStayLegacyAfterInitialFallback(t *testing.T) {
 			params = edits[0].Params
 		}
 		body, _ := params["text"].(string)
-		if params["parse_mode"] != "HTML" || helpers.CheckLegacyPageHTML(body) != nil ||
-			!strings.HasSuffix(body, chunk) || !strings.Contains(body, fmt.Sprintf("(%d/%d)", page, len(entry.Chunks))) {
+		if helpers.CheckLegacyPageHTML(body) != nil ||
+			!strings.HasSuffix(body, tgfake.Plain(chunk)) || !strings.Contains(body, fmt.Sprintf("(%d/%d)", page, len(entry.Chunks))) {
 			t.Fatalf("page %d lost its body, page number, or HTML format", page)
 		}
-		delivered.WriteString(body)
+		delivered.WriteString(chunk)
 	}
 	body := delivered.String()
 	var decoded strings.Builder

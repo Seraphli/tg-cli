@@ -1,35 +1,25 @@
 package helpers
 
 import (
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
 
-// richFallbackServer returns a fake Telegram that 400s any rich request (rich_message present) and, for
-// the legacy fallback, captures the "text" field. *legacyText is the text the legacy path sent.
-func richFallbackServer(t *testing.T, legacyText *string, okMsgID int) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		var payload map[string]json.RawMessage
-		json.Unmarshal(body, &payload)
-		w.Header().Set("Content-Type", "application/json")
-		if _, isRich := payload["rich_message"]; isRich {
-			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: can't parse rich message: unexpected end tag"}`)
-			return
-		}
-		if raw, ok := payload["text"]; ok {
-			json.Unmarshal(raw, legacyText)
-		}
-		fmt.Fprint(w, okResponse(okMsgID))
-	}))
+func richFallbackServer(t *testing.T, legacyText *string, okMsgID int) *tgfake.Server {
+	srv := tgfake.New(t)
+	for _, m := range []string{"sendMessage", "sendRichMessage", "editMessageText"} {
+		srv.On(m, func(p map[string]any) tgfake.Reply {
+			if p["rich_message"] != nil {
+				return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
+			}
+			*legacyText = p["text"].(string)
+			return tgfake.Sent(okMsgID)
+		})
+	}
+	return srv
 }
 
 // notificationHeader is a rich header that CollapseSessionMeta wraps in <details> and RichifyNewlines
@@ -42,12 +32,12 @@ const notificationHeader = "✅ Task Completed\n📂 /path\n📟 %1@s\n🖥 clau
 func TestRetryEditRich_EmptyLegacy_FallbackUsesOriginalHTML(t *testing.T) {
 	var legacyText string
 	srv := richFallbackServer(t, &legacyText, 99)
-	defer srv.Close()
-	bot := makeFakeBot(t, srv)
-	msg := &tele.Message{ID: 10, Chat: &tele.Chat{ID: 1}}
-	markup := &tele.ReplyMarkup{InlineKeyboard: [][]tele.InlineButton{{{Text: "OK", Data: "ok"}}}}
 
-	if _, err := RetryFreezeEditRich(bot, msg, notificationHeader, markup); err != nil {
+	bot := srv.Bot(t)
+	msg := telegram.MessageAt(1, 10)
+	markup := Keyboard(Row(Button("OK", "ok")))
+
+	if err := RetryFreezeEditRich(bot, msg, notificationHeader, markup); err != nil {
 		t.Fatalf("RetryFreezeEditRich returned error: %v", err)
 	}
 	if strings.Contains(legacyText, "<details>") || strings.Contains(legacyText, "<br>") {
@@ -62,10 +52,10 @@ func TestRetryEditRich_EmptyLegacy_FallbackUsesOriginalHTML(t *testing.T) {
 func TestRetrySendRich_EmptyLegacy_FallbackUsesOriginalHTML(t *testing.T) {
 	var legacyText string
 	srv := richFallbackServer(t, &legacyText, 88)
-	defer srv.Close()
-	bot := makeFakeBot(t, srv)
 
-	if _, err := RetrySendRich(bot, &tele.Chat{ID: 1}, notificationHeader, RichSendOpts{}); err != nil {
+	bot := srv.Bot(t)
+
+	if _, err := RetrySendRich(bot, int64(1), notificationHeader, RichSendOpts{}); err != nil {
 		t.Fatalf("RetrySendRich returned error: %v", err)
 	}
 	if strings.Contains(legacyText, "<details>") || strings.Contains(legacyText, "<br>") {

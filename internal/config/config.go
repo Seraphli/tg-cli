@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +25,29 @@ type Credentials struct {
 	PairingAllow PairingAllow `json:"pairingAllow"`
 	Port         int          `json:"port"`
 	APIToken     string       `json:"apiToken,omitempty"`
+	APIID        *int         `json:"api_id,omitempty"`
+	APIHash      *string      `json:"api_hash,omitempty"`
+}
+
+// TelegramApp resolves application credentials without persisting defaults.
+func (c Credentials) TelegramApp() (int, string, error) {
+	if c.APIID == nil && c.APIHash == nil {
+		return 2040, "b18441a1ff607e10a989891a5462e627", nil
+	}
+	if c.APIID == nil || c.APIHash == nil {
+		return 0, "", errors.New("api_id and api_hash must be set together")
+	}
+	if *c.APIID <= 0 || *c.APIID > math.MaxInt32 {
+		return 0, "", errors.New("invalid api_id")
+	}
+	var raw [16]byte
+	if len(*c.APIHash) != hex.EncodedLen(len(raw)) {
+		return 0, "", errors.New("invalid api_hash")
+	}
+	if _, err := hex.Decode(raw[:], []byte(*c.APIHash)); err != nil {
+		return 0, "", errors.New("invalid api_hash")
+	}
+	return *c.APIID, *c.APIHash, nil
 }
 
 // Routes is routes.json: the session bindings.
@@ -239,11 +264,11 @@ func UpdateAppConfigCache(cfg AppConfig) {
 
 // MigrateChat changes oldID to newID in every route and in the default chat. The two files are two changes: if the
 // second fails the first stays, and the next send to the old id raises the same migration again.
-func MigrateChat(oldID, newID int64) error {
+func MigrateChat(oldID, newID int64) (bool, error) {
+	var changed bool
 	storeMu.Lock()
 	defer storeMu.Unlock()
 	routesErr := routesStore.update(func(r *Routes) bool {
-		changed := false
 		for k, v := range r.NameRouteMap {
 			if v.ChatID == oldID {
 				v.ChatID = newID
@@ -257,10 +282,11 @@ func MigrateChat(oldID, newID int64) error {
 		if c.PairingAllow.DefaultChatID != strconv.FormatInt(oldID, 10) {
 			return false
 		}
+		changed = true
 		c.PairingAllow.DefaultChatID = strconv.FormatInt(newID, 10)
 		return true
 	})
-	return errors.Join(routesErr, credsErr)
+	return changed, errors.Join(routesErr, credsErr)
 }
 
 // ForumTopicKey is the ForumTopics key for a session name in a group.

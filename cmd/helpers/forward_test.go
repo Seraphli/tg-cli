@@ -9,7 +9,6 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
 func TestSendPagedForwardStoresRecipient(t *testing.T) {
@@ -20,14 +19,14 @@ func TestSendPagedForwardStoresRecipient(t *testing.T) {
 	}
 	server := tgfake.New(t)
 	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": msgID}}
+		return tgfake.Sent(int(msgID))
 	})
 	bot := server.Bot(t)
 	pages := stores.NewPageCacheStore()
-	singleChat := &tele.Chat{ID: -1001234567890}
-	multiChat := &tele.Chat{ID: -1009876543210}
+	singleChat := int64(-1001234567890)
+	multiChat := int64(-1009876543210)
 	for _, tc := range []struct {
-		chat      *tele.Chat
+		chat      int64
 		body      string
 		multiPage bool
 	}{
@@ -37,12 +36,12 @@ func TestSendPagedForwardStoresRecipient(t *testing.T) {
 		if err := SendPagedForward(bot, tc.chat, "header\n", tc.body, pages, "forward-session"); err != nil {
 			t.Fatal(err)
 		}
-		entry, ok := pages.Get(tc.chat.ID, msgID)
-		if !ok || entry.ChatID != tc.chat.ID || (len(entry.Chunks) > 1) != tc.multiPage {
-			t.Fatalf("unexpected forward snapshot for chat %d: %+v", tc.chat.ID, entry)
+		entry, ok := pages.Get(tc.chat, msgID)
+		if !ok || entry.ChatID != tc.chat || (len(entry.Chunks) > 1) != tc.multiPage {
+			t.Fatalf("unexpected forward snapshot for chat %d: %+v", tc.chat, entry)
 		}
 	}
-	if entry, _ := pages.Get(singleChat.ID, msgID); entry.Chunks[0] != "one page" {
+	if entry, _ := pages.Get(singleChat, msgID); entry.Chunks[0] != "one page" {
 		t.Fatalf("second chat replaced the single-page forward: %+v", entry)
 	}
 }
@@ -55,18 +54,18 @@ func TestSendPagedForwardWrapsAndRepagesLiteralSource(t *testing.T) {
 	}
 	server := tgfake.New(t)
 	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Err: "Bad Request: can't parse rich message"}
+		return tgfake.Reply{Err: "RICH_MESSAGE_INVALID"}
 	})
-	chat := &tele.Chat{ID: -1001234}
+	chat := int64(-1001234)
 	server.On("sendMessage", func(map[string]interface{}) tgfake.Reply {
-		return tgfake.Reply{Result: map[string]interface{}{"message_id": 42, "chat": chat}}
+		return tgfake.Sent(int(42))
 	})
 	pages := stores.NewPageCacheStore()
 	body := "原始开头 中文<&> tgcli-archive-id " + strings.Repeat("中文<&>", 1200) + " 原始末尾"
-	if err := SendPagedForward(server.Bot(t), chat, "literal <&>\n", body, pages, "forward", &tele.SendOptions{ThreadID: 17}); err != nil {
+	if err := SendPagedForward(server.Bot(t), chat, "literal <&>\n", body, pages, "forward", SendOpts{TopicID: 17}); err != nil {
 		t.Fatal(err)
 	}
-	entry, _ := pages.Get(chat.ID, 42)
+	entry, _ := pages.Get(chat, 42)
 	if entry == nil || entry.Rich || entry.RawMode || entry.CurrentPage != 1 ||
 		entry.Source.Raw != body || strings.Join(entry.Chunks, "") != body {
 		t.Fatal("ordinary HTML did not cache the first page and original source")
@@ -81,8 +80,8 @@ func TestSendPagedForwardWrapsAndRepagesLiteralSource(t *testing.T) {
 		!strings.HasPrefix(rich, "literal &lt;&amp;&gt;<br><pre>原始开头 中文&lt;&amp;&gt; tgcli-archive-id ") {
 		t.Fatal("rich first page lost its wrapping or smaller forward budget")
 	}
-	if legacy != "literal &lt;&amp;&gt;\n"+WrapRichPre(entry.Chunks[0]) || utf8.RuneCountInString(legacy) > 4096 ||
-		calls[1].Params["parse_mode"] != "HTML" || fmt.Sprint(calls[1].Params["message_thread_id"]) != "17" {
+	if !tgfake.MatchesHTML(calls[1].Params, "literal &lt;&amp;&gt;\n"+WrapRichPre(entry.Chunks[0])) || utf8.RuneCountInString(legacy) > 4096 ||
+		fmt.Sprint(calls[1].Params["message_thread_id"]) != "17" {
 		t.Fatal("legacy first page lost its ordinary HTML wrapper, budget, or topic")
 	}
 }

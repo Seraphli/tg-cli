@@ -6,7 +6,7 @@ mkdir -p "$CONTEXT_EVIDENCE"
 context_route() {
   local topic_request
   CONTEXT_CHAT="${E2E_FORUM_CHAT_ID:?Set the Telegram test forum ID}"
-  topic_request=$(jq -n --argjson chat "$CONTEXT_CHAT" --arg name "$2-$E2E_RUN_ID" '{chat_id:$chat,name:$name}')
+  topic_request=$(jq -n --argjson chat "$CONTEXT_CHAT" --arg name "$E2E_RUN_ID-$2" '{chat_id:$chat,name:$name}')
   CONTEXT_TOPIC=$(e2e_telegram createForumTopic -H 'Content-Type: application/json' -d "$topic_request" |
     jq -er '.result.message_thread_id')
   jq -n --arg name "$2" --argjson chat "$CONTEXT_CHAT" --argjson topic "$CONTEXT_TOPIC" \
@@ -18,8 +18,8 @@ context_route() {
 }
 
 context_close() {
-  [ -z "${CONTEXT_TOPIC:-}" ] || e2e_telegram closeForumTopic \
-    --data-urlencode "chat_id=$CONTEXT_CHAT" --data-urlencode "message_thread_id=$CONTEXT_TOPIC" >/dev/null
+  [ -z "${CONTEXT_TOPIC:-}" ] || e2e_telegram deleteForumTopic \
+    -H 'Content-Type: application/json' -d "$(jq -n --argjson chat "$CONTEXT_CHAT" --argjson topic "$CONTEXT_TOPIC" '{chat_id:$chat,message_thread_id:$topic}')" >/dev/null
 }
 
 context_start_compaction() {
@@ -38,7 +38,7 @@ context_start_compaction() {
 context_wait_compaction_notice() {
   local deadline=$((SECONDS + 50))
   until e2e_tg_receipts_since "$1" | jq -es '
-    any(.[]; .http == 200 and .ok and
+    any(.[]; .ok and
       (.request.rich_message.html // .request.text // "" | contains("Conversation compacted.")))' >/dev/null; do
     (( SECONDS < deadline )) || fail "No Telegram receipt for native compaction"
     sleep 1
@@ -48,7 +48,7 @@ context_wait_compaction_notice() {
 compaction_verify_receipts() {
   jq -es --arg chat "$1" --arg topic "$2" --arg agent "$3" --argjson count "$4" '
     def message: .request.rich_message.html // .request.text // "";
-    map(select(.http == 200 and .ok)) |
+    map(select(.ok)) |
     all(.[]; message | startswith("🟢 [" + $agent + "] Session Started") | not) and
     (map(select(message | contains("Conversation compacted."))) |
       length == $count and all(.[];
@@ -58,8 +58,8 @@ compaction_verify_receipts() {
         .result.message_id > 0 and
         (message | startswith("✅ [" + $agent + "] Task Completed") and
           contains("<summary>📋 Session</summary>") and (contains("📊 Context:") | not)) and
-        .result.rich_message.blocks[1].type == "details" and
-        .result.rich_message.blocks[1].summary == "📋 Session" and
+        .result.rich_message.blocks[1].type == "*tg.PageBlockDetails" and
+        .result.rich_message.blocks[1].title == "📋 Session" and
         (.result.rich_message.blocks[1] | tostring | contains("📊 Context:") | not)))' >/dev/null
 }
 
@@ -120,7 +120,7 @@ summaries = {f"📋 C:{value}" if value else "📋 Session": value for value in 
 
 receipts = [json.loads(line) for line in Path(stem + "-receipts.jsonl").read_text().splitlines()]
 matching = [r for r in receipts if r["method"] in ("sendRichMessage", "editMessageText") and
-            r["http"] == 200 and r.get("ok") and str(r["result"]["chat"]["id"]) == chat and
+            r.get("ok") and str(r["result"]["chat"]["id"]) == chat and
             str(r["result"].get("message_thread_id", 0)) == topic and
             marker in r["request"].get("rich_message", {}).get("html", "")]
 assert matching, f"No successful rich Telegram receipt for {marker} in {chat}/{topic}"
@@ -134,7 +134,7 @@ context = f"📊 Context: {summaries[summary]}" if summaries[summary] else None
 inside(html.unescape(re.sub(r"<[^>]+>", "", match[2].replace("<br>", "\n"))).splitlines(), context)
 assert marker in match[3] and all(label not in match[3] for label in ("📊 Context: ", "🖥 ")), html_request
 head, detail, *body = receipt["result"]["rich_message"]["blocks"]
-assert detail["type"] == "details" and text(detail["summary"]) == summary, detail
+assert detail["type"] == "*tg.PageBlockDetails" and text(detail["title"]) == summary, detail
 inside(text(detail).splitlines(), context)
 assert marker in text(body) and all(label not in text(body) for label in ("📊 Context: ", "🖥 ")), body
 PY

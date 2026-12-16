@@ -32,19 +32,20 @@ func newSendBelowBS(t *testing.T) *BotState {
 	return &types.BotState{Streams: stores.NewStreamStore(), MessageQueue: stores.NewSessionEventStore(), MsgIDMap: stores.NewMsgIDMap(), CompactTools: stores.NewCompactToolStore()}
 }
 
-// gateWorker parks the session's Message-FIFO worker on a never-closed channel so every subsequently-enqueued
-// render op stays queued and NEVER runs (a nil Bot is never dereferenced). The worker goroutine is intentionally
-// leaked for the test's lifetime — releasing the gate would let a render op run against the nil Bot.
+// Keep renders queued during snapshot assertions. In teardown, end the
+// session inside the FIFO before letting those renders see the nil bot.
 func gateWorker(t *testing.T, bs *BotState, sid string) {
 	t.Helper()
 	parked := make(chan struct{})
 	blocked := make(chan struct{})
 	bs.MessageQueue.DispatchAsync(sid, "test:gate", func() error {
 		close(parked)
-		<-blocked // never closed — park the worker so queued render ops never execute
+		<-blocked
+		bs.Streams.EndSession(sid)
 		return nil
 	})
-	<-parked // the worker is now parked inside the handler; the queue is empty
+	<-parked
+	t.Cleanup(func() { close(blocked); drainStream(t, bs, sid) })
 }
 
 // readPositioned reads an entry's PositionedChunks under DataMu (-1 if the entry is gone).
@@ -295,9 +296,9 @@ func TestStreamG2ContinuationUsesActualFormat(t *testing.T) {
 		{name: "legacy reflow", g2: true, repeat: 9000, pages: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bs, tg, _ := newStreamDeliveryBot(t, 30000)
 			const sid, mid = "stream-g2", "m1"
-			bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: 1, TopicID: 42}, 0, "START", false)
+			bs, tg, _ := newStreamDeliveryBot(t, sid, 30000)
+			bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: streamTestChatID, TopicID: 42}, 0, "START", false)
 			streamFlush(bs, sid, false)
 			drainStream(t, bs, sid)
 			entry := bs.Streams.Session(sid).Msgs[mid]
@@ -306,7 +307,7 @@ func TestStreamG2ContinuationUsesActualFormat(t *testing.T) {
 				if tc.g2 && p["rich_message"] != nil {
 					return tgfake.Reply{Err: notificationRichRejected}
 				}
-				return tgfake.Reply{Result: &struct{}{}}
+				return tgfake.Updated()
 			})
 			added := strings.Repeat("水", tc.repeat)
 			bs.Streams.AppendExisting(sid, mid, "", 1, added, false)
@@ -354,9 +355,9 @@ func TestStreamG2ContinuationUsesActualFormat(t *testing.T) {
 func TestStreamG2UnexpectedAppendKeepsCompactGroupOrder(t *testing.T) {
 	for _, replace := range []bool{false, true} {
 		t.Run(fmt.Sprintf("replace=%v", replace), func(t *testing.T) {
-			bs, tg, _ := newStreamDeliveryBot(t, 30000)
 			const sid, mid = "stream-g2-compact", "m1"
-			bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: 1}, 0, "ready", false)
+			bs, tg, _ := newStreamDeliveryBot(t, sid, 30000)
+			bs.Streams.AppendDelta(sid, stores.StreamMeta{MessageID: mid, ChatID: streamTestChatID}, 0, "ready", false)
 			streamFlush(bs, sid, false)
 			drainStream(t, bs, sid)
 			if !bs.Streams.TakeSendBelowSinceTool(sid) {
@@ -381,7 +382,7 @@ func TestStreamG2UnexpectedAppendKeepsCompactGroupOrder(t *testing.T) {
 						addGroup(91, "NEW-COMPACT-PENDING")
 					}
 				}
-				return tgfake.Reply{Result: &struct{}{}}
+				return tgfake.Updated()
 			})
 			bs.Streams.AppendExisting(sid, mid, "", 1, strings.Repeat("水", 9000), false)
 			streamFlush(bs, sid, false)

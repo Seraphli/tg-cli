@@ -101,7 +101,7 @@ func TestCompactTool_FloodRetryTakenBeforeOverflow(t *testing.T) {
 				t.Error("the new group reached Telegram before the original message edit succeeded")
 			}
 		}
-		return tgfake.Reply{Result: map[string]any{"message_id": msgID, "chat": map[string]any{"id": chatID}}}
+		return tgfake.Sent(int(msgID))
 	})
 	postCompactPageTool(rig, "one", oldFirst)
 	postCompactPageTool(rig, "two", oldPending)
@@ -129,7 +129,7 @@ func TestCompactTool_FloodRetryTakenBeforeOverflow(t *testing.T) {
 		t.Fatal("the 429 edit did not schedule its retry")
 	}
 	rig.tg.On("editMessageText", func(map[string]any) tgfake.Reply {
-		return tgfake.Reply{Result: map[string]any{"message_id": oldMsgID, "chat": map[string]any{"id": chatID}}}
+		return tgfake.Sent(int(oldMsgID))
 	})
 
 	// Pause the ticker after TakeDue, let the hook deliver the overflow, then resume the ticker enqueue.
@@ -177,11 +177,12 @@ func TestCompactTool_FloodRetryTakenBeforeOverflow(t *testing.T) {
 func TestCompactTool_LegacyDeliveryAndEdit(t *testing.T) {
 	for _, fallbackOnSend := range []bool{true, false} {
 		t.Run(fmt.Sprintf("fallback_on_send=%t", fallbackOnSend), func(t *testing.T) {
-			rig := newHookRig(t, "codex")
+			const chatID, msgID = 22, 71
+			rig := newRoutedHookRig(t, "codex", "%900", chatID)
 			rig.bs.ReactionTracker = stores.NewReactionTrackerStore()
 			pagingConfig(t, `{"toolNotifyCompact":true,"toolNotifyList":["Read"]}`)
-			const chatID, msgID = 22, 71
-			delivered := tgfake.Reply{Result: map[string]interface{}{"message_id": msgID, "chat": map[string]interface{}{"id": chatID}}}
+
+			delivered := tgfake.Sent(int(msgID))
 			rig.tg.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
 				if fallbackOnSend {
 					return tgfake.Reply{Err: notificationRichRejected}
@@ -302,8 +303,9 @@ func cardsIn(body string) (n int) {
 func TestCompactToolBurst_OneEditPerWindowFlushedBeforeSentence(t *testing.T) {
 	rig, read := compactRig(t, "cc")
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go startStreamLoop(ctx, rig.bs)
+	var ticker sync.WaitGroup
+	ticker.Go(func() { startStreamLoop(ctx, rig.bs) })
+	t.Cleanup(func() { cancel(); ticker.Wait() })
 	const sentence = "The eighteen cards are open."
 	type event struct {
 		kind string // "edit", "flood" or "sentence"
@@ -316,7 +318,7 @@ func TestCompactToolBurst_OneEditPerWindowFlushedBeforeSentence(t *testing.T) {
 		body, _ := json.Marshal(p)
 		events = append(events, event{kind, time.Now(), string(body)})
 	}
-	ok := tgfake.Reply{Result: map[string]interface{}{"message_id": 9001, "chat": map[string]interface{}{"id": 1}}}
+	ok := tgfake.Sent(int(9001))
 	rig.tg.On("editMessageText", func(p map[string]interface{}) tgfake.Reply {
 		mu.Lock()
 		defer mu.Unlock()
@@ -358,6 +360,7 @@ func TestCompactToolBurst_OneEditPerWindowFlushedBeforeSentence(t *testing.T) {
 		defer mu.Unlock()
 		return events[len(events)-1].kind == "sentence"
 	})
+	drainNotificationQueues(rig)
 	mu.Lock()
 	defer mu.Unlock()
 	edits := 0

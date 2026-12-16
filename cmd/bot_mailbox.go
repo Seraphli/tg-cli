@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -23,7 +24,9 @@ import (
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
 	"github.com/Seraphli/tg-cli/internal/markdown"
-	tele "gopkg.in/telebot.v3"
+	"github.com/Seraphli/tg-cli/internal/telegram"
+	"github.com/gotd/td/fileid"
+	"github.com/gotd/td/tg"
 )
 
 const (
@@ -38,6 +41,7 @@ type mailboxSource struct {
 	mailboxMessage
 	firstLine string
 	receipt   bool
+	store     *mailboxStore
 }
 
 func (mail mailboxSource) header(format helpers.PageFormat) string {
@@ -198,7 +202,7 @@ type mailboxReadPage struct {
 
 // sendMailboxChunks keeps the accepted prefix when a G2 fallback needs
 // smaller ordinary HTML pages. Receipt coordinates come from the last response.
-func sendMailboxChunks(bot *tele.Bot, channel *tele.Chat, mail mailboxSource, topicID int) ([]int, *mailboxReadPage, error) {
+func sendMailboxChunks(bot *telegram.Client, channel int64, mail mailboxSource, topicID int) ([]int, *mailboxReadPage, error) {
 	cfg, _ := config.LoadAppConfig()
 	format := helpers.PageRich
 	pages, err := mail.pages(0, 0, format, cfg.RichMaxRunes)
@@ -206,29 +210,38 @@ func sendMailboxChunks(bot *tele.Bot, channel *tele.Chat, mail mailboxSource, to
 		return nil, nil, err
 	}
 	ids := make([]int, 0, len(pages))
+	var reserved, key int64
+	var pending error
+	var last *mailboxReadPage
+	kind := "mail-receiver"
+	if mail.receipt {
+		kind = "mail"
+	} else if mail.firstLine == "📤 Mail Sent" {
+		kind = "mail-sender"
+	}
 	for len(pages) > 0 {
 		page := pages[0]
 		html := page.HTML
-		isReceipt := mail.receipt && len(pages) == 1
-		if isReceipt {
+		final := mail.receipt && len(pages) == 1
+		if final {
 			html = mailboxUnreadHTML(html)
 		}
-		var sent *tele.Message
+		owner := telegram.Owner{Kind: kind, Recipient: mail.To, MailID: mail.ID, Page: len(ids), End: len(ids) + len(pages)}
+		prepared := func(k int64) error { key = k; return nil }
+		var sent int
 		var delivery helpers.RichDelivery
 		if format == helpers.PageRich {
-			legacy, err := mail.renderPage(page, len(ids)+1, len(ids)+len(pages), helpers.PageLegacy)
-			if err != nil {
-				return ids, nil, err
+			legacy, e := mail.renderPage(page, len(ids)+1, owner.End, helpers.PageLegacy)
+			if e != nil {
+				return ids, nil, e
 			}
-			if isReceipt && helpers.CheckLegacyPageHTML(legacy) == nil {
+			if final && helpers.CheckLegacyPageHTML(legacy) == nil {
 				legacy = mailboxUnreadHTML(legacy)
 			}
-			// If even the reserved Read state is too large, the G2 guard
-			// rejects that candidate without issuing an ordinary HTML request.
-			sent, err = helpers.RetrySendRich(bot, channel, html, helpers.RichSendOpts{
-				TopicID: topicID, LegacyHTML: legacy, Delivery: &delivery,
-			})
-			if errors.Is(err, helpers.ErrLegacyPageLimit) {
+			sent, err = helpers.RetrySendRich(bot, channel, html, helpers.RichSendOpts{TopicID: topicID, LegacyHTML: legacy, Delivery: &delivery, Owner: owner, Prepared: prepared})
+			var limit *telegram.LegacyLimitError
+			if errors.As(err, &limit) {
+				reserved = limit.ArchiveID
 				format = helpers.PageLegacy
 				pages, err = mail.pages(page.Start, len(ids), format, cfg.RichMaxRunes)
 				if err != nil {
@@ -236,51 +249,168 @@ func sendMailboxChunks(bot *tele.Bot, channel *tele.Chat, mail mailboxSource, to
 				}
 				continue
 			}
-			if err != nil {
-				return ids, nil, err
-			}
 		} else {
-			sent, err = helpers.RetrySend(bot, channel, html, &tele.SendOptions{ParseMode: tele.ModeHTML, ThreadID: topicID})
-			if err != nil {
-				return ids, nil, err
-			}
+			sent, err = helpers.RetrySend(bot, channel, html, helpers.SendOpts{HTML: true, TopicID: topicID, Owner: owner, Prepared: prepared, ReservedID: reserved})
+			reserved = 0
 			delivery = helpers.RichDelivery{Legacy: true, HTML: html}
 		}
-		if sent == nil || sent.ID <= 0 {
-			return ids, nil, fmt.Errorf("mailbox page %d response has no message ID", len(ids)+1)
-		}
-		ids = append(ids, sent.ID)
-		if mail.receipt && len(ids) == 1 {
-			logger.Info(fmt.Sprintf("Mailbox notification body: id=%s body=%s", mail.ID, delivery.HTML))
-		}
-		if isReceipt {
-			sep := mailboxSepRich
-			if delivery.Legacy {
-				sep = "\n" + mailboxSepText + "\n"
+		if errors.As(err, new(*telegram.PendingError)) {
+			pending = err
+		} else if err != nil {
+			return ids, nil, err
+		} else {
+			if final {
+				last = readPage(channel, sent, delivery)
 			}
-			prefix, hasStatus := strings.CutSuffix(delivery.HTML, mailboxUnread)
-			if chatID := helpers.MessageChatID(sent, channel); chatID != 0 && hasStatus && strings.HasSuffix(prefix, sep) {
-				return ids, &mailboxReadPage{ChatID: chatID, MessageID: sent.ID, Legacy: delivery.Legacy, HTMLPrefix: prefix}, nil
+			ms := mail.store
+			if ms == nil {
+				ms = mailbox
 			}
+			ms.confirm(bot, key, sent)
 		}
+		ids = append(ids, sent)
 		pages = pages[1:]
 	}
-	return ids, nil, nil
+	return ids, last, pending
+}
+
+func readPage(chat int64, id int, d helpers.RichDelivery) *mailboxReadPage {
+	prefix, ok := strings.CutSuffix(d.HTML, mailboxUnread)
+	sep := mailboxSepRich
+	if d.Legacy {
+		sep = "\n" + mailboxSepText + "\n"
+	}
+	if !ok || !strings.HasSuffix(prefix, sep) {
+		return nil
+	}
+	return &mailboxReadPage{ChatID: chat, MessageID: id, Legacy: d.Legacy, HTMLPrefix: prefix}
+}
+
+// A late receipt can race receive. Resolve the current location under the mailbox lock.
+func (ms *mailboxStore) confirm(bot *telegram.Client, key int64, mid int) {
+	ctx := context.WithoutCancel(bot.Context)
+	p, err := bot.Pending(ctx, key)
+	if err == nil {
+		err = ms.complete(bot, p)
+	}
+	if err != nil {
+		logger.Warn(fmt.Sprintf("Mailbox completion deferred random_id=%d", key))
+		_ = bot.Retry(ctx, key)
+		return
+	}
+	if helpers.FinishPrepared(bot, key, mid) != nil {
+		logger.Warn(fmt.Sprintf("Mailbox archive deferred random_id=%d", key))
+	}
+}
+
+func (ms *mailboxStore) complete(bot *telegram.Client, p telegram.PendingSend) error {
+	o := p.Owner
+	if o.Kind != "mail" {
+		return nil
+	}
+	var fid string
+	var page *mailboxReadPage
+	if p.Payload.Media != "" {
+		m, err := bot.ReadMessage(bot.Context, p.ChatID, p.MsgID, 0)
+		if err != nil {
+			return err
+		}
+		media, ok := m.Media.(*tg.MessageMediaDocument)
+		if !ok {
+			return telegram.ErrMessageMissing
+		}
+		doc, ok := media.Document.(*tg.Document)
+		if !ok {
+			return telegram.ErrMessageMissing
+		}
+		fid, err = fileid.EncodeFileID(fileid.FromDocument(doc))
+		if err != nil {
+			return err
+		}
+	} else if o.Page+1 == o.End {
+		page = readPage(p.ChatID, p.MsgID, helpers.RichDelivery{Legacy: !p.Payload.Rich, HTML: p.Payload.Text})
+		if page == nil {
+			return errors.New("mail receipt missing")
+		}
+	}
+	ms.mu.Lock()
+	msg, err := ms.patch(o, p.ChatID, p.MsgID, page, fid)
+	ms.mu.Unlock()
+	if err == nil && msg.Read && (page != nil || fid != "") {
+		return editTGReadReceipt(bot, msg, p.ChatID)
+	}
+	return err
+}
+
+func (ms *mailboxStore) patch(o telegram.Owner, chat int64, mid int, page *mailboxReadPage, fid string) (mailboxMessage, error) {
+	var msg mailboxMessage
+	for _, path := range []string{ms.unreadPath(o.Recipient), ms.readPath(o.Recipient)} {
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return msg, err
+		}
+		lines := bytes.Split(data, []byte{'\n'})
+		for i, line := range lines {
+			msg = mailboxMessage{}
+			if json.Unmarshal(line, &msg) != nil || msg.ID != o.MailID || msg.To != o.Recipient {
+				continue
+			}
+			for len(msg.TGMsgIDs) <= o.Page {
+				msg.TGMsgIDs = append(msg.TGMsgIDs, 0)
+			}
+			if old := msg.TGMsgIDs[o.Page]; old != 0 && old != mid {
+				return msg, telegram.ErrConflict
+			}
+			msg.TGMsgIDs[o.Page] = mid
+			if page != nil {
+				msg.ReadPage = page
+				msg.Rich = !page.Legacy
+			}
+			if fid != "" {
+				msg.FileID = fid
+				msg.FileChatID = chat
+			}
+			lines[i], err = json.Marshal(msg)
+			if err != nil {
+				return msg, err
+			}
+			f, err := os.CreateTemp(ms.dir, ".mail-*")
+			if err != nil {
+				return msg, err
+			}
+			defer os.Remove(f.Name())
+			if _, err = f.Write(bytes.Join(lines, []byte{'\n'})); err == nil {
+				err = f.Sync()
+			}
+			if e := f.Close(); err == nil {
+				err = e
+			}
+			if err == nil {
+				err = os.Rename(f.Name(), path)
+			}
+			return msg, err
+		}
+	}
+	return msg, errors.New("mail missing")
 }
 
 type mailboxMessage struct {
-	ID        string           `json:"id"`
-	From      string           `json:"from"`
-	To        string           `json:"to"`
-	Subject   string           `json:"subject"`
-	Text      string           `json:"text"`
-	FileName  string           `json:"file_name,omitempty"`
-	FileID    string           `json:"file_id,omitempty"`
-	Timestamp time.Time        `json:"timestamp"`
-	Read      bool             `json:"read"`
-	Rich      bool             `json:"rich,omitempty"`
-	TGMsgIDs  []int            `json:"tg_msg_ids,omitempty"`
-	ReadPage  *mailboxReadPage `json:"read_page,omitempty"`
+	ID         string           `json:"id"`
+	From       string           `json:"from"`
+	To         string           `json:"to"`
+	Subject    string           `json:"subject"`
+	Text       string           `json:"text"`
+	FileName   string           `json:"file_name,omitempty"`
+	FileChatID int64            `json:"file_chat_id,omitempty"`
+	FileID     string           `json:"file_id,omitempty"`
+	Timestamp  time.Time        `json:"timestamp"`
+	Read       bool             `json:"read"`
+	Rich       bool             `json:"rich,omitempty"`
+	TGMsgIDs   []int            `json:"tg_msg_ids,omitempty"`
+	ReadPage   *mailboxReadPage `json:"read_page,omitempty"`
 }
 
 type mailboxStore struct {
@@ -307,40 +437,42 @@ func (ms *mailboxStore) readPath(name string) string {
 func (ms *mailboxStore) load() {
 	ms.dir = filepath.Join(config.GetConfigDir(), "mailbox")
 	if err := os.MkdirAll(ms.dir, 0755); err != nil {
-		logger.Error(fmt.Sprintf("Mailbox dir create failed: %v", err))
+		logger.Error("Mailbox directory creation failed")
 		return
 	}
 }
 
-// appendToRead appends a single message as a JSON line to the agent's read JSONL file.
-func (ms *mailboxStore) appendToRead(name string, msg mailboxMessage) {
-	line, err := json.Marshal(msg)
+func appendMail(path string, msgs ...mailboxMessage) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
-		return
+		return err
 	}
-	f, err := os.OpenFile(ms.readPath(name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	defer f.Close()
+	start, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
-		return
+		return err
 	}
-	f.Write(line)
-	f.Write([]byte("\n"))
-	f.Close()
+	enc := json.NewEncoder(f)
+	for _, msg := range msgs {
+		if err = enc.Encode(msg); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
+		_ = f.Truncate(start)
+	}
+	return err
 }
 
-// appendToUnread appends a single message as a JSON line to the agent's unread JSONL file.
-func (ms *mailboxStore) appendToUnread(name string, msg mailboxMessage) {
-	line, err := json.Marshal(msg)
-	if err != nil {
-		return
+func (ms *mailboxStore) appendToUnread(name string, msg mailboxMessage) error {
+	if err := appendMail(ms.unreadPath(name), msg); err != nil {
+		return err
 	}
-	f, err := os.OpenFile(ms.unreadPath(name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	if err != nil {
-		return
-	}
-	f.Write(line)
-	f.Write([]byte("\n"))
-	f.Close()
 	ms.rotate(name)
+	return nil
 }
 
 // rotate compresses the read JSONL file if it exceeds 100MB and starts a fresh one.
@@ -392,7 +524,8 @@ func (ms *mailboxStore) receiveAll(name string) []mailboxMessage {
 		}
 		var msg mailboxMessage
 		if err := json.Unmarshal(line, &msg); err != nil {
-			continue
+			f.Close()
+			return nil
 		}
 		msg.Read = true
 		messages = append(messages, msg)
@@ -401,12 +534,13 @@ func (ms *mailboxStore) receiveAll(name string) []mailboxMessage {
 	if len(messages) == 0 {
 		return nil
 	}
-	// Move messages to read.jsonl
-	for _, msg := range messages {
-		ms.appendToRead(name, msg)
+	if scanner.Err() != nil || appendMail(ms.readPath(name), messages...) != nil {
+		return nil
 	}
-	// Truncate unread file
-	os.Truncate(unreadPath, 0)
+	if os.Truncate(unreadPath, 0) != nil {
+		logger.Warn("Mailbox unread truncation failed")
+		return nil
+	}
 	return messages
 }
 
@@ -503,6 +637,8 @@ func readAllLines(path string) []mailboxMessage {
 
 // inbox returns the last `limit` messages for the given agent (read + unread), most recent first.
 func (ms *mailboxStore) inbox(name string, limit int) []mailboxMessage {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
 	// Read messages from read.jsonl (last limit lines)
 	readMsgs := readLastN(ms.readPath(name), limit)
 	for i := range readMsgs {
@@ -527,7 +663,7 @@ func (ms *mailboxStore) inbox(name string, limit int) []mailboxMessage {
 }
 
 // send stores a new message, posts to TG mailbox group, and notifies any waiting receivers.
-func (ms *mailboxStore) send(bot *tele.Bot, from, to, subject, text string, fileData []byte, fileName string) string {
+func (ms *mailboxStore) send(bot *telegram.Client, from, to, subject, text string, file io.Reader, fileName string) string {
 	b := make([]byte, 8)
 	rand.Read(b)
 	id := hex.EncodeToString(b)
@@ -541,15 +677,21 @@ func (ms *mailboxStore) send(bot *tele.Bot, from, to, subject, text string, file
 		Timestamp: time.Now(),
 		Read:      false,
 	}
+	ms.mu.Lock()
+	err := ms.appendToUnread(to, msg)
+	ms.mu.Unlock()
+	if err != nil {
+		return ""
+	}
 	// Post to TG mailbox channel if configured
 	routes, err := config.LoadRoutes()
 	if err == nil && bot != nil {
 		if routes.MailboxChatID == 0 {
 			logger.Info("Mailbox channel not configured")
 		} else {
-			channel := &tele.Chat{ID: routes.MailboxChatID}
+			channel := routes.MailboxChatID
 			timestampStr := msg.Timestamp.Format(time.RFC3339)
-			if fileData != nil {
+			if file != nil {
 				// Attachment path: plain-text caption with status at body end,
 				// truncated to TG 1024 char limit. Full content is in the attached file.
 				caption := fmt.Sprintf("📤 From: %s\n📥 To: %s\n🕐 %s\n🔖 %s\n━━━━━━━━━━\nSubject: %s\n━━━━━━━━━━\n%s\n━━━━━━━━━━\n📫 Unread",
@@ -557,93 +699,76 @@ func (ms *mailboxStore) send(bot *tele.Bot, from, to, subject, text string, file
 				if runes := []rune(caption); len(runes) > 1024 {
 					caption = string(runes[:1024])
 				}
-				doc := &tele.Document{
-					File:     tele.FromReader(bytes.NewReader(fileData)),
-					FileName: fileName,
-					Caption:  caption,
-				}
-				tgMsg, sendErr := bot.Send(channel, doc)
-				if sendErr != nil {
-					logger.Error(fmt.Sprintf("Mailbox TG send failed: %v", sendErr))
-				} else if tgMsg != nil {
-					msg.TGMsgIDs = []int{tgMsg.ID}
-					if tgMsg.Document != nil {
-						msg.FileID = tgMsg.Document.FileID
-					}
-					// Bump float marker: belt-and-suspenders for mailbox channels (usually not a
-					// CC route, but ensures re-float detection is correct if they are).
-					if helpers.FloatMarker != nil {
-						helpers.FloatMarker.Mark(channel.ID, 0, time.Now())
+				key, err := bot.Prepare(bot.Context, telegram.PendingSend{ChatID: channel, MediaLimit: 20 << 20, Owner: telegram.Owner{Kind: "mail", Recipient: to, MailID: id}, Payload: telegram.Payload{FileName: fileName, Text: caption}}, file)
+				if err != nil {
+					logger.Error("Mailbox attachment staging failed")
+				} else {
+					mid, err := helpers.SendPrepared(bot, key, nil)
+					if err == nil {
+						ms.confirm(bot, key, mid)
+					} else if !errors.As(err, new(*telegram.PendingError)) {
+						logger.Error("Mailbox attachment send failed")
 					}
 				}
 			} else {
-				ids, readPage, sendErr := sendMailboxChunks(bot, channel, mailboxSource{mailboxMessage: msg, receipt: true}, 0)
-				if sendErr != nil {
-					logger.Error(fmt.Sprintf("Mailbox TG send failed: %v", sendErr))
+				_, _, sendErr := sendMailboxChunks(bot, channel, mailboxSource{mailboxMessage: msg, receipt: true, store: ms}, 0)
+				if sendErr != nil && !errors.As(sendErr, new(*telegram.PendingError)) {
+					logger.Error("Mailbox channel send failed")
 				}
-				msg.TGMsgIDs, msg.ReadPage = ids, readPage
-				msg.Rich = readPage != nil && !readPage.Legacy
-				logger.Info(fmt.Sprintf("Mailbox channel post: id=%s sent=%d tg_msg_ids=%v", id, len(ids), ids))
 			}
 		}
 	}
 	ms.mu.Lock()
-	// Write to unread file
-	ms.appendToUnread(to, msg)
-	// Notify waiters with a slice containing the new message
-	waiters := ms.waiters[to]
-	if len(waiters) > 0 {
-		newMsg := []mailboxMessage{msg}
-		for _, ch := range waiters {
-			select {
-			case ch <- newMsg:
-			default:
+	if waiters := ms.waiters[to]; len(waiters) > 0 {
+		if batch := ms.receiveAll(to); len(batch) > 0 {
+			for _, ch := range waiters {
+				ch <- batch
 			}
+			delete(ms.waiters, to)
 		}
-		ms.waiters[to] = nil
 	}
 	ms.mu.Unlock()
 	return id
 }
 
 // editTGReadReceipt edits the last delivered text page or the attachment caption.
-func editTGReadReceipt(bot *tele.Bot, msg mailboxMessage, chatID int64) {
+func editTGReadReceipt(bot *telegram.Client, msg mailboxMessage, chatID int64) error {
 	if bot == nil {
-		return
+		return nil
 	}
 	status := mailboxReadLead + time.Now().Format(mailboxReadStamp)
 	if msg.FileName != "" {
-		if len(msg.TGMsgIDs) == 0 || chatID == 0 {
-			return
+		if msg.FileChatID != 0 {
+			chatID = msg.FileChatID
 		}
-		editMsg := &tele.Message{ID: msg.TGMsgIDs[len(msg.TGMsgIDs)-1], Chat: &tele.Chat{ID: chatID}}
+		if len(msg.TGMsgIDs) == 0 || chatID == 0 {
+			return nil
+		}
+		editMsg := telegram.MessageAt(chatID, msg.TGMsgIDs[len(msg.TGMsgIDs)-1])
 		// Attachment path: plain-text caption with status at body end, truncated to 1024. Unchanged.
 		caption := fmt.Sprintf("📤 From: %s\n📥 To: %s\n🕐 %s\n🔖 %s\n━━━━━━━━━━\nSubject: %s\n━━━━━━━━━━\n%s\n━━━━━━━━━━\n%s",
 			msg.From, msg.To, msg.Timestamp.Format(time.RFC3339), msg.ID, msg.Subject, msg.Text, status)
 		if runes := []rune(caption); len(runes) > 1024 {
 			caption = string(runes[:1024])
 		}
-		bot.EditCaption(editMsg, caption)
-		return
+		return helpers.RetryEdit(bot, editMsg, caption, helpers.SendOpts{Caption: true})
 	}
 	page := msg.ReadPage
 	if page == nil || page.MessageID <= 0 || page.ChatID == 0 || page.HTMLPrefix == "" {
-		return
+		return nil
 	}
-	editMsg := &tele.Message{ID: page.MessageID, Chat: &tele.Chat{ID: page.ChatID}}
+	editMsg := telegram.MessageAt(page.ChatID, page.MessageID)
 	html := page.HTMLPrefix + status
 	var err error
 	if page.Legacy {
 		err = helpers.CheckLegacyPageHTML(html)
 		if err == nil {
-			_, err = helpers.RetryEdit(bot, editMsg, html, tele.ModeHTML)
+			err = helpers.RetryEdit(bot, editMsg, html, helpers.SendOpts{HTML: true})
 		}
 	} else {
-		_, err = helpers.RetryEditFinalizedRich(bot, editMsg, html, helpers.RichSendOpts{})
+		err = helpers.RetryEditFinalizedRich(bot, editMsg, html, helpers.RichSendOpts{})
 	}
-	if err != nil {
-		logger.Error(fmt.Sprintf("editTGReadReceipt failed: msg_id=%d err=%v", page.MessageID, err))
-	}
+	return err
 }
 
 // registerMailboxAPI registers mailbox HTTP endpoints on the given mux.
@@ -655,7 +780,7 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		// Parse multipart form (max 20MB — TG Bot API download limit)
+		// Parse multipart form (max 20MB)
 		r.ParseMultipartForm(20 << 20)
 		from := r.FormValue("from")
 		to := r.FormValue("to")
@@ -667,12 +792,12 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "from, to, text are required"})
 			return
 		}
-		var fileData []byte
+		var attachment io.Reader
 		var fileName string
 		file, header, err := r.FormFile("file")
 		if err == nil {
 			defer file.Close()
-			// Check file size (20MB limit — TG Bot API download limit)
+			// Check file size (20MB limit)
 			if header.Size > 20<<20 {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
@@ -682,38 +807,43 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 				})
 				return
 			}
-			fileData, _ = io.ReadAll(file)
+			attachment = file
 			fileName = header.Filename
 		}
-		msgID := mailbox.send(bot, from, to, subject, text, fileData, fileName)
-		logger.Info(fmt.Sprintf("Mailbox send: from=%s to=%s subject=%s text=%s", from, to, subject, text))
+		msgID := mailbox.send(bot, from, to, subject, text, attachment, fileName)
+		if msgID == "" {
+			http.Error(w, "mailbox write failed", 500)
+			return
+		}
 		notification := mailboxSource{mailboxMessage: mailboxMessage{
 			ID: msgID, From: from, To: to, Subject: subject, Text: text, Timestamp: time.Now(),
 		}}
 		// Send TG notification to target agent's chat
 		targetInfo := bs.SessionState.FindByName(to)
 		if targetInfo != nil {
-			chat, _, topicID := helpers.ResolveChat(bs.SessionState, targetInfo.TmuxTarget)
-			if chat != nil {
+			chat, topicID := helpers.ResolveChat(bs.SessionState, targetInfo.TmuxTarget)
+			if chat != 0 {
 				notification.firstLine = "📥 Mail Received"
 				ids, _, err := sendMailboxChunks(bot, chat, notification, topicID)
-				if err != nil {
-					logger.Error(fmt.Sprintf("Mailbox receiver notify failed: to=%s id=%s err=%v", to, msgID, err))
+				if err != nil && !errors.As(err, new(*telegram.PendingError)) {
+					logger.Error("Mailbox receiver notification failed")
+				} else if err == nil {
+					logger.Info(fmt.Sprintf("Mailbox receiver notify id=%s chunks=%d", msgID, len(ids)))
 				}
-				logger.Info(fmt.Sprintf("Mailbox receiver notify: to=%s id=%s chunks=%d", to, msgID, len(ids)))
 			}
 		}
 		// Notify sender's chat
 		fromInfo := bs.SessionState.FindByName(from)
 		if fromInfo != nil {
-			fromChat, _, fromTopicID := helpers.ResolveChat(bs.SessionState, fromInfo.TmuxTarget)
-			if fromChat != nil {
+			fromChat, fromTopicID := helpers.ResolveChat(bs.SessionState, fromInfo.TmuxTarget)
+			if fromChat != 0 {
 				notification.firstLine = "📤 Mail Sent"
 				ids, _, err := sendMailboxChunks(bot, fromChat, notification, fromTopicID)
-				if err != nil {
-					logger.Error(fmt.Sprintf("Mailbox sender notify failed: from=%s id=%s err=%v", from, msgID, err))
+				if err != nil && !errors.As(err, new(*telegram.PendingError)) {
+					logger.Error("Mailbox sender notification failed")
+				} else if err == nil {
+					logger.Info(fmt.Sprintf("Mailbox sender notify id=%s chunks=%d", msgID, len(ids)))
 				}
-				logger.Info(fmt.Sprintf("Mailbox sender notify: from=%s id=%s chunks=%d", from, msgID, len(ids)))
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -735,10 +865,11 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 			// Edit TG messages with read receipts
 			mailboxRoutes, _ := config.LoadRoutes()
 			for _, msg := range msgs {
-				editTGReadReceipt(bot, msg, mailboxRoutes.MailboxChatID)
+				if editTGReadReceipt(bot, msg, mailboxRoutes.MailboxChatID) != nil {
+					logger.Warn("Mailbox read receipt failed")
+				}
 			}
-			// Move messages from unread to read
-			mailbox.receiveAll(name)
+
 			logger.Info(fmt.Sprintf("Mailbox receive: name=%s count=%d", name, len(msgs)))
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]any{"messages": msgs})
@@ -779,7 +910,7 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 			http.Error(w, "id required", 400)
 			return
 		}
-		// Search all JSONL files for the message
+		mailbox.mu.RLock()
 		var found *mailboxMessage
 		entries, _ := os.ReadDir(mailbox.dir)
 		for _, e := range entries {
@@ -807,6 +938,7 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 				break
 			}
 		}
+		mailbox.mu.RUnlock()
 		if found == nil {
 			http.Error(w, "message not found", 404)
 			return
@@ -815,15 +947,29 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 			http.Error(w, "no attachment", 404)
 			return
 		}
-		// Download from TG by FileID
-		tgFile, err := bot.FileByID(found.FileID)
+		id, err := fileid.DecodeFileID(found.FileID)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("TG file error: %v", err), 500)
+			http.Error(w, "invalid attachment reference", 500)
 			return
 		}
-		reader, err := bot.File(&tgFile)
+		var mid int
+		if len(found.TGMsgIDs) > 0 {
+			mid = found.TGMsgIDs[len(found.TGMsgIDs)-1]
+		}
+		dir, err := os.MkdirTemp("", "mail-download-")
 		if err != nil {
-			http.Error(w, fmt.Sprintf("TG download error: %v", err), 500)
+			http.Error(w, "attachment storage unavailable", 500)
+			return
+		}
+		defer os.RemoveAll(dir)
+		path := filepath.Join(dir, "attachment")
+		if bot.DownloadTo(r.Context(), id, found.FileChatID, mid, path) != nil {
+			http.Error(w, "attachment download failed", 500)
+			return
+		}
+		reader, err := os.Open(path)
+		if err != nil {
+			http.Error(w, "attachment unavailable", 500)
 			return
 		}
 		defer reader.Close()

@@ -18,11 +18,11 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
+	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
-	tele "gopkg.in/telebot.v3"
 )
 
-const notificationRichRejected = "Bad Request: can't parse rich message"
+const notificationRichRejected = "RICH_MESSAGE_INVALID"
 
 func drainNotificationQueues(rig *hookRig) {
 	_ = rig.bs.SessionEvents.Dispatch(rigSession, "test:hook-drain", func() error { return nil })
@@ -40,7 +40,7 @@ func notificationRequest(t *testing.T, call tgfake.Call, rich bool, limit int) s
 		if len(body) > 32000 || len(notificationBlocks.FindAllStringIndex(body, -1)) > 500 {
 			t.Fatalf("%s exceeded the rich byte or block budget", call.Method)
 		}
-	} else if call.Params["parse_mode"] != "HTML" || call.Params["rich_message"] != nil ||
+	} else if call.Params["rich_message"] != nil ||
 		strings.Contains(body, "<details>") || strings.Contains(body, "<summary>") {
 		t.Fatalf("%s did not use ordinary HTML", call.Method)
 	}
@@ -60,7 +60,7 @@ func notificationPagesFromTelegram(t *testing.T, rig *hookRig, chatID int64, msg
 	all.WriteString(notificationRequest(t, first, rich, limit))
 	for page := 2; page <= len(entry.Chunks); page++ {
 		before := len(rig.tg.Calls())
-		message := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
+		message := telegram.MessageAt(chatID, msgID)
 		if err := handlers.EditPage(rig.bs, message, entry, page); err != nil {
 			t.Fatalf("edit to page %d: %v", page, err)
 		}
@@ -86,15 +86,16 @@ func TestHookNotify_ToolResultPages(t *testing.T) {
 		{name: "rejected paged edit", reject: true, longResult: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rig := newHookRig(t, "codex")
+			const chatID, msgID = 84, 42
+			rig := newRoutedHookRig(t, "codex", "%900", chatID)
 			rig.bs.ReactionTracker = stores.NewReactionTrackerStore()
 			cap := 600
 			if tc.legacy {
 				cap = 30000
 			}
 			pagingConfig(t, fmt.Sprintf(`{"toolNotifyEnabled":true,"toolNotifyList":["Bash"],"richMaxRunes":%d}`, cap))
-			const chatID, msgID = 84, 42
-			delivered := tgfake.Reply{Result: map[string]interface{}{"message_id": msgID, "chat": map[string]interface{}{"id": chatID}}}
+
+			delivered := tgfake.Sent(int(msgID))
 			rig.tg.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
 				if tc.legacy {
 					return tgfake.Reply{Err: notificationRichRejected}
@@ -123,11 +124,15 @@ func TestHookNotify_ToolResultPages(t *testing.T) {
 			}
 			// The first notification can be reconstructed from the requests to the original message.
 			beforeResult := notificationPagesFromTelegram(t, rig, chatID, msgID, first, !tc.legacy, limit)
-			if !strings.Contains(beforeResult, "arg&lt;&amp;&gt;-START") || !strings.Contains(beforeResult, "ARG-TAIL") ||
+			wantArg := "arg&lt;&amp;&gt;-START"
+			if tc.legacy {
+				wantArg = "arg<&>-START"
+			}
+			if !strings.Contains(beforeResult, wantArg) || !strings.Contains(beforeResult, "ARG-TAIL") ||
 				strings.Count(beforeResult, "参") != strings.Count(args, "参") {
 				t.Fatal("the first ToolUse view lost arguments")
 			}
-			message := &tele.Message{ID: msgID, Chat: &tele.Chat{ID: chatID}}
+			message := telegram.MessageAt(chatID, msgID)
 			// Result failure applies to the result request only.
 			if !tc.reject {
 				if err := handlers.EditPage(rig.bs, message, initial, 1); err != nil {
@@ -135,7 +140,7 @@ func TestHookNotify_ToolResultPages(t *testing.T) {
 				}
 			} else {
 				rig.tg.On("editMessageText", func(map[string]interface{}) tgfake.Reply {
-					return tgfake.Reply{Err: "Bad Request: message to edit not found"}
+					return tgfake.Reply{Err: "MESSAGE_ID_INVALID"}
 				})
 			}
 			prior, _ := rig.bs.Pages.Get(chatID, msgID)
@@ -185,7 +190,7 @@ func TestHookNotify_LongStopPages(t *testing.T) {
 				})
 			}
 			body := "STOP-BEGIN " + strings.Repeat("终", 15000) + " STOP-TAIL"
-			msgID := sendEventNotification(rig.bs, &tele.Chat{ID: 1}, "1", rigSession, "Stop", "proj", "", "%900", body, "", "Agent", 0)
+			msgID := sendEventNotification(rig.bs, int64(1), rigSession, "Stop", "proj", "", "%900", body, "", "Agent", 0)
 			calls := rig.tg.Calls()
 			limit, count := 30000, 1
 			if legacy {
@@ -236,15 +241,15 @@ func newHookNotifyFIFOState(t *testing.T, release <-chan struct{}) (*BotState, h
 	var mu sync.Mutex
 	var calls []notifyFIFOCall
 	cb := hooks.Callbacks{
-		ResolveChat: func(bs *types.BotState, tmuxTarget string) (*tele.Chat, string, int) {
-			return &tele.Chat{ID: 1}, "1", 0
+		ResolveChat: func(bs *types.BotState, tmuxTarget string) (int64, int) {
+			return 1, 0
 		},
-		SendEventNotification: func(bs *types.BotState, chat *tele.Chat, chatID, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) *tele.Message {
+		SendEventNotification: func(bs *types.BotState, chat int64, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int, owners ...telegram.Owner) (int, error) {
 			<-release
 			mu.Lock()
 			calls = append(calls, notifyFIFOCall{event: event, sessionID: sessionID, body: body})
 			mu.Unlock()
-			return nil
+			return 0, nil
 		},
 		TypingLog: func(format string, args ...interface{}) {},
 	}
