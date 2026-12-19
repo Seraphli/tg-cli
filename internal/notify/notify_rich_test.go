@@ -172,15 +172,15 @@ func TestNotificationHeaderFields(t *testing.T) {
 	lines := strings.Split(BuildNotificationText(nd), "\n")
 	if len(lines) != 5 || lines[0] != "🔧 ["+escapeHeaderField(long, 128)+"] "+escapeHeaderField(long, 128) ||
 		lines[1] != "📂 "+escapeHeaderField(long, 320) || lines[2] != "👤 "+escapeHeaderField(long, 128) ||
-		lines[3] != "📟 %7@/tmp/實體&amp;route.sock" || lines[4] != "🖥 "+escapeHeaderField(long, 256) {
-		t.Fatal("notification header lost the shared preview or the full pane route")
+		lines[3] != "📟 %7@/tmp/實體&amp;route.sock" || lines[4] != "🖥 "+strings.Repeat("漢&amp;&lt;&gt;🙂  ", 600) {
+		t.Fatal("notification header lost the full command or pane route")
 	}
 	for _, text := range []string{
 		BuildPermissionText(PermissionData{TmuxTarget: target, CLICommand: long, AgentName: long, ToolName: long}),
 		BuildQuestionText(QuestionData{TmuxTarget: target, CLICommand: long, AgentName: long, ContextUsedPct: -1}),
 	} {
 		if !strings.Contains(text, lines[4]+"\n") || !strings.Contains(text, lines[3]+"\n") {
-			t.Fatal("approval or question metadata did not reuse the command preview and route")
+			t.Fatal("approval or question metadata did not reuse the full command and route")
 		}
 	}
 }

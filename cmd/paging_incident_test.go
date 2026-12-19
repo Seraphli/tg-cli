@@ -136,12 +136,15 @@ const pagingRecorderIDBase = 9000
 // Acknowledgements, body conservation, bounded headers, callback IDs, and send order
 // are checked against the same fake Telegram RPC for each isolated tmux incident.
 func TestPagingIncident(t *testing.T) {
+	t.Setenv("COLUMNS", "80")
 	for _, tc := range []struct {
 		name string
 		raw  bool
 		size int
 	}{
 		{name: "normal", size: 20},
+		{name: "rich_257", size: 209},
+		{name: "raw_257", raw: true, size: 209},
 		{name: "rich_39348", size: 39300},
 		{name: "raw_4248", raw: true, size: 4200},
 	} {
@@ -172,20 +175,25 @@ func TestPagingIncident(t *testing.T) {
 				t.Fatalf("first acknowledgement id=%d, methods=%v", id, tg.Methods())
 			}
 			text := pagingPayload(t, calls[0], !tc.raw, limit)
-			preview := command
-			if tc.size > 20 {
-				preview = command[:255] + "…"
+			oversized := tc.size > 209
+			validHeader := func(text string) bool {
+				if oversized {
+					return !strings.Contains(text, "🖥") && !strings.Contains(text, "📂") && !strings.Contains(text, "[Agent]")
+				}
+				return strings.Contains(text, "🖥 "+command)
 			}
-			if !strings.Contains(text, "🖥 "+preview) || !strings.Contains(text, target) || !strings.Contains(text, "A short update.") {
-				t.Fatalf("incident payload does not preserve the preview, route, and body: %q", text)
+			if !validHeader(text) || !strings.Contains(text, target) || !strings.Contains(text, "A short update.") {
+				t.Fatalf("incorrect command metadata, route, or body: %q", text)
 			}
-			t.Logf("full argv=%d, preview=%d, acknowledged message=%d", len(command), utf8.RuneCountInString(preview), id)
 			if tc.size == 20 {
 				return
 			}
 
 			configure(650)
-			body := strings.Repeat("甲乙丙", 450)
+			body, pageLimit := strings.Repeat("甲乙丙", 450), 650
+			if oversized && tc.raw {
+				body, pageLimit = strings.Repeat("甲乙丙", 1800), 4000
+			}
 			id = notifyEvent(target, "probe", body)
 			const pagedID = pagingRecorderIDBase + 2
 			entry, ok := bs.Pages.Get(1, id)
@@ -196,12 +204,15 @@ func TestPagingIncident(t *testing.T) {
 			}
 			current := calls[1]
 			for i, chunk := range entry.Chunks {
-				out := pagingPayload(t, current, !tc.raw, 650)
-				if !strings.Contains(out, preview) || !strings.Contains(out, target) {
+				out := pagingPayload(t, current, !tc.raw, pageLimit)
+				if !validHeader(out) || !strings.Contains(out, target) {
 					t.Fatalf("page %d lost its snapshot metadata: %q", i+1, out)
 				}
 				nd := notify.NotificationData{Event: "PreToolUse", Project: "probe", AgentName: "Agent",
 					TmuxTarget: target, CLICommand: command, Body: chunk, Page: i + 1, TotalPages: len(entry.Chunks), ContextUsedPct: -1}
+				if oversized {
+					nd.Project, nd.AgentName, nd.CLICommand = "", "", ""
+				}
 				want := notify.BuildNotificationText(nd)
 				if !tc.raw {
 					want = helpers.FinalizeRichHTML(want)
@@ -223,7 +234,11 @@ func TestPagingIncident(t *testing.T) {
 			if got := tags.ReplaceAllString(strings.Join(entry.Chunks, ""), ""); got != body {
 				t.Fatalf("page bodies changed: got %d runes, want %d", utf8.RuneCountInString(got), utf8.RuneCountInString(body))
 			}
+			if !oversized {
+				return
+			}
 
+			body = strings.Repeat("甲乙丙", 450)
 			configure(1)
 			fallbackID := pagedID + (len(entry.Chunks) - 1) + 1
 			start := len(tg.Calls())

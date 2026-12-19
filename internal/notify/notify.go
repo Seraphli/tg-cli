@@ -1307,7 +1307,8 @@ func buildHeader(firstLine string, h HeaderInfo) []string {
 		lines = append(lines, fmt.Sprintf("📊 Context: %d%% (%s/%s)", h.ContextUsedPct, usedStr, totalStr))
 	}
 	if h.CLICommand != "" {
-		lines = append(lines, "🖥 "+escapeHeaderField(h.CLICommand, 256))
+		cmd := strings.NewReplacer("\r", " ", "\n", " ").Replace(h.CLICommand)
+		lines = append(lines, "🖥 "+markdown.EscapeHTML(cmd))
 	}
 	return lines
 }

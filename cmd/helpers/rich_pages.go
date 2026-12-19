@@ -245,8 +245,9 @@ func fittingSourceEnd(cuts []sourceCut, start int, check func(int) error) (int, 
 	if best == last {
 		return best, nil
 	}
+	floor := cuts[best].offset - (cuts[best].offset-cuts[start].offset)/5
 	line := 0
-	for end := best; end >= first; end-- {
+	for end := best; end >= first && cuts[end].offset >= floor; end-- {
 		if cuts[end].priority == paragraphCut && check(end) == nil {
 			return end, nil
 		}

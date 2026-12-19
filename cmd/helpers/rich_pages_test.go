@@ -14,6 +14,24 @@ import (
 	"github.com/Seraphli/tg-cli/internal/notify"
 )
 
+func TestOversizedCommandHeader(t *testing.T) {
+	original := notify.NotificationData{Event: "ToolUse", ToolName: "Read", TmuxTarget: "%7",
+		ContextUsedPct: -1, Body: "body-tail", CLICommand: "node " + strings.Repeat("x", 33000)}
+	const want = "🔧 Read\n📟 %7\n\nbody-tail"
+	data := original
+	if !FitsRichNotification(&data, 0) || data.CLICommand != "" || notify.BuildNotificationText(data) != want {
+		t.Fatal("single-page fallback failed to drop the command and preserve the notification")
+	}
+	entry, err := BuildNotificationPages(original, PageRich, 0)
+	if err != nil || entry == nil || len(entry.Chunks) != 1 || entry.CLICommand != "" {
+		t.Fatalf("expected one page without the oversized command, err = %v", err)
+	}
+	view, _, err := NotificationPageView(entry, PageRich)
+	if err != nil || view != want || CheckRichPageHTML(view, 0) != nil {
+		t.Fatalf("invalid fallback page: %q, err = %v", view, err)
+	}
+}
+
 func TestCompactDetailsPages(t *testing.T) {
 	for limit, tail := range map[int]string{300: "", 600: "\n\nmore\nlast", 30000: ""} {
 		command := "printf " + strings.Repeat("\u7532🙂<&", min(limit/2, 2200)) + tail
@@ -55,6 +73,29 @@ func TestCompactDetailsPages(t *testing.T) {
 	}
 	if _, err := BuildSourcePages("<details><summary>Tool</summary>x</details>", PageHTML, PageRich, 40, unwrappedSourcePage); !errors.Is(err, ErrRichPageLimit) {
 		t.Fatal("accepted an empty fragment instead of rejecting an unfittable tool")
+	}
+}
+
+func TestSourcePageFill(t *testing.T) {
+	tail := strings.Repeat("a", 3272) + "\n\n" + strings.Repeat("b", 323) + "\n" + strings.Repeat("c", 1000)
+	for _, tc := range []struct {
+		name, source string
+		want         int
+	}{
+		{"long", strings.Repeat("a", 99) + "\n" + strings.Repeat("b", 7900), 4096},
+		{"mixed", "甲乙" + tail, 3280},
+		{"ascii", "ab" + tail, 3600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pages, err := BuildSourcePages(tc.source, PagePlainText, PageLegacy, 0, unwrappedSourcePage)
+			if err != nil || len(pages) != 2 {
+				t.Fatalf("got %d pages, want 2, err = %v", len(pages), err)
+			}
+			if pages[0].Start != 0 || pages[0].End != tc.want || pages[1].Start != tc.want ||
+				pages[1].End != len(tc.source) || pages[0].HTML+pages[1].HTML != tc.source {
+				t.Fatalf("expected lossless split at byte %d, got %d", tc.want, pages[0].End)
+			}
+		})
 	}
 }
 

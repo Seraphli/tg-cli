@@ -108,7 +108,7 @@ func TestPageCallbackTransportsShareLiteralView(t *testing.T) {
 }
 
 func TestPageCallbackG2RepagesOnlyAfterAnOversizedPage(t *testing.T) {
-	setPaginationConfig(t, 12000, 12000)
+	setPaginationConfig(t, 4400, 4400)
 	server := tgfake.New(t)
 	const msgID = 854
 	server.On("sendRichMessage", func(map[string]interface{}) tgfake.Reply {
@@ -129,12 +129,13 @@ func TestPageCallbackG2RepagesOnlyAfterAnOversizedPage(t *testing.T) {
 	handlers.RegisterCallbackHandlers(bs)
 	mux := http.NewServeMux()
 	registerPagination(mux, bs)
-	content := "原始开头\n\n" + strings.Repeat("甲<&>乙", 2500) + "\n\n原始末尾"
+	content := strings.Repeat("a", 3800) + "原始开头\n\n" + strings.Repeat("甲<&>乙", 2500) + "\n\n原始末尾"
 	if err := helpers.SendPagedForward(bs.Bot, chat, "Forward\n", content, bs.Pages, ""); err != nil {
 		t.Fatal(err)
 	}
 	initial, _ := bs.Pages.Get(chat, msgID)
 	if initial == nil || len(initial.Chunks) < 3 || len(initial.Source.Ends) != len(initial.Chunks) ||
+		utf8.RuneCountInString(helpers.CollapsiblePageHTML(initial, initial.Chunks[0])) > 4096 ||
 		utf8.RuneCountInString(helpers.CollapsiblePageHTML(initial, initial.Chunks[1])) <= 4096 {
 		t.Fatal("fixture needs a short first page and an oversized interior page")
 	}
