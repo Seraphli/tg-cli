@@ -223,7 +223,11 @@ func getWithUpgradeReconnect(ctx context.Context, apiURL, token string) (*http.R
 			return nil, err
 		}
 		fmt.Fprintln(os.Stderr, "Service upgrading, reconnecting...")
-		time.Sleep(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
 	}
 }
 

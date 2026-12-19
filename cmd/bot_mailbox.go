@@ -875,6 +875,10 @@ func registerMailboxAPI(mux *http.ServeMux, bs *BotState) {
 			json.NewEncoder(w).Encode(map[string]any{"messages": msgs})
 		case <-r.Context().Done():
 			mailbox.cancelReceive(name, ch)
+			// Abort the poll so upgrading clients retry the GET.
+			if config.UpgradeFlagActive() {
+				panic(http.ErrAbortHandler)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "timeout"})
 		}

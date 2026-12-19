@@ -427,6 +427,10 @@ func registerSession(mux *http.ServeMux, bs *types.BotState) {
 			json.NewEncoder(w).Encode(evt)
 		case <-r.Context().Done():
 			bs.SessionWatch.Cancel(name, ch)
+			// Abort the poll so upgrading clients retry the GET.
+			if config.UpgradeFlagActive() {
+				panic(http.ErrAbortHandler)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "timeout"})
 		}
