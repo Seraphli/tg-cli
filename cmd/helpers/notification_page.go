@@ -42,19 +42,16 @@ func notificationPageText(data notify.NotificationData, body string, number, tot
 // FitsRichNotification checks whether a complete notification can stay on one
 // page, omitting optional metadata if the header itself exhausts the budget.
 func FitsRichNotification(data *notify.NotificationData, richMax int) bool {
-	fits := func() bool {
-		return CheckRichPageHTML(notificationPageText(*data, data.Body, 1, 1), richMax) == nil
-	}
-	if fits() {
-		return true
-	}
-	// Leave room for the page numbers, the body seam, and the first text atom.
 	upper := utf8.RuneCountInString(data.Body) + 1
-	if CheckRichPageHTML(notificationPageText(*data, "x", upper, upper), richMax) == nil {
-		return false
+	for {
+		if CheckRichPageHTML(notificationPageText(*data, data.Body, 1, 1), richMax) == nil {
+			return true
+		}
+		// Keep this header if a numbered page can hold the first text atom.
+		if CheckRichPageHTML(notificationPageText(*data, "x", upper, upper), richMax) == nil || !data.ReduceOptionalMetadata() {
+			return false
+		}
 	}
-	data.ClearOptionalMetadata()
-	return fits()
 }
 
 // BuildNotificationPages preserves the raw source and sizes the complete wrapped pages.
@@ -72,12 +69,11 @@ func BuildNotificationPages(data notify.NotificationData, format PageFormat, ric
 		})
 	}
 	pages, err := build()
-	if err != nil {
-		data.ClearOptionalMetadata()
+	for err != nil && data.ReduceOptionalMetadata() {
 		pages, err = build()
-		if err != nil {
-			return nil, err
-		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	chunks, ends := make([]string, len(pages)), make([]int, len(pages))
 	for i, page := range pages {

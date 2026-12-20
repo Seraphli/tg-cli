@@ -14,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
+	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
 
@@ -25,6 +27,39 @@ func postCompactPageTool(rig *hookRig, id, path string) {
 		"tool_name": "Read", "tool_use_id": id, "tool_input": map[string]string{"file_path": path},
 	})
 	drainNotificationQueues(rig)
+}
+
+func TestCompactToolHeaderBudget(t *testing.T) {
+	base := notify.NotificationData{Event: "CompactTool", AgentName: "Agent", Project: "probe", TmuxTarget: "%15",
+		CLICommand: strings.Repeat("x", 40000), ContextUsedPct: 25, ContextUsedTokens: 25000, ContextWindowSize: 100000}
+	t.Run("merge", func(t *testing.T) {
+		nd := base
+		nd.Body = notify.BuildCompactToolDetails("Read", json.RawMessage(`{"file_path":"FIRST"}`), "", 0) + "\n" +
+			notify.BuildCompactToolDetails("Read", json.RawMessage(`{"file_path":"SECOND"}`), "", 0)
+		if !helpers.FitsRichNotification(&nd, 700) {
+			t.Fatal("short tool details did not merge")
+		}
+		text := helpers.FinalizeRichHTMLWithID(notify.BuildNotificationText(nd), 73)
+		header, body, ok := strings.Cut(text, "</details>")
+		if !ok || !strings.Contains(header, "[Agent]") || !strings.Contains(header, "<details><summary>📋 C:25%") ||
+			!strings.Contains(header, "🆔 #73") || !strings.Contains(header, "📂 probe") || !strings.Contains(header, "📟 %15") ||
+			strings.Contains(text, "🖥") || !strings.Contains(body, "FIRST") || strings.Index(body, "SECOND") <= strings.Index(body, "FIRST") {
+			t.Fatalf("lost folded metadata or tool order: %.700q", text)
+		}
+	})
+	t.Run("fallback", func(t *testing.T) {
+		nd := base
+		nd.Project, nd.Body = strings.Repeat("p", 320), "read file"
+		entry, err := helpers.BuildNotificationPages(nd, helpers.PageRich, 300)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, _, err := helpers.NotificationPageView(entry, helpers.PageRich)
+		if err != nil || !strings.Contains(text, "Tool Activity") || !strings.Contains(text, "📟 %15") ||
+			!strings.Contains(text, nd.Body) || strings.ContainsAny(text, "📂📊🖥") || strings.Contains(text, "[Agent]") {
+			t.Fatalf("invalid minimal notification: %q, %v", text, err)
+		}
+	})
 }
 
 func TestCompactTool_FinalPageBudget(t *testing.T) {

@@ -39,11 +39,16 @@ func streamPageText(intent stores.StreamRenderIntent, page helpers.SourcePage, n
 	return notify.BuildNotificationText(nd)
 }
 
-func buildStreamPages(intent stores.StreamRenderIntent, offset, prefix int, format helpers.PageFormat) ([]helpers.SourcePage, error) {
-	return helpers.BuildSourcePagesFrom(intent.Text, offset, helpers.PageMarkdown, format, intent.RichMax,
-		func(page helpers.SourcePage, number, total int) string {
-			return streamPageText(intent, page, prefix+number, prefix+total)
-		})
+func buildStreamPages(intent *stores.StreamRenderIntent, offset, prefix int, format helpers.PageFormat) ([]helpers.SourcePage, error) {
+	for {
+		pages, err := helpers.BuildSourcePagesFrom(intent.Text, offset, helpers.PageMarkdown, format, intent.RichMax,
+			func(page helpers.SourcePage, number, total int) string {
+				return streamPageText(*intent, page, prefix+number, prefix+total)
+			})
+		if err == nil || !intent.Header.ReduceOptionalMetadata() {
+			return pages, err
+		}
+	}
 }
 
 func streamOwner(sid string, e *stores.StreamEntry) telegram.Owner {
@@ -261,11 +266,7 @@ func renderStreamChunks(bs *BotState, sessionID string, j flushJob, beforeAppend
 			}
 			format = helpers.PageLegacy
 			offset := pages[0].Start
-			pages, err = buildStreamPages(intent, offset, i, format)
-			if err != nil {
-				intent.Header.ClearOptionalMetadata()
-				pages, err = buildStreamPages(intent, offset, i, format)
-			}
+			pages, err = buildStreamPages(&intent, offset, i, format)
 			if err == nil {
 				continue
 			}
@@ -740,12 +741,7 @@ func planStreamPages(bs *BotState, sessionID string, e *stores.StreamEntry, inte
 			intent.Header.ContextWindowSize = usage.WindowSize
 		}
 	}
-	pages, err := buildStreamPages(*intent, 0, 0, helpers.PageRich)
-	if err != nil {
-		intent.Header.ClearOptionalMetadata()
-		pages, err = buildStreamPages(*intent, 0, 0, helpers.PageRich)
-	}
-	return pages, err
+	return buildStreamPages(intent, 0, 0, helpers.PageRich)
 }
 
 // Called after archive completion, before RunRecovery releases its claim.

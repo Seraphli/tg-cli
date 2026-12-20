@@ -26,40 +26,56 @@ import (
 func incidentPane(t *testing.T, argumentSize int) string {
 	t.Helper()
 	dir := t.TempDir()
-	sock := filepath.Join(dir, "tmux.sock")
 	argument := filepath.Join(dir, "argument.txt")
-	script := filepath.Join(dir, "pane.sh")
 	if err := os.WriteFile(argument, []byte(strings.Repeat("x", argumentSize)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	body := `#!/bin/sh
-/usr/bin/python3 -c 'import time; time.sleep(90)' "$(cat "$1")" &
-child=$!
-trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; exit' HUP INT TERM
-wait "$child"
-`
-	if err := os.WriteFile(script, []byte(body), 0600); err != nil {
-		t.Fatal(err)
-	}
-	out, err := exec.Command("tmux", "-S", sock, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}",
-		"-s", "paging-incident", "/bin/sh", script, argument).CombinedOutput()
+	return privateIncidentPane(t, dir, "/bin/sh", "-c", `exec /usr/bin/python3 -c 'import time; time.sleep(90)' "$(cat "$1")"`, "sh", argument)
+}
+
+func privateIncidentPane(t *testing.T, dir string, argv ...string) string {
+	t.Helper()
+	sock := filepath.Join(dir, "tmux.sock")
+	args := []string{"-S", sock, "-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id} #{pane_pid}", "-c", dir}
+	out, err := exec.Command("tmux", append(args, argv...)...).CombinedOutput()
 	if err != nil {
 		t.Fatalf("private tmux: %v: %s", err, out)
 	}
 	t.Cleanup(func() { _ = exec.Command("tmux", "-S", sock, "kill-server").Run() })
-	target := strings.TrimSpace(string(out)) + "@" + sock
+	pane, pid, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
 	for i := 0; i < 100; i++ {
-		command := helpers.GetPaneCLICommand(target)
-		if strings.Contains(command, "python3 -c import time") && len(command) == argumentSize+48 {
-			return target
+		if argv[0] == "/bin/sh" {
+			comm, _ := exec.Command("ps", "-p", pid, "-o", "comm=").Output()
+			if strings.TrimSpace(string(comm)) == "python3" {
+				return pane + "@" + sock
+			}
+		} else if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+			return pane + "@" + sock
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	capture, _ := exec.Command("tmux", "-S", sock, "capture-pane", "-p", "-t", strings.Split(target, "@")[0]).CombinedOutput()
-	pid, _ := exec.Command("tmux", "-S", sock, "display-message", "-p", "-t", strings.Split(target, "@")[0], "#{pane_pid}").CombinedOutput()
-	command := helpers.GetPaneCLICommand(target)
-	t.Fatalf("private pane has pid %q, command length=%d and capture %q", strings.TrimSpace(string(pid)), len(command), strings.TrimSpace(string(capture)))
+	capture, _ := exec.Command("tmux", "-S", sock, "capture-pane", "-p", "-t", pane).CombinedOutput()
+	t.Fatalf("private pane pid %s not ready: %s", pid, capture)
 	return ""
+}
+
+func TestPaneCommandSelection(t *testing.T) {
+	const ready = `import time; open("ready","w").close(); time.sleep(90)`
+	t.Run("direct", func(t *testing.T) {
+		argv := []string{"/usr/bin/python3", "-c", `import subprocess,sys; subprocess.run([sys.executable,"-c",sys.argv[1],"x"*40000+"TOOL"+"-TAIL"])`, ready, "main  tail"}
+		target := privateIncidentPane(t, t.TempDir(), argv...)
+		if got := helpers.GetPaneCLICommand(target); got != strings.Join(argv, " ") {
+			t.Fatalf("wrong direct command: %.300q", got)
+		}
+	})
+	t.Run("wrapper", func(t *testing.T) {
+		argv := []string{"/usr/bin/python3", "-c", ready, "foreground-tail"}
+		cmd := []string{"/bin/zsh", "-flic", `sleep 90 & /bin/sh -c '"$@" & wait' sh "$@"; :`, "zsh"}
+		target := privateIncidentPane(t, t.TempDir(), append(cmd, argv...)...)
+		if got := helpers.GetPaneCLICommand(target); got != strings.Join(argv, " ") {
+			t.Fatalf("wrong foreground command: %q", got)
+		}
+	})
 }
 
 func pagingConfig(t *testing.T, content string) {
@@ -178,7 +194,7 @@ func TestPagingIncident(t *testing.T) {
 			oversized := tc.size > 209
 			validHeader := func(text string) bool {
 				if oversized {
-					return !strings.Contains(text, "🖥") && !strings.Contains(text, "📂") && !strings.Contains(text, "[Agent]")
+					return !strings.Contains(text, "🖥") && strings.Contains(text, "📂 probe") && strings.Contains(text, "[Agent]")
 				}
 				return strings.Contains(text, "🖥 "+command)
 			}
@@ -211,7 +227,7 @@ func TestPagingIncident(t *testing.T) {
 				nd := notify.NotificationData{Event: "PreToolUse", Project: "probe", AgentName: "Agent",
 					TmuxTarget: target, CLICommand: command, Body: chunk, Page: i + 1, TotalPages: len(entry.Chunks), ContextUsedPct: -1}
 				if oversized {
-					nd.Project, nd.AgentName, nd.CLICommand = "", "", ""
+					nd.CLICommand = ""
 				}
 				want := notify.BuildNotificationText(nd)
 				if !tc.raw {
@@ -387,6 +403,9 @@ func TestPagingIncidentStreamAndTool(t *testing.T) {
 	var delivered strings.Builder
 	for i, call := range gotCalls {
 		out := pagingPayload(t, call, true, 30000)
+		if !strings.Contains(out, "📂 probe") || strings.Contains(out, "🖥") {
+			t.Fatalf("stream chunk %d lost its project or kept the oversized command", i+1)
+		}
 		if call.Method != "sendRichMessage" || !strings.Contains(out, target) || !strings.Contains(out, fmt.Sprintf("(%d/3)", i+1)) {
 			t.Fatalf("stream chunk %d has incorrect route, order or method", i+1)
 		}

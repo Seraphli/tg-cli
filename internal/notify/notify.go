@@ -1476,13 +1476,30 @@ func NotificationBodyBudget(data *NotificationData, configured int, rich bool) i
 	if budget >= minBody {
 		return budget
 	}
-	data.ClearOptionalMetadata()
+	for data.ReduceOptionalMetadata() {
+		budget = defaultLimit - HeaderLen(*data) - margin
+		if budget >= minBody {
+			return budget
+		}
+	}
 	data.ToolName = ""
 	budget = defaultLimit - HeaderLen(*data) - margin
 	if budget < minBody {
 		return 0
 	}
 	return budget
+}
+
+// ReduceOptionalMetadata drops the command before the remaining optional fields.
+// It reports whether the caller should retry with the smaller header.
+func (data *NotificationData) ReduceOptionalMetadata() bool {
+	if data.CLICommand != "" {
+		data.CLICommand = ""
+		return true
+	}
+	before := *data
+	data.ClearOptionalMetadata()
+	return *data != before
 }
 
 // ClearOptionalMetadata omits ancillary header fields while retaining the status, tool, and pane.
