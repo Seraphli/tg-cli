@@ -270,48 +270,10 @@ func ExecuteLaunch(bs *types.BotState, bot *telegram.Client, chatID int64, state
 		return
 	}
 	if launchAGY {
-		defer DeleteLaunchState(state.UUID)
-		bs.LaunchPending.Delete(stores.MessageKey(state.ChatID, state.MsgID))
-		err := helpers.WaitAGYReady(target, state.WorkDir, "", true)
-		if err == nil {
-			var id string
-			id, err = helpers.RegisterAGYPane(bs.SessionState, target)
-			if err == nil && state.AgentName != "" {
-				bs.SessionState.SetName(id, state.AgentName)
-			}
-		}
-		msg := "Antigravity is ready."
-		if err != nil {
-			msg = "❌ " + markdown.EscapeHTML(err.Error())
-		}
-		msg += "\n📟 " + paneID
-		helpers.RetrySend(bot, chatID, msg, launchSendOpts(state))
+		finishAGYLaunch(bs, bot, chatID, state, target, paneID)
 		return
 	}
-	go func() {
-		time.Sleep(5 * time.Second)
-		backend := helpers.DetectBackend(injector.FormatTarget(target))
-		if backend != "cc" && backend != "codex" {
-			return
-		}
-		content, err := injector.CapturePane(target)
-		if err != nil {
-			logger.Error(fmt.Sprintf("executeLaunch: CapturePane failed: pane=%s err=%v", paneID, err))
-			return
-		}
-		lower := strings.ToLower(content)
-		if backend == "cc" && strings.Contains(lower, "yes, i trust this folder") {
-			logger.Info(fmt.Sprintf("executeLaunch: trust dialog detected, selecting 'Yes, I trust this folder': pane=%s", paneID))
-			injector.SendKeys(target, "Down")
-			time.Sleep(500 * time.Millisecond)
-			if helpers.DetectBackend(injector.FormatTarget(target)) == "cc" {
-				injector.SendKeys(target, "Enter")
-			}
-		} else if backend == "codex" && strings.Contains(lower, "yes, continue") {
-			logger.Info(fmt.Sprintf("executeLaunch: Codex continue dialog detected, sending Enter: pane=%s", paneID))
-			injector.SendKeys(target, "Enter")
-		}
-	}()
+	go checkLaunchDialog(target, paneID)
 	msg := fmt.Sprintf("🚀 Session launched\n📦 %s\n📟 %s\n📂 %s\n💻 %s", markdown.EscapeHTML(state.SessionName), markdown.EscapeHTML(paneID), markdown.EscapeHTML(state.WorkDir), markdown.EscapeHTML(cmd))
 	helpers.RetrySend(bot, chatID, msg, launchSendOpts(state))
 	logger.Info(fmt.Sprintf("executeLaunch: done session=%s pane=%s workdir=%s cmd=%s", state.SessionName, paneID, state.WorkDir, cmd))
@@ -473,4 +435,29 @@ func RefreshDirBrowser(bot *telegram.Client, msg *tg.Message, state *LaunchState
 	text := fmt.Sprintf("📂 Select working directory\nCurrent: %s\n(%d subdirectories)\n\n💡 Click 📁 to enter a folder, ✅ to select current directory, or reply with an absolute path.", markdown.EscapeHTML(state.BrowsePath), len(dirs))
 	helpers.RetryEdit(bot, msg, text, helpers.SendOpts{HTML: true, Markup: kb})
 	writeLaunchState(state)
+}
+
+func checkLaunchDialog(target injector.TmuxTarget, paneID string) {
+	time.Sleep(5 * time.Second)
+	backend := helpers.DetectBackend(injector.FormatTarget(target))
+	if backend != "cc" && backend != "codex" {
+		return
+	}
+	content, err := injector.CapturePane(target)
+	if err != nil {
+		logger.Error(fmt.Sprintf("executeLaunch: CapturePane failed: pane=%s err=%v", paneID, err))
+		return
+	}
+	lower := strings.ToLower(content)
+	if backend == "cc" && strings.Contains(lower, "yes, i trust this folder") {
+		logger.Info(fmt.Sprintf("executeLaunch: trust dialog detected, selecting 'Yes, I trust this folder': pane=%s", paneID))
+		injector.SendKeys(target, "Down")
+		time.Sleep(500 * time.Millisecond)
+		if helpers.DetectBackend(injector.FormatTarget(target)) == "cc" {
+			injector.SendKeys(target, "Enter")
+		}
+	} else if backend == "codex" && strings.Contains(lower, "yes, continue") {
+		logger.Info(fmt.Sprintf("executeLaunch: Codex continue dialog detected, sending Enter: pane=%s", paneID))
+		injector.SendKeys(target, "Enter")
+	}
 }

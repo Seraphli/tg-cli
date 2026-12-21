@@ -209,3 +209,27 @@ func refreshAGYContext(sessionID, tmuxTarget, transcriptPath string, anchor help
 		_ = helpers.WriteAGYContextEstimate(sessionID, usage, since)
 	}
 }
+
+func normalizeAGYTarget(p *helpers.HookPayload) bool {
+	target, err := injector.ParseTarget(p.TmuxTarget)
+	socket, socketErr := injector.ManagedSocket()
+	if err != nil || socketErr != nil || target.Socket != socket || !helpers.ValidAGYID(p.SessionID) {
+		return false
+	}
+	p.TmuxTarget = injector.FormatTarget(target)
+	return true
+}
+
+func registerAGYHookSession(bs *types.BotState, p *helpers.HookPayload, event string) (bool, error) {
+	_, liveID := helpers.AGYTitleState(helpers.GetPaneTitle(p.TmuxTarget))
+	knownID, _ := bs.SessionState.FindByTarget(p.TmuxTarget)
+	if helpers.GetPaneCommand(p.TmuxTarget) != "agy" ||
+		(liveID != "" && liveID != p.SessionID) ||
+		(liveID == "" && knownID != p.SessionID && event != "SessionStart") {
+		return false, nil
+	}
+	if err := bs.SessionState.RegisterAGY(p.SessionID, p.TmuxTarget, p.CWD, p.TranscriptPath); err != nil {
+		return false, err
+	}
+	return true, nil
+}

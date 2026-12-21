@@ -507,3 +507,11 @@ func SwitchAGYMode(target injector.TmuxTarget, desired string) (string, error) {
 	})
 	return mode, err
 }
+
+// IsAGYCompactCommand reports whether text starts with the AGY /compact command.
+func IsAGYCompactCommand(text string) bool {
+	if !strings.HasPrefix(text, "/compact") {
+		return false
+	}
+	return strings.Fields(text)[0] == "/compact"
+}
