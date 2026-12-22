@@ -48,8 +48,8 @@ func newAGYEventTest(t *testing.T) *agyEventTest {
 	h := &agyEventTest{bs: bs, server: server, payload: p}
 	h.cb = Callbacks{
 		TypingLog: func(string, ...interface{}) {},
-		SendEventNotification: func(_ *types.BotState, _ int64, _, event, _, _, _, body, _, _ string, _ int, _ ...telegram.Owner) (int, error) {
-			h.notices = append(h.notices, agyEventNotice{event, body})
+		SendEventNotification: func(_ *types.BotState, _ int64, _ string, nd notify.NotificationData, _ int, _ ...telegram.Owner) (int, error) {
+			h.notices = append(h.notices, agyEventNotice{nd.Event, nd.Body})
 			return len(h.notices), nil
 		},
 	}

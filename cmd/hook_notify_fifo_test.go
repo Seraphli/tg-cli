@@ -18,6 +18,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
+	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
 )
@@ -244,10 +245,10 @@ func newHookNotifyFIFOState(t *testing.T, release <-chan struct{}) (*BotState, h
 		ResolveChat: func(bs *types.BotState, tmuxTarget string) (int64, int) {
 			return 1, 0
 		},
-		SendEventNotification: func(bs *types.BotState, chat int64, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int, owners ...telegram.Owner) (int, error) {
+		SendEventNotification: func(bs *types.BotState, chat int64, sessionID string, nd notify.NotificationData, topicID int, owners ...telegram.Owner) (int, error) {
 			<-release
 			mu.Lock()
-			calls = append(calls, notifyFIFOCall{event: event, sessionID: sessionID, body: body})
+			calls = append(calls, notifyFIFOCall{event: nd.Event, sessionID: sessionID, body: nd.Body})
 			mu.Unlock()
 			return 0, nil
 		},

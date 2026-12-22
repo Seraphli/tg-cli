@@ -48,6 +48,7 @@ export default function (pi) {
 
   function common(ctx) {
     const sm = ctx.sessionManager;
+    const model = ctx.model;
     const cwd = (sm && sm.getCwd && sm.getCwd()) || process.cwd() || "";
     const parts = cwd.split("/").filter(Boolean);
     return {
@@ -56,6 +57,9 @@ export default function (pi) {
       project: parts.length ? parts[parts.length - 1] : "",
       transcript_path: (sm && sm.getSessionFile && sm.getSessionFile()) || "",
       backend: "pi",
+      model: model?.id,
+      model_name: model?.name,
+      thinking_level: pi.getThinkingLevel(),
       tmux_target: tmuxTarget(),
     };
   }

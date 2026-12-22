@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Seraphli/tg-cli/internal/archive"
 	"github.com/Seraphli/tg-cli/internal/logger"
@@ -42,6 +43,39 @@ func TestFinalizeRichHTML(t *testing.T) {
 	}
 	if FinalizeRichHTML(in) != got {
 		t.Errorf("FinalizeRichHTML must be deterministic for the same input")
+	}
+}
+
+func TestRuntimeSelectionHeaders(t *testing.T) {
+	render := func(p HookPayload) string {
+		return FinalizeRichHTMLWithID(notify.BuildNotificationText(notify.NotificationData{
+			Event: "Stop", Project: "demo", TmuxTarget: "%3", Runtime: p.DirectRuntime(nil), ContextUsedPct: -1,
+		}), 42)
+	}
+	for _, selection := range []struct{ model, name, level, title, expanded string }{
+		{"big-pickle", "", "low", "big-pickle L", "big-pickle"},
+		{"big-pickle", "Big Pickle", "low", "Big Pickle L", "Big Pickle"},
+		{"deepseek-v4.1-flash-free", "", "high", "deepseek-v4.1-fla… H", "deepseek-v4.1-flash-free"},
+		{"deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash Free", "high", "DeepSeek V4.1 Fla… H", "DeepSeek V4.1 Flash Free"},
+	} {
+		model, _ := json.Marshal(selection.model)
+		level, _ := json.Marshal(selection.level)
+		p := HookPayload{Backend: "pi", Model: model, ThinkingLevel: level, PermissionMode: json.RawMessage(`"plan"`)}
+		if selection.name != "" {
+			p.ModelName, _ = json.Marshal(selection.name)
+		}
+		got := render(p)
+		if !utf8.ValidString(got) || !strings.Contains(got, "<summary>📋 "+selection.title+"</summary>") ||
+			!strings.Contains(got, "🤖 Model: "+selection.expanded+" · Effort: "+selection.level+"<br>") || strings.Contains(got, "🔒") {
+			t.Fatalf("Pi selection %s lost full model or level: %s", selection.model, got)
+		}
+	}
+	got := render(HookPayload{Backend: "agy", AGYRuntime: notify.RuntimeInfo{
+		Model: "Gemini 4 Neon (XHigh)", Effort: "xhigh", PermissionMode: "acceptEdits",
+	}})
+	if !strings.Contains(got, "<summary>📋 Gemini 4 Neon xH</summary>") ||
+		!strings.Contains(got, "🤖 Model: Gemini 4 Neon (XHigh) · Effort: xhigh<br>🔒 Permission Mode: acceptEdits<br></details>") {
+		t.Fatalf("AGY lost display name, effort or permission: %s", got)
 	}
 }
 

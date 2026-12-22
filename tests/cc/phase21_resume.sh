@@ -30,12 +30,17 @@ if [ "${E2E_CONTEXT_CHECK:-}" = 1 ]; then
   cp "$CC_NATIVE" "$CONTEXT_EVIDENCE/cc-startup-native.json"
   jq -e '.context_window | .used_percentage == null and
     .current_usage == null and (.total_input_tokens // 0) == 0' "$CC_NATIVE" >/dev/null || fail 'CC startup did not have an empty window'
+  START_HOOK=$(tail -n "+$((LOG_BEFORE + 1))" "$LOG_FILE" | jq -Rces --arg id "$(jq -er '.session_id' "$CC_NATIVE")" '
+    split("\n") | map(select(contains("Raw hook payload [SessionStart]: ")) |
+      split("Raw hook payload [SessionStart]: ")[1] | fromjson | select(.session_id == $id)) | last') ||
+    fail 'CC startup hook is missing'
   e2e_tg_receipts_since "$LOG_BEFORE" | jq -ces --arg chat "$DEFAULT_CHAT_ID" '
     map(select(.ok and (.result.chat.id | tostring) == $chat and
       (.request.rich_message.html // "" | contains("🟢 Session Started")))) | last |
-    select(.result.rich_message.blocks[1].title == "📋 Session" and
-      (.request.rich_message.html | contains("📊 Context:") | not))' > "$CONTEXT_EVIDENCE/cc-startup-receipt.json" ||
+    select(.request.rich_message.html | contains("📊 Context:") | not)' > "$CONTEXT_EVIDENCE/cc-startup-receipt.json" ||
     fail 'CC startup notification did not show missing usage'
+  context_validate startup "$START_HOOK" "" "$CONTEXT_EVIDENCE/cc-startup-receipt.json" ||
+    fail 'CC startup header differs from the hook model or contains usage'
 fi
 
 pane_log "[resume] BEFORE warmup inject"

@@ -86,12 +86,13 @@ func sendQuestionDescriptions(bot *telegram.Client, chat int64, topicID int, sou
 	owner.Kind = "description"
 	offset, delivered := 0, 0
 	for offset < len(source) {
-		pages, err := helpers.BuildSourcePagesFrom(source, offset, helpers.PageHTML, format, richMax, func(page helpers.SourcePage, number, _ int) string {
-			return page.HTML + fmt.Sprintf("\n\n📄 %d", delivered+number)
+		pages, selected, err := helpers.BuildCardPages(source, offset, format, richMax, func(number, _ int) string {
+			return fmt.Sprintf("\n\n📄 %d", delivered+number)
 		})
 		if err != nil {
 			return format, err
 		}
+		source = selected
 		for _, page := range pages {
 			var sent int
 			var id int64
@@ -172,6 +173,7 @@ func sendPermissionCard(bs *types.BotState, sessionID, uuid string, chat int64, 
 		if err := helpers.BuildPermissionPages(entry, helpers.PageLegacy, 0); err != nil {
 			return stores.SendResult{MainErr: fmt.Errorf("paginate PermissionRequest: %w", err)}
 		}
+		owner.PermissionSource = ""
 		if len(entry.Chunks) > 1 {
 			owner.PermissionSource = entry.Source.Raw
 		}

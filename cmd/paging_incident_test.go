@@ -15,6 +15,7 @@ import (
 
 	"github.com/Seraphli/tg-cli/cmd/handlers"
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/notify"
@@ -148,6 +149,148 @@ func pagingClick(t *testing.T, bs *BotState, call tgfake.Call, messageID, page i
 // The hook rig allocates IDs for each send and edit, starting just above this base.
 // Callback acknowledgements do not consume IDs.
 const pagingRecorderIDBase = 9000
+
+// Validate the outbound request only. tgfake acknowledges sends without Telegram's rendered blocks.
+func validateOutboundHeader(t *testing.T, text, backend, native, marker, usage, wantFailure string) {
+	t.Helper()
+	cmd := exec.Command("bash", "-ec", `source ../tests/common/context_usage.sh; context_validate "$@"`,
+		"validator", backend, native, marker, "", usage)
+	cmd.Env = append(os.Environ(), "E2E_CONTEXT_EVIDENCE="+t.TempDir())
+	cmd.Stdin = strings.NewReader(text)
+	out, err := cmd.CombinedOutput()
+	if (err != nil) != (wantFailure != "") || !strings.Contains(string(out), wantFailure) {
+		t.Fatalf("shared header validator: %v, expected failure %q: %s", err, wantFailure, out)
+	}
+}
+
+func TestCodexRuntimeSwitch(t *testing.T) {
+	target := incidentPane(t, 20)
+	rig := newHookRigAt(t, "codex", target)
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", t.TempDir())
+	sessions := filepath.Join(home, "sessions", "2026", "12", "23")
+	if err := os.MkdirAll(sessions, 0700); err != nil {
+		t.Fatal(err)
+	}
+	catalog := `{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3-Astra"}]}`
+	if err := os.WriteFile(filepath.Join(home, "models_cache.json"), []byte(catalog), 0600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.CreateTemp(sessions, "rollout-*.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	rig.bs.SessionState.Add(rigSession, target, "/work", file.Name())
+	rig.bs.SessionState.SetBackend(rigSession, "codex")
+	p := helpers.HookPayload{SessionID: rigSession, TmuxTarget: target, Backend: "codex"}
+	check := func(t *testing.T, records, summary, context, model, permission string) {
+		t.Helper()
+		if _, err := fmt.Fprintln(file, records); err != nil {
+			t.Fatal(err)
+		}
+		nd := hooks.EventNotification(rig.bs, &p, "Stop", "/work", "", "Review complete.")
+		if id, err := deliverEventNotification(rig.bs, 1, rigSession, nd, 0); err != nil || id == 0 {
+			t.Fatalf("Stop delivery: id=%d err=%v", id, err)
+		}
+		calls := rig.tg.Calls()
+		stop := notificationRequest(t, calls[len(calls)-1], true, 30000)
+		card := helpers.FinalizeRichHTMLWithID(notify.BuildPermissionText(notify.PermissionData{
+			CWD: "/work", TmuxTarget: p.TmuxTarget, ToolName: "Bash", Runtime: nd.Runtime,
+		}), 42)
+		checkHeader := func(text, prefix, content string) {
+			t.Helper()
+			header, body, ok := strings.Cut(text, "</details>")
+			if !ok || !strings.Contains(header, "<summary>📋 "+prefix+summary+"</summary>") ||
+				!strings.Contains(header, "🤖 Model: "+model+"<br>🔒 Permission Mode: "+permission+"<br>") ||
+				strings.Contains(header, "📊 Context:") != (prefix != "") || strings.Contains(body, "🔒") ||
+				!strings.Contains(body, content) {
+				t.Fatalf("expected %s, permission %s, got %s", model, permission, text)
+			}
+		}
+		checkHeader(stop, context, "Review complete.")
+		checkHeader(card, "", "🔧 Tool: Bash")
+		validateOutboundHeader(t, stop, "codex", file.Name(), "Review complete.", strings.TrimSpace(strings.TrimPrefix(context, "C:")), "")
+	}
+	const settings = `{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6.2-sol","reasoning_effort":"xhigh","service_tier":"priority","approval_policy":"never"}}}`
+	const turn = `{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"xhigh","approval_policy":"never","sandbox_policy":{"type":"workspace-write"}}}`
+	const start = `{"type":"event_msg","payload":{"type":"task_started"}}`
+	const reroute = `{"type":"event_msg","payload":{"type":"model_reroute","to_model":"gpt-6"}}`
+	const title = "gpt-6.2-sol xH ⚡️"
+	const expanded = "gpt-6.2-sol · Effort: xhigh · Tier: priority"
+	t.Run("priority_after_reroute", func(t *testing.T) {
+		check(t, strings.Join([]string{settings, turn, reroute, start, turn}, "\n"), title, "", expanded, "never · Sandbox: workspace-write")
+	})
+	t.Run("new_task_without_context", func(t *testing.T) {
+		check(t, strings.Join([]string{settings, turn, start}, "\n"), title, "", expanded, "never")
+	})
+	check(t, `{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6.3-astra","service_tier":"priority"}}}
+{"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"xhigh","approval_policy":"never","sandbox_policy":{"type":"workspace-write"}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":1048576,"last_token_usage":{"total_tokens":469800}}}}`,
+		"GPT-6.3-Astra xH ⚡️", "C:44% (469.8k/1.0M) ", "GPT-6.3-Astra · Effort: xhigh · Tier: priority", "never · Sandbox: workspace-write")
+	check(t, `{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6","reasoning_effort":"high","service_tier":"default","approval_policy":"on-request","permission_profile":{"type":"managed"}}}}`,
+		"gpt-6 H", "", "gpt-6 · Effort: high · Tier: default", "on-request")
+	check(t, `{"type":"turn_context","payload":{"model":"gpt-6","effort":"medium","approval_policy":"on-request","sandbox_policy":{"type":"read-only"}}}`,
+		"gpt-6 M", "", "gpt-6 · Effort: medium · Tier: default", "on-request · Sandbox: read-only")
+}
+
+func TestResumeHeaderOnly(t *testing.T) {
+	target := incidentPane(t, 20)
+	useCCSnapshotDir(t)
+	writeCCStatusModel(t, "claude-sonnet-5", "Sonnet 5")
+	command := helpers.GetPaneCLICommand(target)
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"assistant","message":{"content":[{"type":"text","text":"Prior answer from history."}]}}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"rich", "raw", "legacy"} {
+		t.Run(format, func(t *testing.T) {
+			rig := newHookRigAt(t, "cc", target)
+			pagingConfig(t, `{}`)
+			want := []string{"sendRichMessage"}
+			switch format {
+			case "raw":
+				pagingConfig(t, `{"notifyFormat":"raw"}`)
+				want = []string{"sendMessage"}
+			case "legacy":
+				rig.tg.On("sendRichMessage", func(map[string]any) tgfake.Reply { return tgfake.Reply{Err: notificationRichRejected} })
+				want = append(want, "sendMessage")
+			}
+			payload := map[string]any{"source": "resume", "transcript_path": path, "model": "claude-opus-4-6", "permission_mode": "bypassPermissions"}
+			rig.post("SessionStart", payload)
+			drainNotificationQueues(rig)
+			if got := rig.tg.Methods(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("resume delivery %v, want %v", got, want)
+			}
+			text := notificationRequest(t, rig.tg.Calls()[len(want)-1], format == "rich", 4096)
+			if !strings.HasPrefix(text, "🟢 Session Started") || !strings.Contains(text, "📟 "+target) ||
+				!strings.Contains(text, "🤖 Model: claude-opus-4-6") || !strings.Contains(text, "🔒 Permission Mode: bypass") ||
+				command == "" || !strings.Contains(text, "🖥 "+command) || strings.Contains(text, "Prior answer from history.") {
+				t.Fatalf("missing startup fields or prior prose leaked: %s", text)
+			}
+			if format == "rich" {
+				hook, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				validateOutboundHeader(t, text, "startup", string(hook), "", "", "")
+				stale := strings.Replace(text, "📋 claude-opus-4-6", "📋 Session", 1)
+				validateOutboundHeader(t, stale, "startup", string(hook), "", "", "summary mismatch")
+				if !strings.Contains(text, "<summary>📋 claude-opus-4-6</summary>") || !strings.HasSuffix(text, "</details>") {
+					t.Fatalf("expected header-only rich resume: %s", text)
+				}
+			} else if !strings.HasSuffix(text, "🖥 "+command) || strings.Contains(text, "\n\n") {
+				t.Fatalf("unexpected resume body: %s", text)
+			}
+			payload["source"] = "compact"
+			rig.post("SessionStart", payload)
+			drainNotificationQueues(rig)
+			if got := rig.tg.Methods(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("compact added a startup notification: %v", got)
+			}
+		})
+	}
+}
 
 // Acknowledgements, body conservation, bounded headers, callback IDs, and send order
 // are checked against the same fake Telegram RPC for each isolated tmux incident.
@@ -311,6 +454,60 @@ func TestPagingIncident(t *testing.T) {
 				t.Fatal("same Bot did not deliver the later message")
 			}
 		})
+	}
+}
+
+func switchToolRuntime(t *testing.T, rig *hookRig, model string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"type":"turn_context","payload":{"model":%q,"effort":"high"}}`, model)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rig.bs.SessionState.Add(rigSession, "%900", "/work", path)
+	rig.bs.SessionState.SetBackend(rigSession, "codex")
+}
+
+func TestToolRuntimePageSwitch(t *testing.T) {
+	rig := newHookRig(t, "codex")
+	rig.bs.ReactionTracker = stores.NewReactionTrackerStore()
+	pagingConfig(t, `{"notifyFormat":"raw","paginationMaxRunes":600,"richMaxRunes":6200,"toolNotifyEnabled":true,"toolNotifyList":["Bash"]}`)
+	switchToolRuntime(t, rig, "gpt-6")
+	args := strings.Repeat("a", 1600)
+	rig.post("PreToolUse", map[string]any{"tool_name": "Bash", "tool_use_id": "check", "tool_input": map[string]string{"command": args}})
+	drainNotificationQueues(rig)
+	const id = pagingRecorderIDBase + 1
+	entry, ok := rig.bs.Pages.Get(1, id)
+	if !ok || !entry.RawMode || len(entry.Chunks) < 2 {
+		t.Fatal("no paged raw tool message")
+	}
+	switchToolRuntime(t, rig, "gpt-6.2-sol")
+	const original = "🤖 Model: gpt-6 · Effort: high"
+	text, _, _, _, err := handlers.PreviewPage(entry, 2, false)
+	if err != nil || !strings.Contains(text, original) || !strings.HasSuffix(text, entry.Chunks[1]) {
+		t.Fatalf("raw second page: %s, %v", text, err)
+	}
+	msg := telegram.MessageAt(1, id)
+	if err := handlers.EditPage(rig.bs, msg, entry, 2); err != nil {
+		t.Fatal(err)
+	}
+	result := strings.Repeat("7", 16000)
+	rig.post("PostToolUse", map[string]any{"tool_name": "Bash", "tool_use_id": "check", "tool_response": result})
+	drainNotificationQueues(rig)
+	entry, ok = rig.bs.Pages.Get(1, id)
+	calls := rig.tg.Calls()
+	edit := calls[len(calls)-1]
+	if !ok || entry.CurrentPage != 1 || !entry.Rich || len(entry.Chunks) < 3 || edit.Method != "editMessageText" ||
+		!strings.Contains(notificationRequest(t, edit, true, 6200), original) || !strings.Contains(entry.Source.Raw, args) || !strings.Contains(entry.Source.Raw, result) {
+		t.Fatal("raw tool result lost the original model, command or output")
+	}
+	next := *entry
+	next.CurrentPage = 2
+	start := entry.Source.Ends[0]
+	text, _, err = helpers.LegacyNotificationPageView(&next)
+	if err != nil || !strings.Contains(text, original) || next.Source.Raw != entry.Source.Raw || len(next.Chunks) <= len(entry.Chunks) ||
+		next.CurrentPage < 2 || next.Source.Ends[next.CurrentPage-2] > start || next.Source.Ends[next.CurrentPage-1] <= start ||
+		!strings.Contains(strings.Join(next.Chunks, ""), args) || strings.Count(strings.Join(next.Chunks, ""), "7") != len(result) {
+		t.Fatalf("legacy reflow lost selected range at byte %d or changed the header or output: %v", start, err)
 	}
 }
 

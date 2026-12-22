@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/hooks"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/internal/config"
 	"github.com/Seraphli/tg-cli/internal/logger"
@@ -64,11 +65,14 @@ func processTranscriptUpdates(bs *BotState, sessionID, transcriptPath string, is
 }
 
 func sendEventNotification(bs *BotState, chat int64, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int) int {
-	id, _ := deliverEventNotification(bs, chat, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName, topicID)
+	p := helpers.HookPayload{SessionID: sessionID, Project: project, TmuxTarget: tmuxTarget}
+	nd := hooks.EventNotification(bs, &p, event, cwd, agentName, body)
+	nd.ToolName = toolName
+	id, _ := deliverEventNotification(bs, chat, sessionID, nd, topicID)
 	return id
 }
 
-func deliverEventNotification(bs *BotState, chat int64, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int, owners ...telegram.Owner) (int, error) {
+func deliverEventNotification(bs *BotState, chat int64, sessionID string, nd notify.NotificationData, topicID int, owners ...telegram.Owner) (int, error) {
 	chatID := strconv.FormatInt(chat, 10)
 	var opts helpers.RichSendOpts
 	var randomID int64
@@ -124,25 +128,8 @@ func deliverEventNotification(bs *BotState, chat int64, sessionID, event, projec
 		}
 		return id, nil
 	}
-	backend := "cc"
-	info := bs.SessionState.FindInfoByID(sessionID)
-	backendInfo := info
-	if backendInfo == nil {
-		backendInfo = bs.SessionState.FindInfoByTarget(tmuxTarget)
-	}
-	if backendInfo != nil && backendInfo.Backend != "" {
-		backend = backendInfo.Backend
-	}
-	nd := notify.NotificationData{
-		Event: event, Project: project, CWD: cwd, TmuxTarget: tmuxTarget, Body: body,
-		ToolName: toolName, AgentName: agentName, Backend: backend,
-		CLICommand: helpers.GetPaneCLICommand(tmuxTarget), ContextUsedPct: -1,
-	}
-	if event != notify.PostCompactEvent {
-		if usage, ok := helpers.ReadSessionContextUsage(sessionID, info); ok {
-			nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
-		}
-	}
+	event, body := nd.Event, nd.Body
+	nd.CLICommand = helpers.GetPaneCLICommand(nd.TmuxTarget)
 	cfg, _ := config.LoadAppConfig()
 	if cfg.NotifyFormat != "raw" {
 		entry, err := helpers.BuildNotificationPages(nd, helpers.PageRich, cfg.RichMaxRunes)
@@ -178,7 +165,7 @@ func deliverEventNotification(bs *BotState, chat int64, sessionID, event, projec
 	// Raw mode sends the original body without HTML conversion or parse mode.
 	budget := notify.NotificationBodyBudget(&nd, cfg.PaginationMaxRunes, false)
 	if budget == 0 {
-		logger.Error(fmt.Sprintf("Notification header exceeds transport budget: event=%s session=%s chat=%s pane_runes=%d", event, sessionID, chatID, utf8.RuneCountInString(tmuxTarget)))
+		logger.Error(fmt.Sprintf("Notification header exceeds transport budget: event=%s session=%s chat=%s pane_runes=%d", event, sessionID, chatID, utf8.RuneCountInString(nd.TmuxTarget)))
 		return 0, telegram.ErrRejected
 	}
 	logger.Debug(fmt.Sprintf("TG message [%s] full_body:\n%s", event, body))

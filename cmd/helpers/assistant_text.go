@@ -8,15 +8,6 @@ import (
 	"strings"
 )
 
-// ReadAssistantTexts reads all assistant text entries from a transcript JSONL file.
-func ReadAssistantTexts(transcriptPath string) []string {
-	content, err := os.ReadFile(transcriptPath)
-	if err != nil {
-		return nil
-	}
-	return assistantTexts(string(content))
-}
-
 // ReadAssistantTextsFrom reads the assistant text entries of the transcript lines that start at byte offset from and end
 // with a newline. It returns them with the offset after the last such line; a line still being written stays unread.
 func ReadAssistantTextsFrom(transcriptPath string, from int64) ([]string, int64) {

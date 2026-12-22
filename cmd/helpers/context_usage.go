@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/internal/notify"
 )
 
 type ContextUsage struct {
@@ -20,6 +21,14 @@ type ContextUsage struct {
 	UsedTokens int     `json:"used_tokens"`
 	WindowSize int     `json:"window_size"`
 	Official   bool    `json:"official,omitempty"`
+}
+
+type contextSnapshot struct {
+	Model   json.RawMessage `json:"model,omitempty"`
+	Backend string          `json:"backend"`
+	ContextUsage
+	Runtime   notify.RuntimeInfo `json:"runtime,omitzero"`
+	RuntimeAt time.Time          `json:"runtime_at,omitzero"`
 }
 
 var contextSessionID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -34,22 +43,28 @@ func contextSnapshotPath(sessionID string) (string, error) {
 
 // WriteContextSnapshot replaces the session snapshot atomically.
 func WriteContextSnapshot(sessionID, backend string, usage ContextUsage) error {
-	return writeContextSnapshot(sessionID, backend, usage, time.Time{})
+	return writeContextSnapshot(sessionID, backend, usage, time.Time{}, nil)
+}
+
+// WriteAGYStatus records native metadata even when the statusline has no usage.
+func WriteAGYStatus(sessionID string, usage ContextUsage, runtime notify.RuntimeInfo) error {
+	return writeContextSnapshot(sessionID, "agy", usage, time.Time{}, &runtime)
 }
 
 // WriteAGYContextEstimate publishes an estimate only when no official value covers this turn.
 func WriteAGYContextEstimate(sessionID string, usage ContextUsage, since time.Time) error {
 	usage.Official = false
-	return writeContextSnapshot(sessionID, "agy", usage, since)
+	return writeContextSnapshot(sessionID, "agy", usage, since, nil)
 }
 
-func writeContextSnapshot(sessionID, backend string, usage ContextUsage, preserveOfficialSince time.Time) error {
+func writeContextSnapshot(sessionID, backend string, usage ContextUsage, preserveOfficialSince time.Time, runtime *notify.RuntimeInfo) error {
 	path, err := contextSnapshotPath(sessionID)
 	if err != nil {
 		return err
 	}
-	if usage.UsedTokens < 0 || usage.WindowSize <= 0 || usage.Percent < 0 ||
-		math.IsNaN(usage.Percent) || math.IsInf(usage.Percent, 0) {
+	metadataOnly := runtime != nil && usage == (ContextUsage{})
+	if !metadataOnly && (usage.UsedTokens < 0 || usage.WindowSize <= 0 || usage.Percent < 0 ||
+		math.IsNaN(usage.Percent) || math.IsInf(usage.Percent, 0)) {
 		return fmt.Errorf("invalid context usage")
 	}
 	dir := filepath.Dir(path)
@@ -65,18 +80,28 @@ func writeContextSnapshot(sessionID, backend string, usage ContextUsage, preserv
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		return err
 	}
-	if !preserveOfficialSince.IsZero() && HasAGYOfficialContextSince(sessionID, preserveOfficialSince) {
-		return nil
+	snapshot := contextSnapshot{Backend: backend, ContextUsage: usage}
+	observed := time.Now()
+	if backend == "agy" {
+		old, updated, valid := readContextSnapshot(sessionID)
+		if old.Backend == "agy" {
+			if valid && !preserveOfficialSince.IsZero() && old.Official && !updated.Before(preserveOfficialSince) {
+				return nil
+			}
+			if metadataOnly && valid {
+				snapshot.ContextUsage, observed = old.ContextUsage, updated
+			}
+			snapshot.Runtime, snapshot.RuntimeAt = old.Runtime, old.RuntimeAt
+		}
+		if runtime != nil {
+			snapshot.Runtime, snapshot.RuntimeAt = *runtime, time.Now()
+		}
 	}
 	f, err := os.CreateTemp(dir, ".context-*.json")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	snapshot := struct {
-		Backend string `json:"backend"`
-		ContextUsage
-	}{backend, usage}
 	writeErr := json.NewEncoder(f).Encode(snapshot)
 	closeErr := f.Close()
 	if writeErr != nil {
@@ -87,7 +112,6 @@ func writeContextSnapshot(sessionID, backend string, usage ContextUsage, preserv
 	}
 	// A filesystem's automatic mtime can lag time.Now inside the same clock tick.
 	// Stamp the snapshot before publishing it so Stop can compare nanoseconds.
-	observed := time.Now()
 	if err := os.Chtimes(f.Name(), observed, observed); err != nil {
 		return err
 	}
@@ -133,60 +157,96 @@ func ReadContextSnapshot(sessionID string) (ContextUsage, bool) {
 
 // ReadContextSnapshotAt returns the update time of the snapshot it reads.
 func ReadContextSnapshotAt(sessionID string) (ContextUsage, time.Time, bool) {
+	snapshot, observed, ok := readContextSnapshot(sessionID)
+	return snapshot.ContextUsage, observed, ok
+}
+
+func readContextSnapshot(sessionID string) (contextSnapshot, time.Time, bool) {
 	path, err := contextSnapshotPath(sessionID)
 	if err != nil {
-		return ContextUsage{}, time.Time{}, false
+		return contextSnapshot{}, time.Time{}, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return ContextUsage{}, time.Time{}, false
+		return contextSnapshot{}, time.Time{}, false
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return ContextUsage{}, time.Time{}, false
+		return contextSnapshot{}, time.Time{}, false
 	}
 	var fields struct {
-		Backend     string `json:"backend"`
+		contextSnapshot
 		LegacyLabel string `json:"label"`
-		ContextUsage
 		ccContextSnapshot
 		ContextTokens float64 `json:"context_tokens"`
 		ContextWindow float64 `json:"context_window"`
 		ReserveTokens float64 `json:"reserve_tokens"`
 	}
 	if err := json.NewDecoder(f).Decode(&fields); err != nil {
-		return ContextUsage{}, time.Time{}, false
+		return contextSnapshot{}, time.Time{}, false
 	}
 	switch fields.Backend {
 	case "pi":
 		window := fields.ContextWindow - fields.ReserveTokens
 		if window > 0 {
 			percent := int(fields.ContextTokens / window * 100)
-			return ContextUsage{Percent: float64(percent), UsedTokens: int(fields.ContextTokens), WindowSize: int(window)}, info.ModTime(), true
+			fields.ContextUsage = ContextUsage{Percent: float64(percent), UsedTokens: int(fields.ContextTokens), WindowSize: int(window)}
+			return fields.contextSnapshot, info.ModTime(), true
 		}
 	case "agy":
 		usage := fields.ContextUsage
 		if usage.WindowSize > 0 && usage.UsedTokens >= 0 && usage.Percent >= 0 {
 			// Older AGY snapshots encoded provenance in their display label.
 			if fields.LegacyLabel == "Context window" || fields.LegacyLabel == "Auto-compact" {
-				usage.Official = true
+				fields.Official = true
 			}
-			return usage, info.ModTime(), true
+			return fields.contextSnapshot, info.ModTime(), true
 		}
+		fields.ContextUsage = ContextUsage{}
+		return fields.contextSnapshot, time.Time{}, false
 	case "", "cc":
 		usage, ok := fields.ccContextSnapshot.usage()
-		return usage, info.ModTime(), ok
+		fields.ContextUsage = usage
+		return fields.contextSnapshot, info.ModTime(), ok
 	}
-	return ContextUsage{}, time.Time{}, false
+	return contextSnapshot{}, time.Time{}, false
+}
+
+type CCModel struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name"`
+}
+
+// ReadCCHeaderContext matches the selected raw ID independently of usage validity.
+func ReadCCHeaderContext(sessionID, raw string) (ContextUsage, string, bool) {
+	snap, _, ok := readContextSnapshot(sessionID)
+	var model CCModel
+	if raw != "" && (snap.Backend == "" || snap.Backend == "cc") &&
+		json.Unmarshal(snap.Model, &model) == nil && model.ID == raw {
+		if name := strings.TrimSpace(model.DisplayName); name != "" {
+			return snap.ContextUsage, name, ok
+		}
+	}
+	return snap.ContextUsage, raw, ok
 }
 
 // ReadSessionContextUsage resolves usage from the registered backend and transcript.
 func ReadSessionContextUsage(sessionID string, info *stores.SessionInfo) (ContextUsage, bool) {
+	usage, _, ok := ReadSessionContext(sessionID, info)
+	return usage, ok
+}
+
+// ReadSessionContext returns runtime evidence independently of usage validity.
+func ReadSessionContext(sessionID string, info *stores.SessionInfo) (ContextUsage, notify.RuntimeInfo, bool) {
 	if info != nil && info.Backend == "codex" && info.TranscriptPath != "" {
-		return ReadCodexContextUsage(info.TranscriptPath)
+		return readCodexContext(info.TranscriptPath)
 	}
-	return ReadContextSnapshot(sessionID)
+	snapshot, _, ok := readContextSnapshot(sessionID)
+	if info != nil && info.Backend == "agy" && snapshot.Backend == "agy" {
+		return snapshot.ContextUsage, snapshot.Runtime, ok
+	}
+	return snapshot.ContextUsage, notify.RuntimeInfo{}, ok
 }
 
 // ReadContextUsage provides the original integer view of local usage.

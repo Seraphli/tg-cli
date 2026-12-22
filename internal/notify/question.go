@@ -23,7 +23,7 @@ func buildQuestionText(data QuestionData, numbered bool) string {
 	}
 	lines := buildHeader(firstLine, HeaderInfo{
 		Project: data.Project, CWD: data.CWD, TmuxTarget: data.TmuxTarget,
-		CLICommand: data.CLICommand, ContextUsedPct: data.ContextUsedPct,
+		CLICommand: data.CLICommand, Runtime: data.Runtime, ContextUsedPct: data.ContextUsedPct,
 		ContextUsedTokens: data.ContextUsedTokens, ContextWindowSize: data.ContextWindowSize,
 	})
 	if len(data.Questions) > 1 || numbered {

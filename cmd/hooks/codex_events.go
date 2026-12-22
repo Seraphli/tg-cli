@@ -23,10 +23,9 @@ func sendCodexStop(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, cha
 		// route it onto the Message FIFO. The msg_id is not reused (fire-and-forget), so
 		// DispatchAsync in Hook-FIFO order. Distinct from the CC-branch msg:stop-direct op below
 		// (mutually exclusive backends → no double-send).
-		stopChat := chat
-		stopBody := body
+		nd := EventNotification(bs, p, "Stop", cwdForRoute, hookAgentName, body)
 		bs.MessageQueue.DispatchAsync(p.SessionID, "msg:stop-codex", func() error {
-			cb.SendEventNotification(bs, stopChat, p.SessionID, "Stop", p.Project, cwdForRoute, p.TmuxTarget, stopBody, "", hookAgentName, hookTopicID, stopOwner)
+			cb.SendEventNotification(bs, chat, p.SessionID, nd, hookTopicID, stopOwner)
 			return nil
 		})
 	}
@@ -44,10 +43,9 @@ func handleCodexPreToolUse(bs *types.BotState, cb Callbacks, p *helpers.HookPayl
 			// the entry is discarded (Hook FIFO) before the Update is enqueued, so its pending lines are
 			// edited in first.
 			resetCompactAndScheduleDelete(bs, p.SessionID)
-			updChat := chat
-			updBody := body
+			nd := EventNotification(bs, p, "PreToolUse", cwdForRoute, hookAgentName, body)
 			bs.MessageQueue.DispatchAsync(p.SessionID, "msg:codex-update", func() error {
-				cb.SendEventNotification(bs, updChat, p.SessionID, "PreToolUse", p.Project, cwdForRoute, p.TmuxTarget, updBody, "", hookAgentName, hookTopicID)
+				cb.SendEventNotification(bs, chat, p.SessionID, nd, hookTopicID)
 				return nil
 			})
 			// Accumulate Update text for @ channel forwarding
@@ -68,10 +66,9 @@ func enqueueCodexPendingUpdate(bs *types.BotState, cb Callbacks, p *helpers.Hook
 		// S9a: discard the compact entry (Hook FIFO) before the Update is enqueued, so its pending lines are
 		// edited in first; the ordered map-delete follows on the Message FIFO.
 		resetCompactAndScheduleDelete(bs, p.SessionID)
-		updChat := chat
-		updBody := updateBody
+		nd := EventNotification(bs, p, "PreToolUse", cwdForRoute, agentName, updateBody)
 		bs.MessageQueue.DispatchAsync(p.SessionID, "msg:codex-update", func() error {
-			cb.SendEventNotification(bs, updChat, p.SessionID, "PreToolUse", p.Project, cwdForRoute, p.TmuxTarget, updBody, "", agentName, topicID)
+			cb.SendEventNotification(bs, chat, p.SessionID, nd, topicID)
 			return nil
 		})
 		logger.Info(fmt.Sprintf("PreToolUse Update sent for pending request %s (chat=%d)", entry.UUID, chat))

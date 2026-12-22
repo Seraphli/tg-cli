@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -725,6 +726,22 @@ func planStreamPages(bs *BotState, sessionID string, e *stores.StreamEntry, inte
 		if bs.SessionState != nil {
 			info = bs.SessionState.FindInfoByID(sessionID)
 		}
+		// Recovery and normal flushes share this bubble. Fill missing values only
+		// from its own assistant record and never hold DataMu during file reads.
+		ss := bs.Streams.Session(sessionID)
+		ss.DataMu.Lock()
+		runtime := e.Runtime
+		resolveName := e.RenderedLen == 0 || runtime.Model == ""
+		ss.DataMu.Unlock()
+		if e.Backend == "cc" && info != nil && (runtime.Model == "" || runtime.Effort == "" || runtime.Speed == "") {
+			assistant := helpers.ReadCCRuntime(info.TranscriptPath, sessionID, e.PromptID, e.MessageID)
+			ss.DataMu.Lock()
+			e.Runtime.Model = cmp.Or(e.Runtime.Model, assistant.Model)
+			e.Runtime.Effort = cmp.Or(e.Runtime.Effort, assistant.Effort)
+			e.Runtime.Speed = cmp.Or(e.Runtime.Speed, assistant.Speed)
+			runtime = e.Runtime
+			ss.DataMu.Unlock()
+		}
 		intent.Header = notify.NotificationData{
 			Event:          "Message",
 			Project:        e.Project,
@@ -732,10 +749,25 @@ func planStreamPages(bs *BotState, sessionID string, e *stores.StreamEntry, inte
 			TmuxTarget:     e.TmuxTarget,
 			AgentName:      e.AgentName,
 			Backend:        e.Backend,
+			Runtime:        runtime,
 			CLICommand:     helpers.GetPaneCLICommand(e.TmuxTarget),
 			ContextUsedPct: -1,
 		}
-		if usage, ok := helpers.ReadSessionContextUsage(sessionID, info); ok {
+		var usage helpers.ContextUsage
+		var ok bool
+		if e.Backend == "cc" && resolveName {
+			var name string
+			usage, name, ok = helpers.ReadCCHeaderContext(sessionID, runtime.Model)
+			ss.DataMu.Lock()
+			if e.Runtime.Model == runtime.Model {
+				e.Runtime.Model = name
+			}
+			intent.Header.Runtime.Model = e.Runtime.Model
+			ss.DataMu.Unlock()
+		} else {
+			usage, ok = helpers.ReadSessionContextUsage(sessionID, info)
+		}
+		if ok {
 			intent.Header.ContextUsedPct = int(usage.Percent)
 			intent.Header.ContextUsedTokens = usage.UsedTokens
 			intent.Header.ContextWindowSize = usage.WindowSize

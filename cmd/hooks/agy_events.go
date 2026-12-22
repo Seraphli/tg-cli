@@ -12,6 +12,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/types"
 	"github.com/Seraphli/tg-cli/internal/injector"
 	"github.com/Seraphli/tg-cli/internal/logger"
+	"github.com/Seraphli/tg-cli/internal/notify"
 )
 
 var readNativeAGYContext = func(tmuxTarget, sessionID string, anchorStep int) (helpers.ContextUsage, error) {
@@ -78,12 +79,18 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 		if notify {
 			resetCompactAndScheduleDelete(bs, p.SessionID)
 		}
+		nd := EventNotification(bs, p, kind, cwd, name, text)
 		bs.MessageQueue.DispatchAsync(p.SessionID, "msg:agy-"+kind, func() error {
 			if refreshContext {
 				refreshAGYContext(p.SessionID, p.TmuxTarget, p.TranscriptPath, anchor, p.AGYAutoCompactOverride)
 			}
 			if notify {
-				cb.SendEventNotification(bs, chat, p.SessionID, kind, p.Project, cwd, p.TmuxTarget, text, "", name, topic)
+				if kind == "Stop" {
+					if usage, ok := helpers.ReadContextSnapshot(p.SessionID); ok {
+						nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
+					}
+				}
+				cb.SendEventNotification(bs, chat, p.SessionID, nd, topic)
 			}
 			return nil
 		})
@@ -122,7 +129,12 @@ func handleAGYEvent(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, ev
 	}
 	if len(prior) > 0 {
 		text, _ := visible(prior, -1)
+		// A system wake can change the native model before we deliver the preceding reply.
+		p.AGYRuntime = notify.RuntimeInfo{Model: helpers.AGYPlannerModel(prior, -1)}
 		send("PreToolUse", text, false)
+	}
+	if event == "PreToolUse" || event == "Stop" {
+		p.AGYRuntime = helpers.AGYTurnRuntime(p.SessionID, anchor, records)
 	}
 	switch event {
 	case "PreInvocation":

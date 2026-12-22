@@ -88,12 +88,13 @@ func handlePreToolUse(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, 
 					entry := &stores.ToolUseMsgEntry{InternalID: internalID, TopicID: toolTopicID, Body: toolText, Rich: true, SessionID: p.SessionID}
 					bs.ToolUseMsgs.Store(p.ToolUseID, entry)
 					session := p.SessionID
-					toolName := p.ToolName
+					nd := EventNotification(bs, p, "ToolUse", cwdForRoute, hookAgentName, toolText)
+					nd.ToolName = p.ToolName
 					sendChat := toolChat
 					sendTopicID := toolTopicID
 					bs.MessageQueue.DispatchAsync(session, "msg:tool-send", func() error {
 						owner := telegram.Owner{Kind: "tool", SessionID: session, InternalID: internalID, ToolID: p.ToolUseID}
-						sent, err := cb.SendEventNotification(bs, sendChat, session, "ToolUse", p.Project, cwdForRoute, p.TmuxTarget, toolText, toolName, hookAgentName, sendTopicID, owner)
+						sent, err := cb.SendEventNotification(bs, sendChat, session, nd, sendTopicID, owner)
 						var unresolved *telegram.PendingError
 						if errors.As(err, &unresolved) {
 							bs.MsgIDMap.Await(internalID, unresolved.RandomID, session, owner.ToolID, func(rich bool) { entry.ChatID = sendChat; entry.Rich = rich })

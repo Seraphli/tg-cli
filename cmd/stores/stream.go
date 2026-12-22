@@ -11,6 +11,7 @@ import (
 
 type StreamMeta struct {
 	MessageID, TurnID, PromptID, TmuxTarget, Project, CWD, AgentName, Backend string
+	Runtime                                                                   notify.RuntimeInfo
 	ChatID                                                                    int64
 	TopicID                                                                   int
 }
@@ -30,6 +31,7 @@ type StreamEntry struct {
 	CWD        string
 	AgentName  string
 	Backend    string
+	Runtime    notify.RuntimeInfo
 	Deltas     map[int]string // index → delta (reassembles out-of-order async arrival)
 	FinalIdx   int            // index carrying final:true; -1 until seen
 	SentPages  []StreamPage
@@ -189,7 +191,7 @@ func (s *StreamStore) AppendDelta(sessionID string, m StreamMeta, index int, del
 	if !ok {
 		e = &StreamEntry{MessageID: m.MessageID, TurnID: m.TurnID, PromptID: m.PromptID, ChatID: m.ChatID, TopicID: m.TopicID,
 			TmuxTarget: m.TmuxTarget, Project: m.Project, CWD: m.CWD, AgentName: m.AgentName,
-			Backend: m.Backend, Deltas: make(map[int]string), FinalIdx: -1}
+			Backend: m.Backend, Runtime: m.Runtime, Deltas: make(map[int]string), FinalIdx: -1}
 		ss.Msgs[m.MessageID] = e
 		ss.Order = append(ss.Order, m.MessageID)
 		isNew = true
@@ -429,6 +431,7 @@ func (s *StreamStore) ArmStopped(sessionID, messageID string, m StreamMeta) (arm
 	e.CWD = m.CWD
 	e.AgentName = m.AgentName
 	e.Backend = m.Backend
+	e.Runtime = m.Runtime
 	if !isInOrder(ss, messageID) {
 		ss.Order = append(ss.Order, messageID)
 	}

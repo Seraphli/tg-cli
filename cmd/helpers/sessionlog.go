@@ -120,15 +120,6 @@ func ReadLastMeaningfulEntry(path string, maxLen int) (string, string) {
 	return "", ""
 }
 
-// ReadLastAssistantText reads the last assistant text from a JSONL transcript file.
-func ReadLastAssistantText(path string) string {
-	texts := ReadAssistantTexts(path)
-	if len(texts) == 0 {
-		return ""
-	}
-	return texts[len(texts)-1]
-}
-
 // ReadFirstHumanPrompt reads the first human prompt text from a JSONL session file.
 func ReadFirstHumanPrompt(path string) string {
 	f, err := os.Open(path)

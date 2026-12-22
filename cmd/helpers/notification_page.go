@@ -27,7 +27,7 @@ func NotificationPageData(entry *stores.PageEntry) notify.NotificationData {
 		Event: entry.Event, Project: entry.Project, CWD: entry.CWD, TmuxTarget: entry.TmuxTarget,
 		ToolName: entry.ToolName, CLICommand: entry.CLICommand, AgentName: entry.AgentName, Backend: entry.Backend,
 		ContextUsedPct: entry.ContextUsedPct, ContextUsedTokens: entry.ContextUsedTokens,
-		ContextWindowSize: entry.ContextWindowSize,
+		ContextWindowSize: entry.ContextWindowSize, Runtime: entry.Runtime,
 	}
 }
 

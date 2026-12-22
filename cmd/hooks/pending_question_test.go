@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -88,6 +89,45 @@ func questionRequestHTML(call tgfake.Call) string {
 	}
 	html, _ := call.Params["text"].(string)
 	return html
+}
+
+func TestCCQuestionRuntime(t *testing.T) {
+	bs, server, cb, entry, _ := newQuestionDeliveryTest(t, 480, strings.Repeat("Which change? ", 170), "Second choice")
+	path := filepath.Join(t.TempDir(), "turn.jsonl")
+	records := `{"type":"user","sessionId":"ask-session","promptId":"q"}
+{"type":"assistant","sessionId":"ask-session","effort":"medium","perTurnEffort":null,"message":{"model":"claude-opus-4-6","usage":{"speed":"fast"}}}
+`
+	if err := os.WriteFile(path, []byte(records), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bs.SessionState.Add(entry.SessionID, "%3", "/work", path)
+	bs.SessionState.ObserveCCPrompt(entry.SessionID, "q", "plan", true)
+	var p helpers.HookPayload
+	if err := json.Unmarshal(entry.Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Backend, p.PromptID, p.CWD = "cc", "q", "/work"
+	p.PermissionMode = []byte(`"bypassPermissions"`)
+	var sent int
+	server.On("sendRichMessage", func(map[string]any) tgfake.Reply { sent++; return tgfake.Sent(sent) })
+	result := executeSendPendingMessage(bs, cb, entry, questionChatID, questionTopicID, p.CWD, "", &p)
+	calls := server.Calls()
+	if result.MainErr != nil || len(calls) < 3 {
+		t.Fatalf("question descriptions and controls missing: %v", result.MainErr)
+	}
+	head, body, ok := strings.Cut(questionRequestHTML(calls[0]), "</details>")
+	if !ok || !strings.Contains(head, "<summary>📋 claude-opus-4-6 M ⚡️</summary>") ||
+		!strings.Contains(head, "🤖 Model: claude-opus-4-6 · Effort: medium · Speed: fast<br>🔒 Permission Mode: bypass<br>") || !strings.Contains(body, "Which change?") {
+		t.Fatalf("unexpected question header or body: %s / %s", head, body)
+	}
+	for _, call := range calls[1:] {
+		if strings.ContainsAny(questionRequestHTML(call), "🤖🔒") {
+			t.Fatal("runtime repeated after first description")
+		}
+	}
+	if !strings.Contains(fmt.Sprint(calls[len(calls)-1].Params["reply_markup"]), "AskUserQuestion|0:1") {
+		t.Fatal("missing second choice callback")
+	}
 }
 
 func TestPendingQuestionDelivery(t *testing.T) {

@@ -71,6 +71,7 @@ type PageEntry struct {
 	CLICommand        string
 	AgentName         string
 	Backend           string
+	Runtime           notify.RuntimeInfo
 	ContextUsedPct    int // -1 means no data
 	ContextUsedTokens int
 	ContextWindowSize int
@@ -105,7 +106,7 @@ func NewNotificationPageEntry(data notify.NotificationData, chunks []string, ric
 		TmuxTarget: data.TmuxTarget, Rich: rich, RawMode: !rich,
 		ToolName: data.ToolName, CLICommand: data.CLICommand, AgentName: data.AgentName, Backend: data.Backend,
 		ContextUsedPct: data.ContextUsedPct, ContextUsedTokens: data.ContextUsedTokens,
-		ContextWindowSize: data.ContextWindowSize,
+		ContextWindowSize: data.ContextWindowSize, Runtime: data.Runtime,
 	}
 }
 

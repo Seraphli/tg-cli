@@ -3,6 +3,7 @@ package markdown
 import (
 	"bytes"
 	"fmt"
+	"html"
 	"io"
 	"regexp"
 	"strconv"
@@ -854,12 +855,12 @@ func stripBrAroundDetails(html string) string {
 // pen (🖊️ = U+1F58A U+FE0F) still matches via strings.HasPrefix (the bare rune is a prefix of both forms).
 var notificationLeadEmojis = []string{"🟢", "🔴", "💬", "🔧", "✅", "🔐", "❓", "🔔", "📨", "\U0001F58A"}
 
-// Run errors and interruptions use exact headings with optional session names and page numbers.
-var runStatusHeadingRe = regexp.MustCompile(`^(⚠️ (\[.*\] )?Run Error|⏹ (\[.*\] )?Interrupted|🔄 (\[.*\] )?Interrupted — retrying…)( \([0-9]+/[0-9]+\))?$`)
+// Warnings and interruptions use exact headings with optional session names and page numbers.
+var runStatusHeadingRe = regexp.MustCompile(`^(⚠️ (\[.*\] )?(Run Error|Action Required)|⏹ (\[.*\] )?Interrupted|🔄 (\[.*\] )?Interrupted — retrying…)( \([0-9]+/[0-9]+\))?$`)
 
 // locationLeads continue the metadata run before the optional 📊 Context line. The run includes 🖥
 // for headers that place it before Context or omit Context. See CollapseSessionMetaWithID for the anchor.
-var locationLeads = []string{"📂 ", "👤 ", "🏷 ", "📟 ", "🖥 "}
+var locationLeads = []string{"📂 ", "👤 ", "🏷 ", "📟 ", "🤖 ", "🔒 ", "🖥 "}
 
 func isLocationLine(s string) bool {
 	for _, e := range locationLeads {
@@ -870,15 +871,58 @@ func isLocationLine(s string) bool {
 	return false
 }
 
-// CollapseSessionMeta wraps the header metadata block (📂 CWD, 👤 sender, 🏷 kind, 📟 tmux, 📊 Context,
+// runtimeSummary shortens only the title. The expanded row keeps the full field values.
+func runtimeSummary(row string) string {
+	var model, effort string
+	var accelerated bool
+	for field := range strings.SplitSeq(row, " · ") {
+		label, value, _ := strings.Cut(field, ": ")
+		value = html.UnescapeString(value)
+		switch label {
+		case "Model":
+			model = value
+		case "Effort":
+			effort = value
+		case "Tier", "Speed":
+			accelerated = accelerated || value == "priority" || value == "fast"
+		case "Fast":
+			accelerated = accelerated || value == "on"
+		}
+	}
+	if i := strings.LastIndex(model, " ("); i > 0 && effort != "" && strings.EqualFold(model[i+2:], effort+")") {
+		model = model[:i]
+	}
+	if name := []rune(model); len(name) > 18 {
+		model = string(name[:17]) + "…"
+	}
+	switch strings.ToLower(effort) {
+	case "low":
+		effort = "L"
+	case "medium":
+		effort = "M"
+	case "high":
+		effort = "H"
+	case "xhigh":
+		effort = "xH"
+	case "max":
+		effort = "Max"
+	}
+	summary := strings.TrimSpace(model + " " + effort)
+	if accelerated {
+		summary = strings.TrimSpace(summary + " ⚡️")
+	}
+	return EscapeHTML(summary)
+}
+
+// CollapseSessionMeta wraps the header metadata block (📂 CWD, 👤 sender, 🏷 kind, 📟 tmux, 🤖 model, 🔒 permissions, 📊 Context,
 // 🖥 CLI command) of a rich notification in a default-collapsed <details> block, to save vertical space.
 // Rich-path only: it is applied in the rich sender wrappers and never to the legacy fallback. It anchors
 // to HEADER POSITION — the block is wrapped ONLY when line 0 has a recognized notification heading AND
 // line 1 starts with "📂 " OR "👤 " (f29: a folder or sender line — the two lines buildHeader emits first;
 // a 📟 pane/🖥 CLI line at index 1 is NOT an anchor so a non-header notification like
 // "✅ Injected …\n📟 …" is never collapsed). The <summary> is a COMPACT context status
-// (📋 C:<pct> (<used>/<total>)) extracted from the 📊 Context line — falling back to the fixed 📋 Session
-// label when no context line is present. The block preserves the original metadata order and leaves
+// (📋 C:<pct> (<used>/<total>)) followed by the runtime summary, with 📋 Session as the fallback
+// when neither is present. The block preserves the original metadata order and leaves
 // the body outside. The anchor keeps stream/tool bodies, <pre> captures, and pane-lead notifications
 // intact, including metadata-like text deeper in the body.
 func CollapseSessionMeta(text string) string {
@@ -897,8 +941,7 @@ func CollapseSessionMetaWithID(text string, msgID int64) string {
 	if len(lines) < 2 || (!strings.HasPrefix(lines[1], "📂 ") && !strings.HasPrefix(lines[1], "👤 ")) {
 		return text
 	}
-	lead := lines[0] == "⚠️ Action Required" ||
-		strings.HasPrefix(lines[0], "⚠️ [") && strings.HasSuffix(lines[0], "] Action Required")
+	lead := false
 	for _, e := range notificationLeadEmojis {
 		if strings.HasPrefix(lines[0], e) {
 			lead = true
@@ -909,16 +952,25 @@ func CollapseSessionMetaWithID(text string, msgID int64) string {
 		return text
 	}
 	end := 1
+	var runtime string
 	for end < len(lines) && isLocationLine(lines[end]) {
+		if row, ok := strings.CutPrefix(lines[end], "🤖 "); ok {
+			runtime = runtimeSummary(row)
+		}
 		end++
 	}
-	summary := "📋 Session"
+	summary := "📋"
 	if end < len(lines) && strings.HasPrefix(lines[end], "📊 Context: ") {
-		summary = "📋 C:" + strings.TrimPrefix(lines[end], "📊 Context: ")
+		summary += " C:" + strings.TrimPrefix(lines[end], "📊 Context: ")
 		end++
 		if end < len(lines) && strings.HasPrefix(lines[end], "🖥 ") {
 			end++
 		}
+	}
+	if runtime != "" {
+		summary += " " + runtime
+	} else if summary == "📋" {
+		summary = "📋 Session"
 	}
 	detailLines := make([]string, 0, end)
 	if msgID > 0 {

@@ -33,6 +33,34 @@ func TestCollapseSessionMeta_WrapsHeaderMetadata(t *testing.T) {
 	}
 }
 
+func TestCollapseSessionMeta_RuntimeBoundaries(t *testing.T) {
+	const model = "🤖 Model: gpt-6.2-sol · Effort: xhigh · Tier: priority\n"
+	const mode = "🔒 Permission Mode: never · Sandbox: workspace-write\n"
+	const usage = "44% (469.8k/1.0M)"
+	const body = "🤖 Model: example in body\n🔒 Sandbox: example in body"
+	for _, tc := range []struct{ title, runtime, summary, body string }{
+		{"⚠️ [demo] Run Error (1/2)", model + mode + "📊 Context: " + usage + "\n", "C:" + usage + " gpt-6.2-sol xH ⚡️", body},
+		{"⏹ Interrupted", "🤖 Model: A&amp;B · Effort: high · Speed: standard\n" + mode, "A&amp;B H", body},
+		{"🔄 Interrupted — retrying…", model + mode, "gpt-6.2-sol xH ⚡️", body},
+		{"⚠️ [demo] Action Required (2/2)", model + mode, "gpt-6.2-sol xH ⚡️", body},
+		{"🔐 Permission Request", model + mode, "gpt-6.2-sol xH ⚡️", body},
+		{"❓ Question", mode, "Session", body},
+		{"✅ Task Completed", "", "Session", "Conversation compacted."},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			meta := "📂 demo\n📟 %3\n" + tc.runtime + "🖥 codex"
+			got := CollapseSessionMetaWithID(tc.title+"\n"+meta+"\n\n"+tc.body, 42)
+			head, outside, ok := strings.Cut(got, "</details>\n")
+			if !ok || outside != tc.body {
+				t.Fatalf("header leaked or body moved across the details boundary: %q", got)
+			}
+			if head != tc.title+"\n<details><summary>📋 "+tc.summary+"</summary>\n🆔 #42\n"+meta+"\n" {
+				t.Errorf("unexpected summary or expanded metadata: %q", head)
+			}
+		})
+	}
+}
+
 // Only 📂 present (no 📟/🖥): just that line is wrapped.
 func TestCollapseSessionMeta_OnlyCwd(t *testing.T) {
 	in := "✅ Done\n📂 /path\n\nbody"

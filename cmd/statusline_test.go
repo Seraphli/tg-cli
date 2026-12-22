@@ -10,8 +10,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/cmd/stores"
+	"github.com/Seraphli/tg-cli/internal/notify"
 )
 
 // feedStdin replaces os.Stdin with a pipe containing data and restores it on cleanup.
@@ -199,6 +202,38 @@ func TestStatuslineDefaultCCPassthrough(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(os.TempDir(), "tg-cli", "context", "passthrough.json")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAGYDraftRuntime(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	const sid = "01234567-89ab-cdef-0123-456789abcdef"
+	cmd := newStatuslineCommand()
+	cmd.SetIn(strings.NewReader(`{"agent_state":"draft","conversation_id":"` + sid + `","cycle_mode":"accept-edits",
+		"model":{"id":"gemini-4-neon-xhigh","display_name":"Gemini 4 Neon (XHigh)","effort":"xhigh"}}`))
+	cmd.SetOut(io.Discard)
+	if err := runAGYStatusline(cmd, []string{"tg-cli-0123456789abcdef", ""}); err != nil {
+		t.Fatal(err)
+	}
+	info := &stores.SessionInfo{Backend: "agy"}
+	_, before, ok := helpers.ReadSessionContext(sid, info)
+	if ok || before.Model != "Gemini 4 Neon (XHigh)" || before.Effort != "xhigh" || before.PermissionMode != "acceptEdits" {
+		t.Fatalf("draft runtime: %+v, unexpected usage=%v", before, ok)
+	}
+	estimate := helpers.ContextUsage{Percent: 25, UsedTokens: 16000, WindowSize: 64000}
+	if err := helpers.WriteAGYContextEstimate(sid, estimate, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	usage, runtime, ok := helpers.ReadSessionContext(sid, info)
+	if !ok || usage != estimate || runtime != before {
+		t.Fatalf("estimate changed provenance or runtime: %+v %+v", usage, runtime)
+	}
+	got := helpers.FinalizeRichHTMLWithID(notify.BuildNotificationText(notify.NotificationData{
+		Event: "Stop", Project: "demo", Runtime: runtime, ContextUsedPct: int(usage.Percent),
+		ContextUsedTokens: usage.UsedTokens, ContextWindowSize: usage.WindowSize,
+	}), 42)
+	if !strings.Contains(got, "<summary>📋 C:25% (16.0k/64.0k) Gemini 4 Neon xH</summary>") {
+		t.Fatalf("estimate lost draft model: %s", got)
 	}
 }
 

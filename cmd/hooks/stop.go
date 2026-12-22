@@ -43,10 +43,9 @@ func handleStop(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, chat i
 			// branch ends in MarkStopped (guarantee).
 			finalizeRes := bs.Streams.FinalizeLastWithText(p.SessionID, body)
 			if finalizeRes == stores.FinalizeNoEntry && body != "" {
-				directBody := body
-				directChat := chat
+				nd := EventNotification(bs, p, "Stop", cwdForRoute, hookAgentName, body)
 				bs.MessageQueue.Dispatch(p.SessionID, "msg:stop-direct", func() error {
-					cb.SendEventNotification(bs, directChat, p.SessionID, "Stop", p.Project, cwdForRoute, p.TmuxTarget, directBody, "", hookAgentName, hookTopicID, stopOwner)
+					cb.SendEventNotification(bs, chat, p.SessionID, nd, hookTopicID, stopOwner)
 					return nil
 				})
 				bs.Streams.MarkStopped(p.SessionID)
@@ -58,10 +57,9 @@ func handleStop(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, chat i
 					// raced Stop and was dropped). Direct-send the Stop authoritative text so it is not lost;
 					// the StreamFlush below still relabels the sealed entry and runs MarkStopped. A late MD of this
 					// reply (any cut, any order) lies inside LastStopBody, so stoppedMachine does not send it again.
-					directBody := body
-					directChat := chat
+					nd := EventNotification(bs, p, "Stop", cwdForRoute, hookAgentName, body)
 					bs.MessageQueue.Dispatch(p.SessionID, "msg:stop-direct", func() error {
-						cb.SendEventNotification(bs, directChat, p.SessionID, "Stop", p.Project, cwdForRoute, p.TmuxTarget, directBody, "", hookAgentName, hookTopicID, stopOwner)
+						cb.SendEventNotification(bs, chat, p.SessionID, nd, hookTopicID, stopOwner)
 						return nil
 					})
 					logger.Info(fmt.Sprintf("Stop terminal: outcome=direct_send_sealed_mismatch session=%s", p.SessionID))

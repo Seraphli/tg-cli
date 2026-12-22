@@ -276,10 +276,10 @@ func agyPermissionCardData(bs *types.BotState, p helpers.HookPayload, permission
 		input["description"] = strings.Join(description, "\n")
 	}
 	data := notify.PermissionData{
-		Project: p.Project, CWD: p.CWD, TmuxTarget: p.TmuxTarget,
+		Project: p.Project, CWD: p.CWD, TmuxTarget: p.TmuxTarget, Runtime: p.AGYRuntime,
 		ToolName: p.ToolName, ToolInput: input, CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget),
 	}
-	if info := bs.SessionState.FindInfoByTarget(p.TmuxTarget); info != nil {
+	if info := bs.SessionState.FindInfoByID(p.SessionID); info != nil {
 		data.AgentName = info.Name
 		if info.CWD != "" {
 			data.CWD = info.CWD

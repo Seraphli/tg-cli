@@ -20,6 +20,9 @@ func handleMessageDisplay(bs *types.BotState, cb Callbacks, p *helpers.HookPaylo
 	if p.SessionID == "" || p.MessageID == "" {
 		return // final-with-empty-delta IS still recorded
 	}
+	if (p.Backend == "cc" || p.Backend == "") && len(p.PermissionMode) > 0 {
+		bs.SessionState.ObserveCCPrompt(p.SessionID, p.PromptID, p.DirectRuntime(nil).PermissionMode, false)
+	}
 	// Item 1 (busy TTL): stamp cc activity on every MD (delta + final) so the busy-OR read paths
 	// (the busy loop's cc classification) can bridge spinner-less streaming pauses. pi also emits
 	// MessageDisplay (different backend tag), so this is gated on backend==cc to avoid a stray entry.
@@ -49,6 +52,28 @@ func handleMessageDisplay(bs *types.BotState, cb Callbacks, p *helpers.HookPaylo
 		logger.Info(fmt.Sprintf("MessageDisplay delta: session=%s message_id=%s turn_id=%s index=%d final=%v delta=%s",
 			p.SessionID, p.MessageID, p.TurnID, p.Index, p.Final, p.Delta))
 	}
+	// Routing follows the pane, but runtime evidence belongs to the originating session.
+	meta := func(chat int64, topicID int) stores.StreamMeta {
+		session := bs.SessionState.FindInfoByID(p.SessionID)
+		m := stores.StreamMeta{
+			MessageID: p.MessageID, TurnID: p.TurnID, PromptID: p.PromptID, TmuxTarget: p.TmuxTarget,
+			Project: p.Project, CWD: p.CWD, Backend: p.Backend, ChatID: chat, TopicID: topicID,
+			Runtime: p.DirectRuntime(session),
+		}
+		if m.Backend == "" && session != nil {
+			m.Backend = session.Backend
+		}
+		if m.Backend == "" {
+			m.Backend = "cc"
+		}
+		if info := bs.SessionState.FindInfoByTarget(p.TmuxTarget); info != nil {
+			m.AgentName = info.Name
+			if info.CWD != "" {
+				m.CWD = info.CWD
+			}
+		}
+		return m
+	}
 	// Hot path: existing message_id → append without resolving chat (no LoadCredentials per delta). While the
 	// session is Stopped, AppendExisting routes the delta through the post-Stop state machine (commit 18) and
 	// returns a PostStopAction that drives the follow-up here (arm the NEW stream / flush on completion / drop
@@ -73,21 +98,7 @@ func handleMessageDisplay(bs *types.BotState, cb Callbacks, p *helpers.HookPaylo
 				bs.Streams.DropStopped(p.SessionID, p.MessageID)
 				return
 			}
-			info := bs.SessionState.FindInfoByTarget(p.TmuxTarget)
-			agentName, cwd, backend := "", p.CWD, "cc"
-			if info != nil {
-				agentName = info.Name
-				if info.CWD != "" {
-					cwd = info.CWD
-				}
-				if info.Backend != "" {
-					backend = info.Backend
-				}
-			}
-			_, complete := bs.Streams.ArmStopped(p.SessionID, p.MessageID, stores.StreamMeta{
-				MessageID: p.MessageID, TurnID: p.TurnID, PromptID: p.PromptID, TmuxTarget: p.TmuxTarget,
-				Project: p.Project, CWD: cwd, AgentName: agentName, Backend: backend, ChatID: chat, TopicID: topicID,
-			})
+			_, complete := bs.Streams.ArmStopped(p.SessionID, p.MessageID, meta(chat, topicID))
 			logger.Info(fmt.Sprintf("post-stop late MD accepted (stream): session=%s message_id=%s turn_id=%s index=%d",
 				p.SessionID, p.MessageID, p.TurnID, p.Index))
 			if complete {
@@ -122,32 +133,10 @@ func handleMessageDisplay(bs *types.BotState, cb Callbacks, p *helpers.HookPaylo
 	if chat == 0 {
 		return
 	}
-	info := bs.SessionState.FindInfoByTarget(p.TmuxTarget)
-	agentName, cwd, backend := "", p.CWD, "cc"
-	if info != nil {
-		agentName = info.Name
-		if info.CWD != "" {
-			cwd = info.CWD
-		}
-		if info.Backend != "" {
-			backend = info.Backend
-		}
-	}
 	// AppendDelta sets the per-session NewTextSinceTool flag when this is a new message bubble (f25: that flag
 	// now gates ONLY the pre-tool wait-skip; the compact-tool cycle reset keys on SendBelowSinceTool, the
 	// placement signal set in flushSession p3). The reset still happens IN the PreToolUse FIFO handler,
 	// serialized with Get/Store — no off-FIFO CompactTools.Reset here (that was the race).
-	bs.Streams.AppendDelta(p.SessionID, stores.StreamMeta{
-		MessageID:  p.MessageID,
-		TurnID:     p.TurnID,
-		PromptID:   p.PromptID,
-		TmuxTarget: p.TmuxTarget,
-		Project:    p.Project,
-		CWD:        cwd,
-		AgentName:  agentName,
-		Backend:    backend,
-		ChatID:     chat,
-		TopicID:    topicID,
-	}, p.Index, p.Delta, p.Final)
+	bs.Streams.AppendDelta(p.SessionID, meta(chat, topicID), p.Index, p.Delta, p.Final)
 	logDelta()
 }

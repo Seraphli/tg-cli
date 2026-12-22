@@ -24,7 +24,7 @@ import (
 type Callbacks struct {
 	ResolveChat              func(bs *types.BotState, tmuxTarget string) (int64, int)
 	ProcessTranscriptUpdates func(bs *types.BotState, sessionID, transcriptPath string, isQuestion ...bool) string
-	SendEventNotification    func(bs *types.BotState, chat int64, sessionID, event, project, cwd, tmuxTarget, body, toolName, agentName string, topicID int, owners ...telegram.Owner) (int, error)
+	SendEventNotification    func(bs *types.BotState, chat int64, sessionID string, nd notify.NotificationData, topicID int, owners ...telegram.Owner) (int, error)
 	TypingLog                func(format string, args ...interface{})
 	// RouteInjectQueue is the event-driven inject-queue trigger (R2/R5): on an MD-final it claims the target
 	// exactly-once, waits up to 5s for the next hook event (PreToolUse/Stop delivered via InjectRoute.SignalEvent),
@@ -169,6 +169,7 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 			cb.StreamFlushAwaitNewText(bs, p.SessionID)
 		}
 	}
+	nd := EventNotification(bs, p, "PermissionRequest", cwdForRoute, agentName, "")
 	if p.ToolName == "AskUserQuestion" {
 		var askInput pendingQuestionInput
 		if err := json.Unmarshal(p.ToolInput, &askInput); err != nil {
@@ -179,10 +180,8 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 		}
 		qData := notify.QuestionData{
 			Project: p.Project, CWD: cwdForRoute, TmuxTarget: p.TmuxTarget, Questions: askInput.Questions,
-			AgentName: agentName, CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget), ContextUsedPct: -1,
-		}
-		if usage, ok := readHookContextUsage(bs, p); ok {
-			qData.ContextUsedPct, qData.ContextUsedTokens, qData.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
+			AgentName: agentName, CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget), Runtime: nd.Runtime,
+			ContextUsedPct: nd.ContextUsedPct, ContextUsedTokens: nd.ContextUsedTokens, ContextWindowSize: nd.ContextWindowSize,
 		}
 		// Keep the descriptions and action card together in the session's Message FIFO.
 		var result stores.SendResult
@@ -279,7 +278,7 @@ func executeSendPendingMessage(bs *types.BotState, cb Callbacks, entry *stores.P
 	data := notify.PermissionData{
 		Project: p.Project, CWD: cwdForRoute, TmuxTarget: p.TmuxTarget,
 		ToolName: p.ToolName, ToolInput: toolInput, SuggestionDesc: sugDesc,
-		AgentName: agentName, CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget),
+		AgentName: agentName, CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget), Runtime: nd.Runtime,
 	}
 	// The Hook FIFO waits for the send on the Message FIFO so the hook can return its message ID.
 	var result stores.SendResult

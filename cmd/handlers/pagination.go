@@ -43,7 +43,7 @@ func buildPageView(entry *stores.PageEntry) (rich, legacy string, markup *tg.Rep
 		Event: entry.Event, Project: entry.Project, CWD: entry.CWD,
 		Body: entry.Chunks[page-1], TmuxTarget: entry.TmuxTarget, ToolName: entry.ToolName,
 		CLICommand: entry.CLICommand, AgentName: entry.AgentName, Backend: entry.Backend,
-		ContextUsedPct: -1, Page: page, TotalPages: total,
+		ContextUsedPct: -1, Page: page, TotalPages: total, Runtime: entry.Runtime,
 		CronJobID: entry.CronJobID, CronName: entry.CronName, CronNoHeader: entry.CronNoHeader,
 		SendFrom: entry.SendFrom, SendNoHeader: entry.SendNoHeader, DeliveryStatus: entry.DeliveryStatus,
 	}

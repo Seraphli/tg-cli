@@ -8,6 +8,9 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/Seraphli/tg-cli/internal/notify"
 )
 
 type AGYTool struct {
@@ -38,13 +41,40 @@ func NormalizeAGYTool(tool AGYTool) (string, json.RawMessage) {
 }
 
 type AGYRecord struct {
-	Step      int       `json:"step_index"`
-	Timestamp string    `json:"created_at"`
-	Kind      string    `json:"type"`
-	Source    string    `json:"source"`
-	Status    string    `json:"status"`
-	Content   string    `json:"content"`
-	Tools     []AGYTool `json:"tool_calls"`
+	Step      int             `json:"step_index"`
+	Timestamp string          `json:"created_at"`
+	Kind      string          `json:"type"`
+	Source    string          `json:"source"`
+	Status    string          `json:"status"`
+	Content   string          `json:"content"`
+	Tools     []AGYTool       `json:"tool_calls"`
+	Model     json.RawMessage `json:"model,omitempty"`
+}
+
+// AGYTurnRuntime uses the native display only if it was observed during this turn.
+func AGYTurnRuntime(sessionID string, anchor AGYRecord, records []AGYRecord) notify.RuntimeInfo {
+	var runtime notify.RuntimeInfo
+	if snapshot, _, _ := readContextSnapshot(sessionID); snapshot.Backend == "agy" {
+		runtime = snapshot.Runtime
+		if since, err := time.Parse(time.RFC3339Nano, anchor.Timestamp); err != nil || snapshot.RuntimeAt.Before(since) {
+			runtime.Model, runtime.Effort = "", ""
+		}
+	}
+	if runtime.Model == "" {
+		runtime.Model = AGYPlannerModel(records, anchor.Step)
+	}
+	return runtime
+}
+
+func AGYPlannerModel(records []AGYRecord, after int) string {
+	for i := len(records) - 1; i >= 0 && records[i].Step > after; i-- {
+		if records[i].Kind == "PLANNER_RESPONSE" {
+			if model := optionalString(records[i].Model); model != "" {
+				return model
+			}
+		}
+	}
+	return ""
 }
 
 func (r AGYRecord) Identity() string { return fmt.Sprintf("%d/%s", r.Step, r.Timestamp) }

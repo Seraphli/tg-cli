@@ -12,6 +12,13 @@ import (
 // PostCompactEvent is the successful compaction event shared by all backends.
 const PostCompactEvent = "PostCompact"
 
+// RuntimeInfo holds the session settings observed for a single notification.
+type RuntimeInfo struct {
+	Model, Effort, Tier, Speed string
+	Fast                       string // "on" or "off" for an explicit switch, empty if unknown
+	PermissionMode, Sandbox    string
+}
+
 type NotificationData struct {
 	Event             string
 	Project           string
@@ -22,6 +29,7 @@ type NotificationData struct {
 	AgentName         string
 	Backend           string // "cc" or "codex"
 	CLICommand        string
+	Runtime           RuntimeInfo
 	Page              int // 0 = no pagination
 	TotalPages        int
 	ContextUsedPct    int // -1 means no data
@@ -79,6 +87,7 @@ type PermissionData struct {
 	SuggestionDesc string
 	AgentName      string
 	CLICommand     string
+	Runtime        RuntimeInfo
 }
 
 type QuestionOption struct {
@@ -103,6 +112,7 @@ type QuestionData struct {
 	Questions         []QuestionEntry
 	AgentName         string
 	CLICommand        string
+	Runtime           RuntimeInfo
 	ContextUsedPct    int
 	ContextUsedTokens int
 	ContextWindowSize int
@@ -153,6 +163,7 @@ type HeaderInfo struct {
 	CWD               string
 	TmuxTarget        string
 	CLICommand        string
+	Runtime           RuntimeInfo
 	ContextUsedPct    int // -1 means no data
 	ContextUsedTokens int
 	ContextWindowSize int
@@ -191,7 +202,8 @@ func buildHeader(firstLine string, h HeaderInfo) []string {
 	lines := []string{firstLine}
 	// f29: the 📂 folder line is now conditional (was unconditional) — an event with no project/CWD
 	// (SessionSend, a CWD-less Cron) no longer renders an empty "📂 " line.
-	if pd := projectDisplay(h.Project, h.CWD); pd != "" {
+	pd := projectDisplay(h.Project, h.CWD)
+	if pd != "" {
 		lines = append(lines, "📂 "+escapeHeaderField(pd, 320))
 	}
 	// f29: the sender identity renders as a 👤 line inside the metadata/details block (boss: sender in the
@@ -206,6 +218,34 @@ func buildHeader(firstLine string, h HeaderInfo) []string {
 	}
 	if h.TmuxTarget != "" {
 		lines = append(lines, "📟 "+markdown.EscapeHTML(FormatPaneID(h.TmuxTarget)))
+	}
+	// Only a folder or sender anchors the collapsible metadata block.
+	if r := h.Runtime; r != (RuntimeInfo{}) && (pd != "" || h.SendFrom != "") {
+		var fields []string
+		add := func(label, value string) {
+			if value = strings.TrimSpace(value); value != "" {
+				value = strings.ReplaceAll(strings.ReplaceAll(value, "\r", " "), "\n", " ")
+				// Keep literal separators in values distinct from the field delimiter.
+				value = strings.ReplaceAll(markdown.EscapeHTML(value), " · ", " &#183; ")
+				fields = append(fields, label+": "+value)
+			}
+		}
+		add("Model", r.Model)
+		add("Effort", r.Effort)
+		add("Tier", r.Tier)
+		add("Speed", r.Speed)
+		if r.Fast == "on" || r.Fast == "off" {
+			add("Fast", r.Fast)
+		}
+		if len(fields) > 0 {
+			lines = append(lines, "🤖 "+strings.Join(fields, " · "))
+			fields = fields[:0]
+		}
+		add("Permission Mode", r.PermissionMode)
+		add("Sandbox", r.Sandbox)
+		if len(fields) > 0 {
+			lines = append(lines, "🔒 "+strings.Join(fields, " · "))
+		}
 	}
 	if h.ContextUsedPct >= 0 {
 		used := float64(h.ContextUsedTokens)
@@ -349,7 +389,7 @@ func BuildNotificationText(data NotificationData) string {
 	}
 	lines := buildHeader(statusLine, HeaderInfo{
 		Project: data.Project, CWD: data.CWD, TmuxTarget: data.TmuxTarget,
-		CLICommand: data.CLICommand, ContextUsedPct: data.ContextUsedPct,
+		CLICommand: data.CLICommand, Runtime: data.Runtime, ContextUsedPct: data.ContextUsedPct,
 		ContextUsedTokens: data.ContextUsedTokens, ContextWindowSize: data.ContextWindowSize,
 		SendFrom: data.SendFrom, SendKind: sendKind,
 	})
@@ -413,6 +453,7 @@ func (data *NotificationData) ReduceOptionalMetadata() bool {
 func (data *NotificationData) ClearOptionalMetadata() {
 	data.Project, data.CWD, data.CLICommand = "", "", ""
 	data.AgentName, data.SendFrom = "", ""
+	data.Runtime = RuntimeInfo{}
 	data.ContextUsedPct = -1
 	data.ContextUsedTokens, data.ContextWindowSize = 0, 0
 }
@@ -424,7 +465,7 @@ func BuildPermissionText(data PermissionData) string {
 	}
 	lines := buildHeader(firstLine, HeaderInfo{
 		Project: data.Project, CWD: data.CWD, TmuxTarget: data.TmuxTarget,
-		CLICommand: data.CLICommand, ContextUsedPct: -1,
+		CLICommand: data.CLICommand, Runtime: data.Runtime, ContextUsedPct: -1,
 	})
 	lines = append(lines, "", "🔧 Tool: "+escapeHeaderField(data.ToolName, 128))
 	// Show key fields from tool_input

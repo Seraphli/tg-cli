@@ -23,6 +23,8 @@ type SessionInfo struct {
 	Backend             string
 	RouteLine           string // the "Route resolved" line last written for this session; not persisted (SessionEntry and save() stay as they are)
 	codexActionRequired bool   // the current native warning episode has been observed; runtime only
+	ccPromptID          string
+	ccPermission        string
 }
 
 // SessionEntry is the JSON-serializable form of SessionInfo.
@@ -101,7 +103,9 @@ func (s *SessionStateStore) Add(sessionID, tmuxTarget, cwd, transcriptPath strin
 		projectDir = filepath.Dir(transcriptPath)
 	}
 	s.sessions[sessionID] = SessionInfo{TmuxTarget: tmuxTarget, CWD: cwd, ProjectDir: projectDir, TranscriptPath: transcriptPath, Name: staleName,
-		codexActionRequired: s.sessions[sessionID].codexActionRequired}
+		codexActionRequired: s.sessions[sessionID].codexActionRequired,
+		ccPromptID:          s.sessions[sessionID].ccPromptID,
+		ccPermission:        s.sessions[sessionID].ccPermission}
 	s.mu.Unlock()
 	s.save()
 }
@@ -376,6 +380,30 @@ func (s *SessionStateStore) FindByName(name string) *SessionInfo {
 		}
 	}
 	return nil
+}
+
+// ObserveCCPrompt replaces the prompt on submit or reset. Late events cannot change it.
+func (s *SessionStateStore) ObserveCCPrompt(sessionID, promptID, mode string, submit bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, ok := s.sessions[sessionID]
+	if !ok || (!submit && (promptID == "" || promptID != info.ccPromptID || mode == "")) {
+		return
+	}
+	if promptID != info.ccPromptID || promptID == "" {
+		info.ccPromptID, info.ccPermission = promptID, ""
+	}
+	if promptID != "" && mode != "" {
+		info.ccPermission = mode
+	}
+	s.sessions[sessionID] = info
+}
+
+func (info SessionInfo) CCPermission(promptID string) string {
+	if promptID != "" && promptID == info.ccPromptID {
+		return info.ccPermission
+	}
+	return ""
 }
 
 // FindInfoByID returns the SessionInfo for a session ID.

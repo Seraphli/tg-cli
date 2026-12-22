@@ -14,6 +14,9 @@ import (
 )
 
 func handleSessionStart(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, chat int64, cwdForRoute, hookAgentName string, hookTopicID int) {
+	if p.Backend == "cc" || p.Backend == "" {
+		bs.SessionState.ObserveCCPrompt(p.SessionID, "", "", true)
+	}
 	// Skip temp usage sessions
 	if p.TmuxTarget != "" {
 		if target, err := injector.ParseTarget(p.TmuxTarget); err == nil {
@@ -34,13 +37,10 @@ func handleSessionStart(bs *types.BotState, cb Callbacks, p *helpers.HookPayload
 	resetCompactAndScheduleDelete(bs, p.SessionID)
 	// The native PostCompact event owns the completion notice.
 	if p.Source != "compact" {
-		var body string
-		if p.Source == "resume" && p.TranscriptPath != "" {
-			body = helpers.ReadLastAssistantText(p.TranscriptPath)
-		}
+		nd := EventNotification(bs, p, "SessionStart", cwdForRoute, hookAgentName, "")
 		// Send on the Message FIFO so Telegram I/O does not delay registration.
 		bs.MessageQueue.DispatchAsync(p.SessionID, "msg:sessionstart-notify", func() error {
-			cb.SendEventNotification(bs, chat, p.SessionID, "SessionStart", p.Project, cwdForRoute, p.TmuxTarget, body, "", hookAgentName, hookTopicID)
+			cb.SendEventNotification(bs, chat, p.SessionID, nd, hookTopicID)
 			return nil
 		})
 	}
@@ -188,6 +188,9 @@ func handleSessionEnd(bs *types.BotState, cb Callbacks, p *helpers.HookPayload, 
 }
 
 func handleUserPromptSubmit(bs *types.BotState, cb Callbacks, p *helpers.HookPayload) {
+	if p.Backend == "cc" || p.Backend == "" {
+		bs.SessionState.ObserveCCPrompt(p.SessionID, p.PromptID, p.DirectRuntime(nil).PermissionMode, true)
+	}
 	if p.TmuxTarget != "" {
 		// A submit makes the session busy at once; the busy loop classifies it from the next tick.
 		bs.HookRunning.SetBusyState(p.TmuxTarget, stores.BusyWorking, "")

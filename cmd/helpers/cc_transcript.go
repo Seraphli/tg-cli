@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"strings"
+
+	"github.com/Seraphli/tg-cli/internal/notify"
 )
 
 // ParseCCTranscript parses Claude Code JSONL transcript format.
@@ -143,6 +145,72 @@ func ParseCCTranscript(f *os.File, noTools bool, filteredTools map[string]bool, 
 		}
 	}
 	return entries
+}
+
+// ReadCCRuntime joins an assistant to its enclosing main-session user prompt.
+// Tool results can repeat the prompt ID or omit it between assistant messages.
+func ReadCCRuntime(path, sessionID, promptID, messageID string) notify.RuntimeInfo {
+	if path == "" || sessionID == "" || promptID == "" {
+		return notify.RuntimeInfo{}
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return notify.RuntimeInfo{}
+	}
+	defer f.Close()
+	reader, err := newBackwardLineReader(f)
+	if err != nil {
+		return notify.RuntimeInfo{}
+	}
+	var result notify.RuntimeInfo
+	found := false
+	for line, ok := reader.next(); ok; line, ok = reader.next() {
+		var record struct {
+			Type, SessionID, PromptID    string
+			IsSidechain, IsMeta          bool
+			Model, Effort, PerTurnEffort json.RawMessage
+			Message                      struct {
+				ID    string
+				Model json.RawMessage
+				Usage struct{ Speed json.RawMessage }
+			}
+		}
+		if json.Unmarshal([]byte(line), &record) != nil || record.IsSidechain || record.IsMeta || record.SessionID != sessionID {
+			continue
+		}
+		switch record.Type {
+		case "user":
+			if record.PromptID == "" {
+				var tool struct {
+					Message struct{ Content []struct{ Type string } }
+				}
+				if json.Unmarshal([]byte(line), &tool) == nil && len(tool.Message.Content) > 0 && tool.Message.Content[0].Type == "tool_result" {
+					continue
+				}
+			}
+			if record.PromptID != promptID {
+				return notify.RuntimeInfo{}
+			}
+			if found {
+				return result
+			}
+		case "assistant":
+			if found || (messageID != "" && record.Message.ID != messageID) || (record.PromptID != "" && record.PromptID != promptID) {
+				continue
+			}
+			model := optionalString(record.Message.Model)
+			if model == "<synthetic>" || optionalString(record.Model) == "<synthetic>" {
+				continue
+			}
+			found = true
+			result.Model, result.Speed = model, optionalString(record.Message.Usage.Speed)
+			result.Effort = optionalString(record.PerTurnEffort)
+			if result.Effort == "" {
+				result.Effort = optionalString(record.Effort)
+			}
+		}
+	}
+	return notify.RuntimeInfo{}
 }
 
 // tailBlock is one content block inside a CC transcript assistant message (text/tool_use/thinking).

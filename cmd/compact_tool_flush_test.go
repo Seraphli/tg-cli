@@ -31,6 +31,7 @@ func postCompactPageTool(rig *hookRig, id, path string) {
 
 func TestCompactToolHeaderBudget(t *testing.T) {
 	base := notify.NotificationData{Event: "CompactTool", AgentName: "Agent", Project: "probe", TmuxTarget: "%15",
+		Runtime:    notify.RuntimeInfo{Model: "gpt-6", Effort: "high", PermissionMode: "never"},
 		CLICommand: strings.Repeat("x", 40000), ContextUsedPct: 25, ContextUsedTokens: 25000, ContextWindowSize: 100000}
 	t.Run("merge", func(t *testing.T) {
 		nd := base
@@ -39,9 +40,14 @@ func TestCompactToolHeaderBudget(t *testing.T) {
 		if !helpers.FitsRichNotification(&nd, 700) {
 			t.Fatal("short tool details did not merge")
 		}
+		raw := base
+		if notify.NotificationBodyBudget(&raw, 4000, false) == 0 || raw.CLICommand != "" || raw.Runtime != base.Runtime {
+			t.Fatal("raw CLI reduction lost runtime")
+		}
 		text := helpers.FinalizeRichHTMLWithID(notify.BuildNotificationText(nd), 73)
 		header, body, ok := strings.Cut(text, "</details>")
 		if !ok || !strings.Contains(header, "[Agent]") || !strings.Contains(header, "<details><summary>📋 C:25%") ||
+			!strings.Contains(header, " gpt-6 H</summary>") || !strings.Contains(header, "🔒 Permission Mode: never") ||
 			!strings.Contains(header, "🆔 #73") || !strings.Contains(header, "📂 probe") || !strings.Contains(header, "📟 %15") ||
 			strings.Contains(text, "🖥") || !strings.Contains(body, "FIRST") || strings.Index(body, "SECOND") <= strings.Index(body, "FIRST") {
 			t.Fatalf("lost folded metadata or tool order: %.700q", text)
@@ -55,7 +61,9 @@ func TestCompactToolHeaderBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 		text, _, err := helpers.NotificationPageView(entry, helpers.PageRich)
-		if err != nil || !strings.Contains(text, "Tool Activity") || !strings.Contains(text, "📟 %15") ||
+		text = helpers.FinalizeRichHTML(text)
+		if err != nil || strings.ContainsAny(text, "🤖🔒📋") || strings.Contains(text, "gpt-6") || entry.Runtime != (notify.RuntimeInfo{}) ||
+			!strings.Contains(text, "Tool Activity") || !strings.Contains(text, "📟 %15") ||
 			!strings.Contains(text, nd.Body) || strings.ContainsAny(text, "📂📊🖥") || strings.Contains(text, "[Agent]") {
 			t.Fatalf("invalid minimal notification: %q, %v", text, err)
 		}
@@ -231,7 +239,9 @@ func TestCompactTool_LegacyDeliveryAndEdit(t *testing.T) {
 				}
 				return delivered
 			})
+			switchToolRuntime(t, rig, "gpt-6")
 			postCompactPageTool(rig, "first", "FIRST")
+			switchToolRuntime(t, rig, "gpt-6.2-sol")
 			initial, ok := rig.bs.CompactTools.Get(rigSession)
 			if !ok || initial.ChatID != chatID || initial.Rich == fallbackOnSend {
 				t.Fatal("compact tool did not record its actual initial destination and format")
@@ -267,6 +277,9 @@ func TestCompactTool_LegacyDeliveryAndEdit(t *testing.T) {
 				notificationRequest(t, calls[0], true, 30000)
 			}
 			pages := notificationPagesFromTelegram(t, rig, chatID, msgID, calls[count-1], false, 4096)
+			if !strings.Contains(pages, "🤖 Model: gpt-6 · Effort: high") || strings.Contains(pages, "gpt-6.2-sol") {
+				t.Fatal("merged tool edit used a newer turn")
+			}
 			if !strings.Contains(pages, "FIRST") || !strings.Contains(pages, "LEGACY-TAIL") || strings.Count(pages, "详") < 6000 {
 				t.Fatal("legacy compact pages lost tool details")
 			}

@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/Seraphli/tg-cli/cmd/helpers"
+	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/spf13/cobra"
 )
 
@@ -59,13 +60,25 @@ func (p agyStatuslinePayload) contextUsage(override string) (helpers.ContextUsag
 	return usage, true
 }
 
-func (p agyStatuslinePayload) publishContext() {
-	if !helpers.ValidAGYID(p.ConversationID) {
-		return
+func (p agyStatuslinePayload) publishContext(mode string) notify.RuntimeInfo {
+	var model struct {
+		ID          string `json:"id"`
+		DisplayName string `json:"display_name"`
+		Effort      string `json:"effort"`
 	}
-	if usage, ok := p.contextUsage(os.Getenv(agyAutoCompactOverride)); ok {
-		_ = helpers.WriteContextSnapshot(p.ConversationID, "agy", usage)
+	_ = json.Unmarshal(p.Model, &model)
+	runtime := notify.RuntimeInfo{Model: agyFooterField(model.DisplayName), Effort: agyFooterField(model.Effort), PermissionMode: mode}
+	if runtime.Model == "" {
+		runtime.Model = agyFooterField(model.ID)
 	}
+	if mode == "accept-edits" {
+		runtime.PermissionMode = "acceptEdits"
+	}
+	if helpers.ValidAGYID(p.ConversationID) {
+		usage, _ := p.contextUsage(os.Getenv(agyAutoCompactOverride))
+		_ = helpers.WriteAGYStatus(p.ConversationID, usage, runtime)
+	}
+	return runtime
 }
 
 func runAGYFooter(cmd *cobra.Command, args []string) error {
@@ -80,24 +93,15 @@ func runAGYFooter(cmd *cobra.Command, args []string) error {
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
 	}
-	var model struct {
-		ID          string `json:"id"`
-		DisplayName string `json:"display_name"`
-		Effort      string `json:"effort"`
-	}
-	_ = json.Unmarshal(payload.Model, &model)
-	name := agyFooterField(model.DisplayName)
-	if name == "" {
-		name = agyFooterField(model.ID)
-	}
+	runtime := payload.publishContext(payload.titleMode())
+	name := runtime.Model
 	if name == "" {
 		name = "Antigravity"
 	}
 	parts := []string{name}
-	if effort := agyFooterField(model.Effort); effort != "" {
-		parts = append(parts, effort)
+	if runtime.Effort != "" {
+		parts = append(parts, runtime.Effort)
 	}
-	payload.publishContext()
 	contextField := "Context —"
 	if helpers.ValidAGYID(payload.ConversationID) {
 		if usage, ok := helpers.ReadContextSnapshot(payload.ConversationID); ok {
@@ -150,7 +154,8 @@ func runAGYStatusline(cmd *cobra.Command, args []string) error {
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return err
 	}
-	payload.publishContext()
+	mode := payload.titleMode()
+	payload.publishContext(mode)
 
 	prior, _ := hex.DecodeString(args[1])
 	title := "Antigravity"
@@ -163,7 +168,7 @@ func runAGYStatusline(cmd *cobra.Command, args []string) error {
 			title = strings.Join(strings.Fields(string(out)), " ")
 		}
 	}
-	if mode := payload.titleMode(); mode != "" {
+	if mode != "" {
 		title += " [tg-cli-agy-mode:" + mode + "]"
 	}
 	if !helpers.ValidAGYID(payload.ConversationID) {

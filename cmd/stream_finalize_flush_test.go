@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/Seraphli/tg-cli/cmd/stores"
 	"github.com/Seraphli/tg-cli/cmd/types"
+	"github.com/Seraphli/tg-cli/internal/notify"
 	"github.com/Seraphli/tg-cli/internal/telegram"
 	"github.com/Seraphli/tg-cli/internal/tgfake"
 	"github.com/gotd/td/bin"
@@ -198,6 +201,60 @@ func checkStreamSource(t *testing.T, pages []stores.StreamPage, source string) s
 		t.Fatalf("delivered ranges end at %d, want %d", cursor, len(source))
 	}
 	return combined.String()
+}
+
+func useCCSnapshotDir(t *testing.T) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "cc.*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("TMPDIR", dir)
+}
+
+func writeCCStatusModel(t *testing.T, id, name string) {
+	t.Helper()
+	feedStdin(t, fmt.Sprintf(`{"session_id":%q,"model":{"id":%q,"display_name":%q}}`, rigSession, id, name))
+	captureStdout(t)
+	if err := runStatusline(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCCStreamRuntime(t *testing.T) {
+	useCCSnapshotDir(t)
+	writeCCStatusModel(t, "claude-opus-4-6", "Opus 4.6")
+	rig := newHookRig(t, "cc")
+	path := filepath.Join(t.TempDir(), "turn.jsonl")
+	records := `{"type":"user","sessionId":"sess-late","promptId":"q"}
+{"type":"assistant","sessionId":"sess-late","effort":"medium","perTurnEffort":"high","message":{"id":"answer","model":"claude-opus-4-6","usage":{"speed":"standard"}}}
+{"type":"assistant","sessionId":"sess-late","effort":"low","message":{"id":"other","model":"other"}}
+`
+	if err := os.WriteFile(path, []byte(records), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rig.post("UserPromptSubmit", map[string]any{"prompt_id": "q", "transcript_path": path, "permission_mode": "bypassPermissions"})
+	rig.post("MessageDisplay", map[string]any{"prompt_id": "q", "message_id": "answer", "delta": "Checking the files.", "final": true})
+	drainNotificationQueues(rig)
+	if !flushSession(rig.bs, rigSession, false, false, flushSync) {
+		t.Fatal("no stream preview")
+	}
+	writeCCStatusModel(t, "claude-sonnet-5", "Sonnet 5")
+	if err := os.WriteFile(path, []byte(`{"type":"user","sessionId":"sess-late","promptId":"next"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !flushSession(rig.bs, rigSession, true, false, flushSync) || len(rig.tg.Calls()) != 2 {
+		t.Fatalf("missing Stop relabel: %v", rig.tg.Methods())
+	}
+	for _, call := range rig.tg.Calls() {
+		head, body, ok := strings.Cut(notificationRequest(t, call, true, 30000), "</details>")
+		if !ok || !strings.Contains(head, "<summary>📋 Opus 4.6 H</summary>") ||
+			!strings.Contains(head, "🤖 Model: Opus 4.6 · Effort: high · Speed: standard<br>🔒 Permission Mode: bypass<br>") ||
+			!strings.Contains(body, "Checking the files.") {
+			t.Fatalf("incorrect stream header or body: %s / %s", head, body)
+		}
+	}
 }
 
 func TestStreamFinalPageBudget(t *testing.T) {
@@ -675,7 +732,7 @@ func TestStreamLateReceipts(t *testing.T) {
 					t.Fatal(err)
 				}
 				o := telegram.Owner{Kind: "stop", SessionID: sid, TurnID: meta.TurnID, PromptID: meta.PromptID}
-				_, err := deliverEventNotification(bs, meta.ChatID, sid, "Stop", "", "", "", body, "", "", meta.TopicID, o)
+				_, err := deliverEventNotification(bs, meta.ChatID, sid, notify.NotificationData{Event: "Stop", Body: body, ContextUsedPct: -1}, meta.TopicID, o)
 				var pending *telegram.PendingError
 				if !errors.As(err, &pending) || len(r.sent) != count {
 					t.Fatal("direct replay sent the pending terminal again")
@@ -730,7 +787,7 @@ func TestDirectStopPendingBelongsToTurn(t *testing.T) {
 	r.attach(t, bs)
 	o := telegram.Owner{Kind: "stop", SessionID: "turn-session"}
 	send := func() (int, error) {
-		return deliverEventNotification(bs, -1002, o.SessionID, "Stop", "", "", "", "same body", "", "", 7, o)
+		return deliverEventNotification(bs, -1002, o.SessionID, notify.NotificationData{Event: "Stop", Body: "same body", ContextUsedPct: -1}, 7, o)
 	}
 	_, err := send()
 	var first *telegram.PendingError

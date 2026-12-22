@@ -26,9 +26,10 @@ func handleCCStopFailure(bs *types.BotState, cb Callbacks, p *helpers.HookPayloa
 	}
 	if chat != 0 {
 		body := "⚠️ cc run error\n\n" + p.LastAssistantMessage
+		nd := EventNotification(bs, p, "AgentError", cwdForRoute, hookAgentName, body)
 		flushCompactPending(bs, p.SessionID)
 		bs.MessageQueue.DispatchAsync(p.SessionID, "msg:agent-error-notify", func() error {
-			cb.SendEventNotification(bs, chat, p.SessionID, "AgentError", p.Project, cwdForRoute, p.TmuxTarget, body, "", hookAgentName, hookTopicID)
+			cb.SendEventNotification(bs, chat, p.SessionID, nd, hookTopicID)
 			return nil
 		})
 		// A weekly-window rate limit opens a popup and waits for a choice; the 5-hour window shows none and

@@ -107,6 +107,9 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 					bs.SessionState.SetBackend(p.SessionID, p.Backend)
 				}
 			}
+			if (p.Backend == "cc" || p.Backend == "") && event != "SessionStart" && event != "UserPromptSubmit" && len(p.PermissionMode) > 0 {
+				bs.SessionState.ObserveCCPrompt(p.SessionID, p.PromptID, p.DirectRuntime(nil).PermissionMode, false)
+			}
 			// Use stored session CWD for routing to avoid drift from cd commands in CC
 			cwdForRoute := p.CWD
 			hookInfo := bs.SessionState.FindInfoByTarget(p.TmuxTarget)
@@ -156,12 +159,10 @@ func Register(mux *http.ServeMux, bs *types.BotState, port int, cb Callbacks) {
 				// msg_id is not reused).
 				if chat != 0 {
 					body := cb.ProcessTranscriptUpdates(bs, p.SessionID, p.TranscriptPath)
-					defChat := chat
-					defEvent := event
-					defBody := body
+					nd := EventNotification(bs, p, event, cwdForRoute, hookAgentName, body)
 					flushCompactPending(bs, p.SessionID)
 					bs.MessageQueue.DispatchAsync(p.SessionID, "msg:default-notify", func() error {
-						cb.SendEventNotification(bs, defChat, p.SessionID, defEvent, p.Project, cwdForRoute, p.TmuxTarget, defBody, "", hookAgentName, hookTopicID)
+						cb.SendEventNotification(bs, chat, p.SessionID, nd, hookTopicID)
 						return nil
 					})
 				}
@@ -177,16 +178,68 @@ func queueCompactionNotice(bs *types.BotState, cb Callbacks, p *helpers.HookPayl
 		return
 	}
 	resetCompactAndScheduleDelete(bs, p.SessionID)
+	nd := EventNotification(bs, p, notify.PostCompactEvent, cwd, name, "Conversation compacted.")
 	bs.MessageQueue.DispatchAsync(p.SessionID, "msg:compaction-notice", func() error {
-		cb.SendEventNotification(bs, chat, p.SessionID, notify.PostCompactEvent, p.Project, cwd, p.TmuxTarget, "Conversation compacted.", "", name, topic)
+		cb.SendEventNotification(bs, chat, p.SessionID, nd, topic)
 		return nil
 	})
 }
 
-func readHookContextUsage(bs *types.BotState, p *helpers.HookPayload) (helpers.ContextUsage, bool) {
-	info := bs.SessionState.FindInfoByID(p.SessionID)
-	if (info == nil || info.Backend == "" || info.TranscriptPath == "") && p.Backend == "codex" && p.TranscriptPath != "" {
-		info = &stores.SessionInfo{Backend: p.Backend, TmuxTarget: p.TmuxTarget, TranscriptPath: p.TranscriptPath}
+// EventNotification freezes the originating session's evidence before dispatch to the Message FIFO.
+func EventNotification(bs *types.BotState, p *helpers.HookPayload, event, cwd, name, body string) notify.NotificationData {
+	nd := notify.NotificationData{
+		Event: event, Project: p.Project, CWD: cwd, TmuxTarget: p.TmuxTarget, AgentName: name,
+		Body: body, Backend: p.Backend, ContextUsedPct: -1,
 	}
-	return helpers.ReadSessionContextUsage(p.SessionID, info)
+	if event == notify.PostCompactEvent {
+		return nd
+	}
+	// SessionStart precedes registration. Only use a copy matched by session ID.
+	info := bs.SessionState.FindInfoByID(p.SessionID)
+	if info == nil {
+		info = &stores.SessionInfo{}
+	}
+	if p.Backend != "" {
+		info.Backend = p.Backend
+	}
+	if p.TranscriptPath != "" {
+		info.TranscriptPath = p.TranscriptPath
+	}
+	nd.Backend = info.Backend
+	if nd.Backend == "" {
+		nd.Backend = "cc"
+	}
+	nd.Runtime = p.DirectRuntime(info)
+	if nd.Backend == "agy" && event == "Stop" {
+		// The native context refresh is queued ahead of delivery.
+		return nd
+	}
+	var usage helpers.ContextUsage
+	var runtime notify.RuntimeInfo
+	var ok bool
+	if nd.Backend == "cc" {
+		if event != "SessionStart" {
+			assistant := helpers.ReadCCRuntime(info.TranscriptPath, p.SessionID, p.PromptID, p.MessageID)
+			if assistant.Model != "" {
+				nd.Runtime.Model = assistant.Model
+			}
+			nd.Runtime.Effort, nd.Runtime.Speed = assistant.Effort, assistant.Speed
+		}
+		usage, nd.Runtime.Model, ok = helpers.ReadCCHeaderContext(p.SessionID, nd.Runtime.Model)
+	} else {
+		usage, runtime, ok = helpers.ReadSessionContext(p.SessionID, info)
+	}
+	if ok {
+		nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
+	}
+	switch nd.Backend {
+	case "codex":
+		nd.Runtime = runtime
+		nd.Runtime.Model = helpers.CodexDisplayName(info.TranscriptPath, runtime.Model)
+	case "agy":
+		if event == "SessionStart" {
+			nd.Runtime = runtime
+		}
+	}
+	return nd
 }

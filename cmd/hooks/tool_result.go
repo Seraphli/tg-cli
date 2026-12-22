@@ -67,9 +67,9 @@ func applyToolResultEditAt(bs *types.BotState, sessionID, project, cwd, tmuxTarg
 		format = helpers.PageLegacy
 	}
 	var nd notify.NotificationData
-	if exists && !previous.RawMode {
+	if exists {
 		nd = helpers.NotificationPageData(previous)
-		if !previous.Rich {
+		if !previous.RawMode && !previous.Rich {
 			format = helpers.PageLegacy
 		}
 	} else {

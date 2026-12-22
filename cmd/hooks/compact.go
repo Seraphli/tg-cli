@@ -18,15 +18,8 @@ import (
 
 func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat int64, topicID int, cwd, agentName string, cfg config.AppConfig) {
 	line := notify.BuildCompactToolDetails(p.ToolName, p.ToolInput, cwd, cfg.CompactToolMaxLen)
-	nd := notify.NotificationData{
-		Event: "CompactTool", Project: p.Project, CWD: cwd, TmuxTarget: p.TmuxTarget, AgentName: agentName,
-		CLICommand: helpers.GetPaneCLICommand(p.TmuxTarget), ContextUsedPct: -1, Body: line,
-	}
-	if usage, ok := readHookContextUsage(bs, p); ok {
-		nd.ContextUsedPct, nd.ContextUsedTokens, nd.ContextWindowSize = int(usage.Percent), usage.UsedTokens, usage.WindowSize
-	}
 	if existing, ok := bs.CompactTools.Get(p.SessionID); ok {
-		combined := nd
+		combined := existing.Data
 		combined.Body = strings.Join(append(existing.Lines, line), "\n")
 		if helpers.FitsRichNotification(&combined, cfg.RichMaxRunes) {
 			bs.CompactTools.Append(p.SessionID, combined, p.ToolName, line)
@@ -36,6 +29,8 @@ func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat int64, 
 		topicID = existing.TopicID
 	}
 
+	nd := EventNotification(bs, p, "CompactTool", cwd, agentName, line)
+	nd.CLICommand = helpers.GetPaneCLICommand(p.TmuxTarget)
 	view, err := helpers.BuildNotificationPages(nd, helpers.PageRich, cfg.RichMaxRunes)
 	if err != nil {
 		logger.Error(fmt.Sprintf("compact tool page build failed: %v", err))
@@ -45,6 +40,8 @@ func enqueueCompactTool(bs *types.BotState, p *helpers.HookPayload, chat int64, 
 	oldID, pending := bs.CompactTools.ResetAndTake(p.SessionID)
 	var group *stores.CompactToolEntry
 	if len(view.Chunks) == 1 {
+		nd = helpers.NotificationPageData(view)
+		nd.Body = line
 		group = &stores.CompactToolEntry{
 			InternalID: bs.MsgIDMap.Allocate(), ChatID: chat, TopicID: topicID,
 			Lines: []string{line}, Rich: true, Data: nd, Tool: p.ToolName, LastEdit: time.Now(),
@@ -153,6 +150,10 @@ func EditCompact(bs *types.BotState, session string, e stores.CompactEdit, mustL
 	previous, exists := bs.Pages.Get(chatID, tgMsgID)
 	if exists {
 		rich = previous.Rich
+		// The send or a preceding edit may have reflowed and reduced the header.
+		body := e.Data.Body
+		e.Data = helpers.NotificationPageData(previous)
+		e.Data.Body = body
 	}
 	format := helpers.PageRich
 	if !rich {

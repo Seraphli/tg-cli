@@ -37,20 +37,19 @@ func handlePiAgentIdle(bs *types.BotState, cb Callbacks, p *helpers.HookPayload,
 		switch p.StopReason {
 		case "aborted":
 			// §I3: route the AgentInterrupted send onto the Message FIFO instead of inline on the Hook FIFO.
-			aiChat := chat
+			nd := EventNotification(bs, p, "AgentInterrupted", cwdForRoute, hookAgentName, "⏹ pi run interrupted")
 			flushCompactPending(bs, p.SessionID)
 			bs.MessageQueue.DispatchAsync(p.SessionID, "msg:agent-interrupted-notify", func() error {
-				cb.SendEventNotification(bs, aiChat, p.SessionID, "AgentInterrupted", p.Project, cwdForRoute, p.TmuxTarget, "⏹ pi run interrupted", "", hookAgentName, hookTopicID)
+				cb.SendEventNotification(bs, chat, p.SessionID, nd, hookTopicID)
 				return nil
 			})
 		case "error":
 			errBody := "⚠️ pi run error\n\n" + p.ErrorMessage
 			// §I3: route the AgentError send onto the Message FIFO instead of inline on the Hook FIFO.
-			aeChat := chat
-			aeBody := errBody
+			nd := EventNotification(bs, p, "AgentError", cwdForRoute, hookAgentName, errBody)
 			flushCompactPending(bs, p.SessionID)
 			bs.MessageQueue.DispatchAsync(p.SessionID, "msg:agent-error-notify", func() error {
-				cb.SendEventNotification(bs, aeChat, p.SessionID, "AgentError", p.Project, cwdForRoute, p.TmuxTarget, aeBody, "", hookAgentName, hookTopicID)
+				cb.SendEventNotification(bs, chat, p.SessionID, nd, hookTopicID)
 				return nil
 			})
 		}

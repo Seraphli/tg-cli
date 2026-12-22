@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 
+	"github.com/Seraphli/tg-cli/cmd/helpers"
 	"github.com/spf13/cobra"
 )
 
@@ -50,6 +51,7 @@ func runStatusline(cmd *cobra.Command, args []string) error {
 	os.Stdout.Write(raw)
 
 	var payload struct {
+		Model         json.RawMessage `json:"model"`
 		SessionID     string          `json:"session_id"`
 		ContextWindow json.RawMessage `json:"context_window"`
 		RateLimits    json.RawMessage `json:"rate_limits"`
@@ -71,6 +73,11 @@ func runStatusline(cmd *cobra.Command, args []string) error {
 		if json.Unmarshal(payload.ContextWindow, &fields) == nil && fields != nil {
 			saveData = fields
 		}
+	}
+	delete(saveData, "model")
+	var model helpers.CCModel
+	if json.Unmarshal(payload.Model, &model) == nil && model.ID != "" && model.DisplayName != "" {
+		saveData["model"] = model
 	}
 	if len(payload.RateLimits) > 0 && string(payload.RateLimits) != "null" {
 		var rl map[string]interface{}
